@@ -142,3 +142,28 @@ dependencies {
   // "ksp"(libs.androidx.room.compiler)
   // "ksp"(libs.moshi.kotlin.codegen)
 }
+
+tasks.register<Zip>("packageSourceAndApkZip") {
+  dependsOn("assembleDebug")
+  from(rootProject.layout.projectDirectory) {
+    exclude(
+      ".gradle/**",
+      ".kotlin/**",
+      "build/**",
+      "app/build/**",
+      "dist/**",
+      ".env",
+      "debug.keystore",
+      "debug.keystore.base64",
+      "local.properties"
+    )
+  }
+  from(layout.buildDirectory.dir("outputs/apk/debug")) {
+    include("*.apk")
+    into("apk")
+    rename { "FirmwareBinTool-debug.apk" }
+  }
+  archiveFileName.set("FirmwareBinTool-source-and-apk.zip")
+  destinationDirectory.set(rootProject.layout.projectDirectory.dir("dist"))
+}
+
