@@ -143,6 +143,16 @@ dependencies {
   // "ksp"(libs.moshi.kotlin.codegen)
 }
 
+tasks.register<Zip>("packageDebugApkZip") {
+  dependsOn("assembleDebug")
+  from(layout.buildDirectory.dir("outputs/apk/debug")) {
+    include("*.apk")
+    rename { "FirmwareBinTool-debug.apk" }
+  }
+  archiveFileName.set("FirmwareBinTool-debug-apk.zip")
+  destinationDirectory.set(rootProject.layout.projectDirectory.dir("dist"))
+}
+
 tasks.register<Zip>("packageSourceAndApkZip") {
   dependsOn("assembleDebug")
   from(rootProject.layout.projectDirectory) {
@@ -165,5 +175,9 @@ tasks.register<Zip>("packageSourceAndApkZip") {
   }
   archiveFileName.set("FirmwareBinTool-source-and-apk.zip")
   destinationDirectory.set(rootProject.layout.projectDirectory.dir("dist"))
+}
+
+tasks.register("packageAllArchives") {
+  dependsOn("packageDebugApkZip", "packageSourceAndApkZip")
 }
 
