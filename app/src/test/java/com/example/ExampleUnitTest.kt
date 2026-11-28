@@ -117,16 +117,154 @@ class ExampleUnitTest {
             assertEquals("Контрольная сумма", entries[0].roleHint)
             assertEquals("Скрипт установки", entries[1].roleHint)
 
-            val preview = com.example.fwtool.ZipSectionReader.readEntryTextPreview(
+            val preview = com.example.fwtool.ZipSectionReader.readEntryPreview(
                 sourceFile = containerFile,
                 baseOffset = 64L,
                 sectionSize = zipBytes.size.toLong(),
                 entry = entries[0]
             )
-            assertEquals("d41d8cd98f00b204e9800998ecf8427e  system.img\n", preview)
+            assertEquals("d41d8cd98f00b204e9800998ecf8427e  system.img\n", preview.textContent)
+            org.junit.Assert.assertTrue(preview.hexRows.isNotEmpty())
 
             val cls = com.example.fwtool.PartClassifier.classifyZipEntries(entries)
             assertEquals(com.example.fwtool.PartRisk.CAUTION, cls.risk)
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `classifies zip containing cert or sign files as critical bootloader signature`() {
+        val tmpDir = kotlin.io.path.createTempDirectory("sig_zip_test").toFile()
+        try {
+            val zipFile = java.io.File(tmpDir, "signed.zip")
+            java.util.zip.ZipOutputStream(zipFile.outputStream()).use { zos ->
+                zos.putNextEntry(java.util.zip.ZipEntry("cert"))
+                zos.write(byteArrayOf(0x30, 0x82.toByte(), 0x01, 0x0A))
+                zos.closeEntry()
+                zos.putNextEntry(java.util.zip.ZipEntry("sign"))
+                zos.write(byteArrayOf(0xAA.toByte(), 0xBB.toByte(), 0xCC.toByte(), 0xDD.toByte()))
+                zos.closeEntry()
+            }
+            val entries = com.example.fwtool.ZipSectionReader.listEntriesFromPartFile(zipFile)
+            assertEquals(2, entries.size)
+            assertEquals("Цифровая подпись / сертификат", entries[0].roleHint)
+            assertEquals("Цифровая подпись / сертификат", entries[1].roleHint)
+
+            val cls = com.example.fwtool.PartClassifier.classifyZipEntries(entries)
+            assertEquals(PartCategory.BOOTLOADER, cls.category)
+            assertEquals("Загрузчик / Подпись", cls.category.displayName)
+            assertEquals(com.example.fwtool.PartRisk.CRITICAL, cls.risk)
+            assertEquals(
+                "Содержит криптографическую подпись и сертификат производителя. Изменение прошивки без приватного ключа нарушит проверку подписи.",
+                cls.summary
+            )
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `inspects nested tar gz archive and previews entries`() {
+        val tmpDir = kotlin.io.path.createTempDirectory("nested_tar_gz_test").toFile()
+        try {
+            val tarFile = java.io.File(tmpDir, "inner.tar")
+            val payload = "hello-from-tar\n".toByteArray()
+            val header = ByteArray(512)
+            "config.cfg".toByteArray().copyInto(header, 0)
+            "%07o\u0000".format(java.util.Locale.US, 0b110100100).toByteArray().copyInto(header, 100)
+            "%07o\u0000".format(java.util.Locale.US, 0).toByteArray().copyInto(header, 108)
+            "%07o\u0000".format(java.util.Locale.US, 0).toByteArray().copyInto(header, 116)
+            "%011o\u0000".format(java.util.Locale.US, payload.size).toByteArray().copyInto(header, 124)
+            "00000000000\u0000".toByteArray().copyInto(header, 136)
+            header[156] = '0'.code.toByte()
+            "ustar".toByteArray().copyInto(header, 257)
+            tarFile.outputStream().use { out ->
+                out.write(header)
+                out.write(payload)
+                val pad = 512 - (payload.size % 512)
+                if (pad in 1 until 512) out.write(ByteArray(pad))
+                out.write(ByteArray(1024))
+            }
+
+            val tarGzFile = java.io.File(tmpDir, "inner.tar.gz")
+            java.util.zip.GZIPOutputStream(tarGzFile.outputStream()).use { gz ->
+                tarFile.inputStream().use { it.copyTo(gz) }
+            }
+
+            val (gzType, gzEntries) = com.example.fwtool.ZipSectionReader.inspectArchiveFile(tarGzFile, "inner.tar.gz")
+            assertEquals(com.example.fwtool.ArchiveContainerType.GZIP, gzType)
+            assertEquals(1, gzEntries.size)
+            assertEquals("inner.tar", gzEntries[0].displayName)
+            org.junit.Assert.assertTrue(gzEntries[0].isNestedArchive)
+
+            val extractedTar = java.io.File(tmpDir, "extracted.tar")
+            com.example.fwtool.ZipSectionReader.extractEntryToTempFile(
+                sourceFile = tarGzFile,
+                baseOffset = 0L,
+                sectionSize = tarGzFile.length(),
+                entry = gzEntries[0],
+                destFile = extractedTar
+            )
+
+            val (tarType, tarEntries) = com.example.fwtool.ZipSectionReader.inspectArchiveFile(extractedTar, "inner.tar")
+            assertEquals(com.example.fwtool.ArchiveContainerType.TAR, tarType)
+            assertEquals(1, tarEntries.size)
+            assertEquals("config.cfg", tarEntries[0].displayName)
+
+            val preview = com.example.fwtool.ZipSectionReader.readEntryPreview(
+                sourceFile = extractedTar,
+                baseOffset = 0L,
+                sectionSize = extractedTar.length(),
+                entry = tarEntries[0]
+            )
+            assertEquals("hello-from-tar\n", preview.textContent)
+            org.junit.Assert.assertTrue(preview.hexRows.isNotEmpty())
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `deepScanFileRange discovers embedded images and classifies categories`() {
+        val tmpDir = kotlin.io.path.createTempDirectory("deep_scan_test").toFile()
+        try {
+            val section = ByteArray(16 * 1024)
+            // 0x0200: Android Boot
+            "ANDROID!".toByteArray().copyInto(section, 0x0200)
+            // 0x1000: Device Tree (DTB)
+            byteArrayOf(0xD0.toByte(), 0x0D, 0xFE.toByte(), 0xED.toByte()).copyInto(section, 0x1000)
+            // 0x2000: ELF Binary
+            byteArrayOf(0x7F, 'E'.code.toByte(), 'L'.code.toByte(), 'F'.code.toByte(), 0x02).copyInto(section, 0x2000)
+            // 0x3000: Valid EXT4 superblock at +0x400 (+0x438 magic 0x53 0xEF)
+            putUInt32LE(section, 0x3400 + 0x00, 1024L) // inodes
+            putUInt32LE(section, 0x3400 + 0x04, 4096L) // blocks
+            putUInt32LE(section, 0x3400 + 0x18, 2L)    // log block size (4K)
+            section[0x3400 + 0x38] = 0x53
+            section[0x3400 + 0x39] = 0xEF.toByte()
+            putUInt32LE(section, 0x3400 + 0x4C, 1L)    // rev level
+
+            val binFile = java.io.File(tmpDir, "section.bin").apply { writeBytes(section) }
+            val hits = com.example.fwtool.FirmwareEngine.deepScanFileRange(
+                file = binFile,
+                scanStart = 0L,
+                scanLength = binFile.length(),
+                baseAbsoluteOffset = 0x10000L
+            )
+
+            assertEquals(4, hits.size)
+            assertEquals("Android Boot", hits[0].signatureType)
+            assertEquals(PartCategory.OS_KERNEL, hits[0].classification.category)
+            assertEquals(0x10200L, hits[0].absoluteOffset)
+
+            assertEquals("Device Tree (DTB)", hits[1].signatureType)
+            assertEquals(PartCategory.DRIVERS, hits[1].classification.category)
+
+            assertEquals("ELF Binary", hits[2].signatureType)
+            assertEquals(PartCategory.APPS, hits[2].classification.category)
+
+            assertEquals("EXT4", hits[3].signatureType)
+            assertEquals(PartCategory.OS_KERNEL, hits[3].classification.category)
         } finally {
             tmpDir.deleteRecursively()
         }

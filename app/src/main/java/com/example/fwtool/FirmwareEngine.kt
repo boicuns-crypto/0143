@@ -71,6 +71,14 @@ data class WorkspaceSnapshot(
     val parts: List<ManifestPart>
 )
 
+data class DeepScanHit(
+    val relativeOffset: Long,
+    val absoluteOffset: Long,
+    val estimatedSize: Long,
+    val signatureType: String,
+    val classification: PartClassification
+)
+
 object FirmwareEngine {
 
     const val STREAM_BUFFER_SIZE = 4 * 1024 * 1024 // 4 МБ
@@ -882,32 +890,345 @@ object FirmwareEngine {
         }
     }
 
-    fun readZipSectionTextPreview(
+    private fun resolveZipSectionSource(
         context: Context,
-        part: ManifestPart,
-        entry: ZipSectionEntry
-    ): String {
+        sourceFile: File?,
+        part: ManifestPart?,
+        baseOffset: Long,
+        sectionSize: Long
+    ): Triple<File, Long, Long> {
+        if (sourceFile != null) {
+            require(sourceFile.exists()) { "Файл архива не найден" }
+            return Triple(sourceFile, baseOffset, sectionSize)
+        }
+        val targetPart = requireNotNull(part) { "Секция архива не указана" }
         val dir = workDir(context)
-        val partFile = if (isValidPartName(part.name)) File(File(dir, "parts"), part.name) else null
+        val partFile = if (isValidPartName(targetPart.name)) File(File(dir, "parts"), targetPart.name) else null
         if (partFile != null && partFile.exists()) {
-            return ZipSectionReader.readEntryTextPreview(
-                sourceFile = partFile,
-                baseOffset = 0L,
-                sectionSize = partFile.length(),
-                entry = entry
-            )
+            return Triple(partFile, 0L, partFile.length())
         }
         val origFile = File(dir, "original.bin")
         require(origFile.exists()) { "Исходный .bin файл не найден" }
-        return ZipSectionReader.readEntryTextPreview(
-            sourceFile = origFile,
-            baseOffset = part.offset,
-            sectionSize = part.size,
+        return Triple(origFile, targetPart.offset, targetPart.size)
+    }
+
+    fun readZipSectionEntryPreview(
+        context: Context,
+        sourceFile: File?,
+        part: ManifestPart?,
+        baseOffset: Long,
+        sectionSize: Long,
+        entry: ZipSectionEntry
+    ): EntryPreviewData {
+        val (file, off, sz) = resolveZipSectionSource(context, sourceFile, part, baseOffset, sectionSize)
+        return ZipSectionReader.readEntryPreview(
+            sourceFile = file,
+            baseOffset = off,
+            sectionSize = sz,
             entry = entry
         )
     }
 
+    fun exportZipSectionEntryToUri(
+        context: Context,
+        sourceFile: File?,
+        part: ManifestPart?,
+        baseOffset: Long,
+        sectionSize: Long,
+        entry: ZipSectionEntry,
+        outputUri: Uri
+    ): Long {
+        val (file, off, sz) = resolveZipSectionSource(context, sourceFile, part, baseOffset, sectionSize)
+        return ZipSectionReader.exportEntryToUri(
+            context = context,
+            sourceFile = file,
+            baseOffset = off,
+            sectionSize = sz,
+            entry = entry,
+            outputUri = outputUri
+        )
+    }
+
+    fun openNestedArchiveEntry(
+        context: Context,
+        sourceFile: File?,
+        part: ManifestPart?,
+        baseOffset: Long,
+        sectionSize: Long,
+        entry: ZipSectionEntry,
+        level: Int
+    ): Triple<File, ArchiveContainerType, List<ZipSectionEntry>> {
+        val (file, off, sz) = resolveZipSectionSource(context, sourceFile, part, baseOffset, sectionSize)
+        val safeName = sanitizePartLabel(entry.displayName.substringBeforeLast('.', entry.displayName))
+        val ext = entry.displayName.substringAfterLast('.', "").lowercase(Locale.US)
+            .replace(Regex("[^a-z0-9]"), "")
+            .takeIf { it.isNotBlank() }
+            ?.let { ".$it" }
+            ?: ".arc"
+        val cacheDir = File(context.cacheDir, "nested_archives").apply { mkdirs() }
+        val destFile = File(cacheDir, "level_${level}_${safeName}$ext")
+        ZipSectionReader.extractEntryToTempFile(
+            sourceFile = file,
+            baseOffset = off,
+            sectionSize = sz,
+            entry = entry,
+            destFile = destFile
+        )
+        val (containerType, entries) = ZipSectionReader.inspectArchiveFile(destFile, entry.displayName)
+        return Triple(destFile, containerType, entries)
+    }
+
+    fun clearNestedArchiveCache(context: Context) {
+        val cacheDir = File(context.cacheDir, "nested_archives")
+        if (cacheDir.exists()) {
+            runCatching { cacheDir.deleteRecursively() }
+        }
+    }
+
+    fun deepScanSection(
+        context: Context,
+        part: ManifestPart,
+        onProgress: ((Float?, String) -> Unit)? = null
+    ): List<DeepScanHit> {
+        val dir = workDir(context)
+        val partFile = if (isValidPartName(part.name)) File(File(dir, "parts"), part.name) else null
+        return if (partFile != null && partFile.exists()) {
+            deepScanFileRange(
+                file = partFile,
+                scanStart = 0L,
+                scanLength = partFile.length(),
+                baseAbsoluteOffset = part.offset,
+                onProgress = onProgress
+            )
+        } else {
+            val origFile = File(dir, "original.bin")
+            require(origFile.exists()) { "Исходный .bin файл не найден" }
+            val fileLen = origFile.length()
+            val clampedLen = if (part.offset in 0L until fileLen) {
+                minOf(part.size, fileLen - part.offset).coerceAtLeast(0L)
+            } else {
+                0L
+            }
+            deepScanFileRange(
+                file = origFile,
+                scanStart = part.offset,
+                scanLength = clampedLen,
+                baseAbsoluteOffset = part.offset,
+                onProgress = onProgress
+            )
+        }
+    }
+
+    fun deepScanFileRange(
+        file: File,
+        scanStart: Long,
+        scanLength: Long,
+        baseAbsoluteOffset: Long = scanStart,
+        onProgress: ((Float?, String) -> Unit)? = null
+    ): List<DeepScanHit> {
+        if (!file.exists() || scanLength <= 0L || scanStart < 0L) return emptyList()
+        val fileLen = file.length()
+        if (scanStart >= fileLen) return emptyList()
+        val actualLen = minOf(scanLength, fileLen - scanStart)
+        if (actualLen <= 0L) return emptyList()
+
+        val scanSignatures = linkedMapOf(
+            "Android Boot" to "ANDROID!".toByteArray(),
+            "SquashFS (LE)" to "hsqs".toByteArray(),
+            "SquashFS (BE)" to "sqsh".toByteArray(),
+            "Device Tree (DTB)" to byteArrayOf(0xD0.toByte(), 0x0D, 0xFE.toByte(), 0xED.toByte()),
+            "U-Boot uImage" to byteArrayOf(0x27, 0x05, 0x19, 0x56),
+            "Sparse Image" to byteArrayOf(0x3A, 0xFF.toByte(), 0x26, 0xED.toByte()),
+            "UBIFS/UBI" to "UBI#".toByteArray(),
+            "ELF Binary" to byteArrayOf(0x7F, 'E'.code.toByte(), 'L'.code.toByte(), 'F'.code.toByte()),
+            "ZIP / APK" to ZIP_MAGIC
+        )
+        val ext4Magic = byteArrayOf(0x53, 0xEF.toByte())
+
+        val maxSigLen = scanSignatures.values.maxOf { it.size }
+        val overlap = maxSigLen - 1
+        val buffer = ByteArray(STREAM_BUFFER_SIZE)
+        val tail = ByteArray(overlap)
+        var tailLen = 0
+        val boundaryBuf = ByteArray(overlap * 2)
+
+        val rawHits = mutableListOf<Pair<Long, String>>()
+        val sigCounts = HashMap<String, Int>(scanSignatures.size + 1)
+        val lastSigEnd = HashMap<String, Long>(scanSignatures.size + 1)
+        val seenImageOffsets = HashSet<Long>()
+        val maxPerSig = 16
+        val maxRawHits = 128
+
+        onProgress?.invoke(0f, "Потоковое сканирование секции…")
+
+        RandomAccessFile(file, "r").use { raf ->
+            RandomAccessFile(file, "r").use { verifyRaf ->
+                raf.seek(scanStart)
+                var scanned = 0L
+
+                while (scanned < actualLen && rawHits.size < maxRawHits) {
+                    val toRead = minOf(buffer.size.toLong(), actualLen - scanned).toInt()
+                    val bytesRead = readFullyUpTo(raf, buffer, toRead)
+                    if (bytesRead <= 0) break
+
+                    for ((sigName, pattern) in scanSignatures) {
+                        var count = sigCounts[sigName] ?: 0
+                        if (count >= maxPerSig) continue
+                        var nextAllowed = lastSigEnd[sigName] ?: 0L
+
+                        if (tailLen > 0) {
+                            val headTake = minOf(bytesRead, pattern.size - 1)
+                            val combinedLen = tailLen + headTake
+                            if (combinedLen >= pattern.size) {
+                                System.arraycopy(tail, 0, boundaryBuf, 0, tailLen)
+                                if (headTake > 0) {
+                                    System.arraycopy(buffer, 0, boundaryBuf, tailLen, headTake)
+                                }
+                                val tailRelStart = scanned - tailLen.toLong()
+                                var pos = 0
+                                while (pos < tailLen && pos <= combinedLen - pattern.size && count < maxPerSig) {
+                                    val idx = indexOfInRange(boundaryBuf, combinedLen, pattern, pos)
+                                    if (idx == -1 || idx >= tailLen) break
+                                    val relPos = tailRelStart + idx.toLong()
+                                    if (relPos >= nextAllowed && seenImageOffsets.add(relPos)) {
+                                        rawHits.add(relPos to sigName)
+                                        count++
+                                        nextAllowed = relPos + 512L
+                                    }
+                                    pos = idx + pattern.size
+                                }
+                            }
+                        }
+
+                        var pos = 0
+                        if (nextAllowed > scanned) {
+                            val skip = nextAllowed - scanned
+                            pos = if (skip >= bytesRead) bytesRead else skip.toInt()
+                        }
+                        while (pos <= bytesRead - pattern.size && count < maxPerSig && rawHits.size < maxRawHits) {
+                            val idx = indexOfInRange(buffer, bytesRead, pattern, pos)
+                            if (idx == -1) break
+                            val relPos = scanned + idx.toLong()
+                            if (seenImageOffsets.add(relPos)) {
+                                rawHits.add(relPos to sigName)
+                                count++
+                                nextAllowed = relPos + 512L
+                            }
+                            pos = idx + pattern.size
+                        }
+
+                        sigCounts[sigName] = count
+                        lastSigEnd[sigName] = nextAllowed
+                    }
+
+                    // Поиск EXT4 суперблока (magic 0x53 0xEF на смещении +0x438 от начала образа)
+                    var extCount = sigCounts["EXT4"] ?: 0
+                    if (extCount < maxPerSig && rawHits.size < maxRawHits) {
+                        var extNextAllowed = lastSigEnd["EXT4"] ?: 0L
+                        if (tailLen > 0 && bytesRead > 0) {
+                            val combinedLen = tailLen + 1
+                            System.arraycopy(tail, 0, boundaryBuf, 0, tailLen)
+                            boundaryBuf[tailLen] = buffer[0]
+                            val tailRelStart = scanned - tailLen.toLong()
+                            val idx = indexOfInRange(boundaryBuf, combinedLen, ext4Magic, 0)
+                            if (idx in 0 until tailLen) {
+                                val magicRel = tailRelStart + idx.toLong()
+                                val imgRel = magicRel - 0x438L
+                                if (imgRel >= 0L && imgRel >= extNextAllowed &&
+                                    isValidExt4At(verifyRaf, scanStart + imgRel, actualLen - imgRel) &&
+                                    seenImageOffsets.add(imgRel)
+                                ) {
+                                    rawHits.add(imgRel to "EXT4")
+                                    extCount++
+                                    extNextAllowed = imgRel + 4096L
+                                }
+                            }
+                        }
+                        var pos = 0
+                        while (pos <= bytesRead - ext4Magic.size && extCount < maxPerSig && rawHits.size < maxRawHits) {
+                            val idx = indexOfInRange(buffer, bytesRead, ext4Magic, pos)
+                            if (idx == -1) break
+                            val magicRel = scanned + idx.toLong()
+                            val imgRel = magicRel - 0x438L
+                            if (imgRel >= 0L && imgRel >= extNextAllowed &&
+                                isValidExt4At(verifyRaf, scanStart + imgRel, actualLen - imgRel) &&
+                                seenImageOffsets.add(imgRel)
+                            ) {
+                                rawHits.add(imgRel to "EXT4")
+                                extCount++
+                                extNextAllowed = imgRel + 4096L
+                            }
+                            pos = idx + ext4Magic.size
+                        }
+                        sigCounts["EXT4"] = extCount
+                        lastSigEnd["EXT4"] = extNextAllowed
+                    }
+
+                    if (bytesRead >= overlap) {
+                        System.arraycopy(buffer, bytesRead - overlap, tail, 0, overlap)
+                        tailLen = overlap
+                    } else {
+                        val keepFromOld = minOf(tailLen, overlap - bytesRead)
+                        if (keepFromOld > 0) {
+                            System.arraycopy(tail, tailLen - keepFromOld, tail, 0, keepFromOld)
+                        }
+                        System.arraycopy(buffer, 0, tail, keepFromOld, bytesRead)
+                        tailLen = keepFromOld + bytesRead
+                    }
+
+                    scanned += bytesRead.toLong()
+                    onProgress?.invoke(
+                        (scanned.toFloat() / actualLen.toFloat()).coerceIn(0f, 1f),
+                        "Сканирование: ${scanned / (1024 * 1024)} / ${(actualLen / (1024 * 1024)).coerceAtLeast(1)} МБ"
+                    )
+                }
+
+                val sorted = rawHits.sortedBy { it.first }.take(64)
+                val hits = ArrayList<DeepScanHit>(sorted.size)
+                for (i in sorted.indices) {
+                    val (relOffset, sigName) = sorted[i]
+                    val nextRel = if (i + 1 < sorted.size) sorted[i + 1].first else actualLen
+                    val estSize = (nextRel - relOffset).coerceAtLeast(1L)
+                    val isZip = sigName == "ZIP / APK"
+                    val cls = PartClassifier.classifyFromFile(
+                        raf = verifyRaf,
+                        offset = scanStart + relOffset,
+                        partSize = estSize,
+                        partName = sigName,
+                        isZipHint = isZip
+                    )
+                    val displaySig = if (isZip && cls.category == PartCategory.APPS) "APK / ZIP" else sigName
+                    hits.add(
+                        DeepScanHit(
+                            relativeOffset = relOffset,
+                            absoluteOffset = baseAbsoluteOffset + relOffset,
+                            estimatedSize = estSize,
+                            signatureType = displaySig,
+                            classification = cls
+                        )
+                    )
+                }
+                return hits
+            }
+        }
+    }
+
+    private fun isValidExt4At(raf: RandomAccessFile, imageStart: Long, availLen: Long): Boolean {
+        if (imageStart < 0L || availLen < 0x460L || imageStart + 0x460L > raf.length()) return false
+        val sb = ByteArray(0x60)
+        raf.seek(imageStart + 0x400L)
+        if (readFullyUpTo(raf, sb, sb.size) < sb.size) return false
+        val magicOk = sb[0x38] == 0x53.toByte() && sb[0x39] == 0xEF.toByte()
+        if (!magicOk) return false
+        val inodesCount = readUInt32LE(sb, 0x00)
+        val blocksCount = readUInt32LE(sb, 0x04)
+        val logBlockSize = readUInt32LE(sb, 0x18)
+        val revLevel = readUInt32LE(sb, 0x4C)
+        return inodesCount > 0L && blocksCount > 0L && logBlockSize <= 6L && revLevel <= 10L
+    }
+
     fun clearWorkspace(context: Context) {
+        clearNestedArchiveCache(context)
         val dir = workDir(context)
         if (dir.exists()) {
             dir.deleteRecursively()

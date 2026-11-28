@@ -154,6 +154,15 @@ fun FirmwareToolScreen(
         }
     }
 
+    // Экспорт отдельного файла изнутри ZIP/TAR/GZIP секции
+    val exportZipEntryLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        if (uri != null) {
+            viewModel.exportCurrentZipEntry(uri)
+        }
+    }
+
     val copyToClipboard: (String) -> Unit = { text ->
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboard.setPrimaryClip(ClipData.newPlainText("Firmware Bin Tool", text))
@@ -373,6 +382,7 @@ fun FirmwareToolScreen(
                                 onUnpackClick = viewModel::unpackParts,
                                 onSelectCategoryFilter = viewModel::selectCategoryFilter,
                                 onInspectZipSection = viewModel::openZipSectionContents,
+                                onDeepScanSection = viewModel::startDeepScanSection,
                                 onExportPart = { part ->
                                     pendingExportPart = part
                                     exportPartLauncher.launch(part.name)
@@ -419,18 +429,33 @@ fun FirmwareToolScreen(
         state.zipSectionViewer?.let { viewerState ->
             ZipSectionContentsDialog(
                 state = viewerState,
-                onSelectEntry = { entry ->
-                    viewModel.openZipTextEntry(viewerState.part, entry)
-                },
+                onSelectEntry = viewModel::openZipEntryViewer,
+                onNavigateBack = viewModel::navigateBackInArchive,
                 onDismiss = viewModel::closeZipSectionContents
             )
         }
 
-        state.zipTextPreview?.let { previewState ->
-            ZipTextPreviewDialog(
-                state = previewState,
+        state.zipEntryViewer?.let { entryViewerState ->
+            ZipEntryViewerDialog(
+                state = entryViewerState,
+                onToggleHexMode = viewModel::setEntryViewerHexMode,
                 onCopyText = copyToClipboard,
-                onDismiss = viewModel::closeZipTextPreview
+                onExportFile = {
+                    val suggested = entryViewerState.entry.displayName.ifBlank { "exported_file.bin" }
+                    exportZipEntryLauncher.launch(suggested)
+                },
+                onOpenAsArchive = viewModel::openCurrentEntryAsNestedArchive,
+                onDismiss = viewModel::closeZipEntryViewer
+            )
+        }
+
+        state.deepScanDialog?.let { deepScanState ->
+            DeepScanResultDialog(
+                state = deepScanState,
+                isDarkTheme = state.isDarkTheme,
+                onSelectCategoryFilter = viewModel::setDeepScanFilter,
+                onInspectHitHex = viewModel::inspectHexFromDeepScan,
+                onDismiss = viewModel::closeDeepScanDialog
             )
         }
 

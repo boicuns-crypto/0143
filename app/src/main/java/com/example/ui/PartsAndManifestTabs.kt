@@ -31,6 +31,7 @@ import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Save
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Tune
@@ -102,7 +103,7 @@ import com.example.ui.theme.RiskSafeFgDark
 import com.example.ui.theme.RiskSafeFgLight
 import java.util.Locale
 
-private data class CategoryBadgeStyle(
+internal data class CategoryBadgeStyle(
     val icon: ImageVector,
     val bg: Color,
     val fg: Color
@@ -114,7 +115,7 @@ private data class RiskBadgeStyle(
     val fg: Color
 )
 
-private fun categoryStyle(category: PartCategory, darkTheme: Boolean): CategoryBadgeStyle =
+internal fun categoryStyle(category: PartCategory, darkTheme: Boolean): CategoryBadgeStyle =
     when (category) {
         PartCategory.BOOTLOADER -> CategoryBadgeStyle(
             icon = Icons.Rounded.PowerSettingsNew,
@@ -168,6 +169,7 @@ fun PartsTab(
     onUnpackClick: () -> Unit,
     onSelectCategoryFilter: (PartCategory?) -> Unit,
     onInspectZipSection: (ManifestPart) -> Unit,
+    onDeepScanSection: (ManifestPart) -> Unit,
     onExportPart: (ManifestPart) -> Unit,
     onReplacePart: (ManifestPart) -> Unit,
     modifier: Modifier = Modifier
@@ -300,6 +302,7 @@ fun PartsTab(
                     isDarkTheme = state.isDarkTheme,
                     isBusy = state.isBusy,
                     onInspectZip = { onInspectZipSection(part) },
+                    onDeepScan = { onDeepScanSection(part) },
                     onExport = { onExportPart(part) },
                     onReplace = { onReplacePart(part) }
                 )
@@ -317,6 +320,7 @@ private fun PartItemCard(
     isDarkTheme: Boolean,
     isBusy: Boolean,
     onInspectZip: () -> Unit,
+    onDeepScan: () -> Unit,
     onExport: () -> Unit,
     onReplace: () -> Unit
 ) {
@@ -477,17 +481,15 @@ private fun PartItemCard(
             }
 
             // Действия с секцией
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                if (part.isZipSection || part.name.endsWith(".zip", ignoreCase = true)) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                val isZip = part.isZipSection || part.name.endsWith(".zip", ignoreCase = true)
+                if (isZip) {
                     FilledTonalButton(
                         onClick = onInspectZip,
                         enabled = !isBusy,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                         modifier = Modifier
-                            .weight(1f)
+                            .fillMaxWidth()
                             .testTag("zip_contents_button_$index")
                     ) {
                         Icon(
@@ -495,55 +497,81 @@ private fun PartItemCard(
                             contentDescription = null,
                             modifier = Modifier.size(16.dp)
                         )
-                        Spacer(modifier = Modifier.width(4.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
                         Text(
                             text = stringResource(R.string.parts_contents),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
+                } else {
+                    FilledTonalButton(
+                        onClick = onDeepScan,
+                        enabled = !isBusy,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("deep_scan_button_$index")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Search,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = stringResource(R.string.parts_deep_scan),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
 
-                OutlinedButton(
-                    onClick = onExport,
-                    enabled = part.isExtracted && !isBusy,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("export_part_button_$index")
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Download,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text(
-                        text = stringResource(R.string.parts_export),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
+                    OutlinedButton(
+                        onClick = onExport,
+                        enabled = part.isExtracted && !isBusy,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("export_part_button_$index")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Download,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = stringResource(R.string.parts_export),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
 
-                FilledTonalButton(
-                    onClick = onReplace,
-                    enabled = !isBusy,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("replace_part_button_$index")
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.UploadFile,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text(
-                        text = stringResource(R.string.parts_replace),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    FilledTonalButton(
+                        onClick = onReplace,
+                        enabled = !isBusy,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("replace_part_button_$index")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.UploadFile,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = stringResource(R.string.parts_replace),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
         }

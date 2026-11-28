@@ -8,7 +8,7 @@ enum class PartCategory(
     val displayName: String,
     val shortLabel: String
 ) {
-    BOOTLOADER("Загрузчик", "Загрузчик"),
+    BOOTLOADER("Загрузчик / Подпись", "Загрузчик / Подпись"),
     OS_KERNEL("OS / Система", "OS"),
     DRIVERS("Драйвера", "Драйвера"),
     APPS("Программы", "Программы"),
@@ -57,6 +57,7 @@ object PartClassifier {
     private val UBIFS_MAGIC = "UBI#".toByteArray(StandardCharsets.US_ASCII)
     private val ELF_MAGIC = byteArrayOf(0x7F, 'E'.code.toByte(), 'L'.code.toByte(), 'F'.code.toByte())
     private val ZIP_MAGIC = byteArrayOf('P'.code.toByte(), 'K'.code.toByte(), 0x03, 0x04)
+    private val SPARSE_MAGIC = byteArrayOf(0x3A, 0xFF.toByte(), 0x26, 0xED.toByte())
 
     fun classifyFromFile(
         raf: RandomAccessFile,
@@ -116,8 +117,14 @@ object PartClassifier {
     fun classifyZipEntries(entries: List<ZipSectionEntry>): PartClassification {
         val names = entries.map { it.fileName.lowercase(Locale.US) }
 
-        val hasSignatureFiles = names.any { n ->
-            n.endsWith(".sig") || n.endsWith(".cert") || n.endsWith(".pem") || n.endsWith(".rsa")
+        val hasSignatureOrCertFiles = names.any { fullPath ->
+            val base = fullPath.substringAfterLast('/')
+            val ext = base.substringAfterLast('.', "")
+            base == "cert" ||
+                base == "sign" ||
+                base.startsWith("cert.") ||
+                base.startsWith("sign.") ||
+                ext in setOf("sig", "pem", "crt", "cert", "p7b", "rsa")
         }
         val hasMetadataMarkers = names.any { n ->
             n.endsWith(".md5") || n.endsWith(".sha") || n.endsWith(".sha1") || n.endsWith(".sha256") ||
@@ -140,20 +147,21 @@ object PartClassifier {
         }
         val hasAppOrMediaMarkers = names.any { n ->
             n.endsWith(".apk") || n.contains("bootanimation") || n.contains("/app/") ||
-                n.endsWith(".png") || n.endsWith(".jpg") || n.endsWith(".bmp") || n.contains("logo")
+                n.endsWith(".png") || n.endsWith(".jpg") || n.endsWith(".bmp") || n.contains("logo") ||
+                n == "androidmanifest.xml" || n.endsWith("/androidmanifest.xml") || n.endsWith("classes.dex")
         }
 
         return when {
+            hasSignatureOrCertFiles -> PartClassification(
+                category = PartCategory.BOOTLOADER,
+                friendlyTitle = "Цифровая подпись и сертификат",
+                summary = "Содержит криптографическую подпись и сертификат производителя. Изменение прошивки без приватного ключа нарушит проверку подписи.",
+                risk = PartRisk.CRITICAL
+            )
             hasBootloaderMarkers -> PartClassification(
                 category = PartCategory.BOOTLOADER,
                 friendlyTitle = "Пакет загрузчика",
                 summary = "Содержит образы загрузчика или разметки памяти. Некорректная замена опасна.",
-                risk = PartRisk.CRITICAL
-            )
-            hasSignatureFiles -> PartClassification(
-                category = PartCategory.DATA_UNKNOWN,
-                friendlyTitle = "Метаданные и проверка целостности",
-                summary = "Содержит цифровые подписи (.sig/.cert) и контрольные суммы. Магнитола проверяет их перед прошивкой.",
                 risk = PartRisk.CRITICAL
             )
             hasMetadataMarkers && !hasScriptOrMcu && !hasAppOrMediaMarkers -> PartClassification(
@@ -218,6 +226,7 @@ object PartClassifier {
         val hasSquashFs = containsBytes(sample, length, SQUASHFS_LE, maxScan = minOf(length, 4096)) ||
             containsBytes(sample, length, SQUASHFS_BE, maxScan = minOf(length, 4096))
         val hasUbifs = containsBytes(sample, length, UBIFS_MAGIC, maxScan = minOf(length, 4096))
+        val hasSparse = containsBytes(sample, length, SPARSE_MAGIC, maxScan = minOf(length, 4096))
         val hasExt4 = hasExt4Superblock(sample, length)
         val hasElf = startsWithBytes(sample, length, ELF_MAGIC) ||
             containsBytes(sample, length, ELF_MAGIC, maxScan = minOf(length, 1024))
@@ -226,7 +235,7 @@ object PartClassifier {
         val asciiLower = extractAsciiLower(sample, length)
         val nameLower = partName.lowercase(Locale.US)
 
-        // 1. BOOTLOADER (Критично)
+        // 1. BOOTLOADER / Подпись (Критично)
         if (hasUBoot) {
             return PartClassification(
                 category = PartCategory.BOOTLOADER,
@@ -257,12 +266,12 @@ object PartClassifier {
             )
         }
 
-        // Цифровые подписи / сертификаты в бинарнике -> Критично
-        if (containsAny(asciiLower, ".sig", ".cert", "-----begin certificate", "-----begin rsa")) {
+        // Цифровые подписи / сертификаты в бинарнике -> Критично (Загрузчик / Подпись)
+        if (containsAny(asciiLower, ".sig", ".crt", ".pem", "-----begin certificate", "-----begin rsa")) {
             return PartClassification(
-                category = PartCategory.DATA_UNKNOWN,
-                friendlyTitle = "Цифровые подписи и сертификаты",
-                summary = "Ключи и подписи проверки подлинности прошивки. Повреждение заблокирует установку.",
+                category = PartCategory.BOOTLOADER,
+                friendlyTitle = "Цифровая подпись и сертификат",
+                summary = "Содержит криптографическую подпись и сертификат производителя. Изменение прошивки без приватного ключа нарушит проверку подписи.",
                 risk = PartRisk.CRITICAL
             )
         }
@@ -342,9 +351,10 @@ object PartClassifier {
             )
         }
 
-        // 5. Файловые системы ОС (SquashFS / EXT4 / UBIFS)
-        if (hasSquashFs || hasExt4 || hasUbifs) {
+        // 5. Файловые системы ОС (SquashFS / EXT4 / UBIFS / Sparse)
+        if (hasSquashFs || hasExt4 || hasUbifs || hasSparse) {
             val fsName = when {
+                hasSparse -> "Android Sparse"
                 hasSquashFs -> "SquashFS"
                 hasExt4 -> "EXT4"
                 else -> "UBIFS"
@@ -352,10 +362,10 @@ object PartClassifier {
             return PartClassification(
                 category = PartCategory.OS_KERNEL,
                 friendlyTitle = "Ядро и система ($fsName)",
-                summary = if (hasOsPaths) {
-                    "Образ корневой файловой системы ОС ($fsName) с каталогами /system, /etc и /bin."
-                } else {
-                    "Образ файловой системы ($fsName) с системными файлами прошивки."
+                summary = when {
+                    hasSparse -> "Сжатый образ системного раздела Android (system / vendor / userdata)."
+                    hasOsPaths -> "Образ корневой файловой системы ОС ($fsName) с каталогами /system, /etc и /bin."
+                    else -> "Образ файловой системы ($fsName) с системными файлами прошивки."
                 },
                 risk = PartRisk.CAUTION
             )

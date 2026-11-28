@@ -1,14 +1,24 @@
 package com.example.fwtool
 
+import android.content.Context
+import android.net.Uri
 import net.lingala.zip4j.ZipFile
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
+import java.io.OutputStream
 import java.io.RandomAccessFile
 import java.nio.charset.StandardCharsets
 import java.util.Locale
+import java.util.zip.GZIPInputStream
 import java.util.zip.Inflater
 import java.util.zip.InflaterInputStream
+
+enum class ArchiveContainerType {
+    ZIP,
+    TAR,
+    GZIP
+}
 
 data class ZipSectionEntry(
     val fileName: String,
@@ -18,26 +28,40 @@ data class ZipSectionEntry(
     val localHeaderOffset: Long,
     val isEncrypted: Boolean,
     val roleHint: String,
-    val isTextPreviewable: Boolean
+    val isTextPreviewable: Boolean,
+    val containerType: ArchiveContainerType = ArchiveContainerType.ZIP,
+    val isNestedArchive: Boolean = false
 ) {
     val displayName: String
         get() = fileName.substringAfterLast('/')
 }
 
+data class EntryPreviewData(
+    val textContent: String,
+    val hexRows: List<HexRow>,
+    val sampledBytes: Int,
+    val totalUncompressedSize: Long,
+    val detectedNestedArchive: Boolean
+)
+
 object ZipSectionReader {
 
-    const val MAX_TEXT_PREVIEW_BYTES = 256 * 1024 // 256 КБ
+    const val MAX_TEXT_PREVIEW_BYTES = 64 * 1024 // 64 КБ
+    const val MAX_HEX_PREVIEW_BYTES = 16 * 1024  // 16 КБ
 
     private const val EOCD_SIGNATURE = 0x06054B50L
     private const val CD_SIGNATURE = 0x02014B50L
     private const val LOCAL_SIGNATURE = 0x04034B50L
+
+    private val ZIP_MAGIC = byteArrayOf(0x50, 0x4B, 0x03, 0x04)
+    private val GZIP_MAGIC = byteArrayOf(0x1F, 0x8B.toByte(), 0x08)
 
     private val TEXT_EXTENSIONS = setOf(
         "txt", "md", "log", "lst", "csv", "tsv",
         "sh", "bash", "rc", "script",
         "cfg", "ini", "xml", "json", "prop", "conf", "yaml", "yml",
         "md5", "sha", "sha1", "sha256", "sha512", "sfv", "sum",
-        "manifest", "version", "ver"
+        "manifest", "version", "ver", "pem", "crt"
     )
 
     private val TEXT_EXACT_NAMES = setOf(
@@ -50,11 +74,13 @@ object ZipSectionReader {
         val ext = baseName.substringAfterLast('.', "")
 
         return when {
+            baseName == "cert" || baseName == "sign" ||
+                baseName.startsWith("cert.") || baseName.startsWith("sign.") ||
+                ext in setOf("sig", "pem", "cert", "crt", "der", "rsa", "key", "p7b") ->
+                "Цифровая подпись / сертификат"
+
             ext in setOf("md5", "sha", "sha1", "sha256", "sha512", "sfv", "sum") ||
                 baseName.contains("checksum") -> "Контрольная сумма"
-
-            ext in setOf("sig", "pem", "cert", "crt", "der", "rsa", "key", "p7b") ->
-                "Цифровая подпись"
 
             ext in setOf("sh", "bash") ||
                 baseName.contains("updater-script") ||
@@ -69,6 +95,8 @@ object ZipSectionReader {
 
             ext == "dtb" -> "Конфигурация железа (DTB)"
 
+            ext in setOf("zip", "tar", "gz", "tgz") -> "Вложенный архив"
+
             ext in setOf("png", "jpg", "jpeg", "bmp", "webp", "gif") -> "Графика / логотип"
 
             ext in setOf("bin", "img", "elf", "raw", "fw") -> "Бинарный образ"
@@ -78,6 +106,14 @@ object ZipSectionReader {
 
             else -> "Файл раздела"
         }
+    }
+
+    fun isArchiveFileName(fileName: String): Boolean {
+        val lower = fileName.lowercase(Locale.US)
+        return lower.endsWith(".zip") ||
+            lower.endsWith(".tar") ||
+            lower.endsWith(".gz") ||
+            lower.endsWith(".tgz")
     }
 
     fun isTextFileCandidate(fileName: String, uncompressedSize: Long): Boolean {
@@ -126,7 +162,6 @@ object ZipSectionReader {
             return emptyList()
         }
 
-        // Ограничение на чтение только Central Directory (без загрузки данных файлов)
         val maxCdRead = minOf(cdSize, 8L * 1024L * 1024L).toInt()
         val cdBuf = ByteArray(maxCdRead)
         raf.seek(baseOffset + cdOffset)
@@ -162,7 +197,9 @@ object ZipSectionReader {
                         localHeaderOffset = localOffset,
                         isEncrypted = (flags and 0x0001) != 0,
                         roleHint = describeFileRole(name),
-                        isTextPreviewable = isTextFileCandidate(name, uncompSize)
+                        isTextPreviewable = isTextFileCandidate(name, uncompSize),
+                        containerType = ArchiveContainerType.ZIP,
+                        isNestedArchive = isArchiveFileName(name)
                     )
                 )
             }
@@ -192,78 +229,294 @@ object ZipSectionReader {
                         localHeaderOffset = h.offsetLocalHeader,
                         isEncrypted = h.isEncrypted,
                         roleHint = describeFileRole(h.fileName),
-                        isTextPreviewable = isTextFileCandidate(h.fileName, h.uncompressedSize)
+                        isTextPreviewable = isTextFileCandidate(h.fileName, h.uncompressedSize),
+                        containerType = ArchiveContainerType.ZIP,
+                        isNestedArchive = isArchiveFileName(h.fileName)
                     )
                 }
         }.getOrDefault(emptyList())
     }
 
-    fun readEntryTextPreview(
+    fun listTarEntries(tarFile: File): List<ZipSectionEntry> {
+        if (!tarFile.exists() || tarFile.length() < 512L) return emptyList()
+        val entries = mutableListOf<ZipSectionEntry>()
+        val hdr = ByteArray(512)
+        RandomAccessFile(tarFile, "r").use { raf ->
+            val fileLen = raf.length()
+            var pos = 0L
+            while (pos + 512L <= fileLen && entries.size < 4096) {
+                raf.seek(pos)
+                val read = readUpTo(raf, hdr, 512)
+                if (read < 512) break
+                if (hdr.all { it == 0.toByte() }) break
+
+                val name = parseTarString(hdr, 0, 100)
+                val prefix = parseTarString(hdr, 345, 155)
+                val fullName = if (prefix.isNotEmpty()) "$prefix/$name" else name
+                val size = parseTarOctal(hdr, 124, 12)
+                val typeFlag = hdr[156].toInt().toChar()
+                val dataOffset = pos + 512L
+
+                if (fullName.isNotBlank() && typeFlag != '5' && !fullName.endsWith("/")) {
+                    entries.add(
+                        ZipSectionEntry(
+                            fileName = fullName,
+                            compressedSize = size,
+                            uncompressedSize = size,
+                            compressionMethod = 0,
+                            localHeaderOffset = dataOffset,
+                            isEncrypted = false,
+                            roleHint = describeFileRole(fullName),
+                            isTextPreviewable = isTextFileCandidate(fullName, size),
+                            containerType = ArchiveContainerType.TAR,
+                            isNestedArchive = isArchiveFileName(fullName)
+                        )
+                    )
+                }
+                val paddedSize = ((size + 511L) / 512L) * 512L
+                pos = dataOffset + paddedSize
+            }
+        }
+        return entries
+    }
+
+    fun inspectArchiveFile(file: File, fileName: String): Pair<ArchiveContainerType, List<ZipSectionEntry>> {
+        val lower = fileName.lowercase(Locale.US)
+        val header = ByteArray(4)
+        val hdrRead = runCatching {
+            RandomAccessFile(file, "r").use { it.read(header) }
+        }.getOrDefault(0)
+
+        if (hdrRead >= 4 && header.contentEquals(ZIP_MAGIC)) {
+            return ArchiveContainerType.ZIP to listEntriesFromPartFile(file)
+        }
+        if (hdrRead >= 3 && header[0] == GZIP_MAGIC[0] && header[1] == GZIP_MAGIC[1] && header[2] == GZIP_MAGIC[2]) {
+            val innerName = when {
+                lower.endsWith(".tar.gz") -> fileName.dropLast(3)
+                lower.endsWith(".tgz") -> fileName.dropLast(4) + ".tar"
+                lower.endsWith(".gz") -> fileName.dropLast(3).ifBlank { "payload.bin" }
+                else -> "${fileName}_unpacked"
+            }
+            return ArchiveContainerType.GZIP to listOf(
+                ZipSectionEntry(
+                    fileName = innerName,
+                    compressedSize = file.length(),
+                    uncompressedSize = file.length(),
+                    compressionMethod = -1,
+                    localHeaderOffset = 0L,
+                    isEncrypted = false,
+                    roleHint = if (innerName.endsWith(".tar", ignoreCase = true)) {
+                        "TAR-контейнер внутри GZIP"
+                    } else {
+                        describeFileRole(innerName)
+                    },
+                    isTextPreviewable = isTextFileCandidate(innerName, file.length()),
+                    containerType = ArchiveContainerType.GZIP,
+                    isNestedArchive = isArchiveFileName(innerName)
+                )
+            )
+        }
+        if (lower.endsWith(".tar") || hasTarUstarMagic(file)) {
+            return ArchiveContainerType.TAR to listTarEntries(file)
+        }
+        return ArchiveContainerType.ZIP to listEntriesFromPartFile(file)
+    }
+
+    fun readEntryPreview(
         sourceFile: File,
         baseOffset: Long,
         sectionSize: Long,
         entry: ZipSectionEntry
-    ): String {
+    ): EntryPreviewData {
         require(!entry.isEncrypted) { "Файл зашифрован паролем — предварительный просмотр недоступен" }
-        require(entry.uncompressedSize <= MAX_TEXT_PREVIEW_BYTES.toLong()) {
-            "Файл превышает лимит просмотра (256 КБ)"
+
+        val sample = openEntryInputStream(sourceFile, baseOffset, sectionSize, entry) { input ->
+            readLimited(input, MAX_TEXT_PREVIEW_BYTES)
         }
 
+        val textContent = decodeReadableText(sample)
+        val hexLen = minOf(sample.size, MAX_HEX_PREVIEW_BYTES)
+        val hexRows = formatBytesToHexRows(sample, hexLen)
+        val isZipOrGzMagic = (sample.size >= 4 && sample.sliceArray(0 until 4).contentEquals(ZIP_MAGIC)) ||
+            (sample.size >= 3 && sample[0] == GZIP_MAGIC[0] && sample[1] == GZIP_MAGIC[1] && sample[2] == GZIP_MAGIC[2])
+
+        return EntryPreviewData(
+            textContent = textContent,
+            hexRows = hexRows,
+            sampledBytes = sample.size,
+            totalUncompressedSize = entry.uncompressedSize,
+            detectedNestedArchive = entry.isNestedArchive || isZipOrGzMagic
+        )
+    }
+
+    fun exportEntryToUri(
+        context: Context,
+        sourceFile: File,
+        baseOffset: Long,
+        sectionSize: Long,
+        entry: ZipSectionEntry,
+        outputUri: Uri
+    ): Long {
+        require(!entry.isEncrypted) { "Файл зашифрован паролем" }
+        val buffer = ByteArray(FirmwareEngine.STREAM_BUFFER_SIZE)
+        var written = 0L
+        openEntryInputStream(sourceFile, baseOffset, sectionSize, entry) { input ->
+            context.contentResolver.openOutputStream(outputUri)?.use { out ->
+                written = copyStreamWithCount(input, out, buffer)
+            } ?: error("Не удалось сохранить файл ${entry.displayName}")
+        }
+        return written
+    }
+
+    fun extractEntryToTempFile(
+        sourceFile: File,
+        baseOffset: Long,
+        sectionSize: Long,
+        entry: ZipSectionEntry,
+        destFile: File
+    ): Long {
+        require(!entry.isEncrypted) { "Файл зашифрован паролем" }
+        destFile.parentFile?.mkdirs()
+        if (destFile.exists()) destFile.delete()
+        val buffer = ByteArray(FirmwareEngine.STREAM_BUFFER_SIZE)
+        return openEntryInputStream(sourceFile, baseOffset, sectionSize, entry) { input ->
+            destFile.outputStream().use { out ->
+                copyStreamWithCount(input, out, buffer)
+            }
+        }
+    }
+
+    private fun <T> openEntryInputStream(
+        sourceFile: File,
+        baseOffset: Long,
+        sectionSize: Long,
+        entry: ZipSectionEntry,
+        block: (InputStream) -> T
+    ): T {
         RandomAccessFile(sourceFile, "r").use { raf ->
             val fileLen = raf.length()
             val clampedEnd = minOf(baseOffset + sectionSize, fileLen)
-            val localPos = baseOffset + entry.localHeaderOffset
-            require(localPos + 30L <= clampedEnd) { "Некорректное смещение заголовка файла в ZIP" }
 
-            val localHdr = ByteArray(30)
-            raf.seek(localPos)
-            readFully(raf, localHdr, 30)
-            require(readU32LE(localHdr, 0) == LOCAL_SIGNATURE) {
-                "Повреждённый локальный заголовок ZIP"
-            }
-
-            val nameLen = readU16LE(localHdr, 26)
-            val extraLen = readU16LE(localHdr, 28)
-            val dataOffset = localPos + 30L + nameLen.toLong() + extraLen.toLong()
-            val maxAvail = (clampedEnd - dataOffset).coerceAtLeast(0L)
-            val readLimit = minOf(entry.compressedSize, maxAvail)
-            raf.seek(dataOffset)
-
-            val boundedStream = object : InputStream() {
-                private var remaining = readLimit
-                override fun read(): Int {
-                    if (remaining <= 0L) return -1
-                    val b = raf.read()
-                    if (b >= 0) remaining--
-                    return b
+            when (entry.containerType) {
+                ArchiveContainerType.TAR -> {
+                    val dataPos = baseOffset + entry.localHeaderOffset
+                    val maxAvail = (clampedEnd - dataPos).coerceAtLeast(0L)
+                    val limit = minOf(entry.uncompressedSize, maxAvail)
+                    raf.seek(dataPos)
+                    val bounded = BoundedRafInputStream(raf, limit)
+                    return block(bounded)
                 }
 
-                override fun read(b: ByteArray, off: Int, len: Int): Int {
-                    if (remaining <= 0L) return -1
-                    val toRead = minOf(len.toLong(), remaining).toInt()
-                    val n = raf.read(b, off, toRead)
-                    if (n > 0) remaining -= n.toLong()
-                    return n
+                ArchiveContainerType.GZIP -> {
+                    val maxAvail = (clampedEnd - baseOffset).coerceAtLeast(0L)
+                    raf.seek(baseOffset)
+                    val bounded = BoundedRafInputStream(raf, maxAvail)
+                    return GZIPInputStream(bounded, 64 * 1024).use(block)
                 }
-            }
 
-            val decodedBytes = when (entry.compressionMethod) {
-                0 -> readLimited(boundedStream, MAX_TEXT_PREVIEW_BYTES)
-                8 -> {
-                    val inflater = Inflater(true)
-                    try {
-                        InflaterInputStream(boundedStream, inflater).use { infIn ->
-                            readLimited(infIn, MAX_TEXT_PREVIEW_BYTES)
+                ArchiveContainerType.ZIP -> {
+                    val localPos = baseOffset + entry.localHeaderOffset
+                    require(localPos + 30L <= clampedEnd) { "Некорректное смещение заголовка файла в ZIP" }
+
+                    val localHdr = ByteArray(30)
+                    raf.seek(localPos)
+                    readFully(raf, localHdr, 30)
+                    require(readU32LE(localHdr, 0) == LOCAL_SIGNATURE) {
+                        "Повреждённый локальный заголовок ZIP"
+                    }
+
+                    val nameLen = readU16LE(localHdr, 26)
+                    val extraLen = readU16LE(localHdr, 28)
+                    val dataOffset = localPos + 30L + nameLen.toLong() + extraLen.toLong()
+                    val maxAvail = (clampedEnd - dataOffset).coerceAtLeast(0L)
+                    val readLimit = minOf(entry.compressedSize, maxAvail)
+                    raf.seek(dataOffset)
+
+                    val bounded = BoundedRafInputStream(raf, readLimit)
+                    return when (entry.compressionMethod) {
+                        0 -> block(bounded)
+                        8 -> {
+                            val inflater = Inflater(true)
+                            try {
+                                InflaterInputStream(bounded, inflater, 64 * 1024).use(block)
+                            } finally {
+                                inflater.end()
+                            }
                         }
-                    } finally {
-                        inflater.end()
+                        else -> error("Метод сжатия ZIP (${entry.compressionMethod}) не поддерживается")
                     }
                 }
-                else -> error("Метод сжатия ZIP (${entry.compressionMethod}) не поддерживается для просмотра")
             }
-
-            return String(decodedBytes, StandardCharsets.UTF_8)
         }
+    }
+
+    private fun decodeReadableText(bytes: ByteArray): String {
+        if (bytes.isEmpty()) return ""
+        val raw = String(bytes, StandardCharsets.UTF_8)
+        val sb = StringBuilder(raw.length)
+        for (ch in raw) {
+            when {
+                ch == '\n' || ch == '\r' || ch == '\t' -> sb.append(ch)
+                ch.code in 0x20..0x7E || ch.code >= 0xA0 -> sb.append(ch)
+                else -> sb.append('.')
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun formatBytesToHexRows(bytes: ByteArray, length: Int): List<HexRow> {
+        val rows = ArrayList<HexRow>((length + 15) / 16)
+        var rowStart = 0
+        while (rowStart < length) {
+            val rowEnd = minOf(rowStart + 16, length)
+            val hexList = ArrayList<String>(rowEnd - rowStart)
+            val ascii = StringBuilder(rowEnd - rowStart)
+            for (i in rowStart until rowEnd) {
+                val b = bytes[i]
+                hexList.add("%02X".format(Locale.US, b))
+                val v = b.toInt() and 0xFF
+                ascii.append(if (v in 0x20..0x7E) v.toChar() else '.')
+            }
+            rows.add(HexRow(offset = rowStart.toLong(), hexBytes = hexList, ascii = ascii.toString()))
+            rowStart += 16
+        }
+        return rows
+    }
+
+    private fun hasTarUstarMagic(file: File): Boolean {
+        if (file.length() < 265L) return false
+        val magic = ByteArray(5)
+        return runCatching {
+            RandomAccessFile(file, "r").use { raf ->
+                raf.seek(257L)
+                readUpTo(raf, magic, 5) == 5 &&
+                    String(magic, StandardCharsets.US_ASCII) == "ustar"
+            }
+        }.getOrDefault(false)
+    }
+
+    private fun parseTarString(buf: ByteArray, offset: Int, maxLen: Int): String {
+        var end = offset
+        val limit = minOf(buf.size, offset + maxLen)
+        while (end < limit && buf[end] != 0.toByte()) end++
+        return String(buf, offset, end - offset, StandardCharsets.UTF_8).trim()
+    }
+
+    private fun parseTarOctal(buf: ByteArray, offset: Int, maxLen: Int): Long {
+        val str = parseTarString(buf, offset, maxLen).trim()
+        if (str.isEmpty()) return 0L
+        return str.toLongOrNull(8) ?: 0L
+    }
+
+    private fun copyStreamWithCount(input: InputStream, output: OutputStream, buffer: ByteArray): Long {
+        var total = 0L
+        while (true) {
+            val read = input.read(buffer)
+            if (read <= 0) break
+            output.write(buffer, 0, read)
+            total += read.toLong()
+        }
+        return total
     }
 
     private fun readLimited(input: InputStream, maxBytes: Int): ByteArray {
@@ -289,6 +542,16 @@ object ZipSectionReader {
         }
     }
 
+    private fun readUpTo(raf: RandomAccessFile, buf: ByteArray, len: Int): Int {
+        var total = 0
+        while (total < len) {
+            val n = raf.read(buf, total, len - total)
+            if (n < 0) break
+            total += n
+        }
+        return total
+    }
+
     private fun readU16LE(buf: ByteArray, offset: Int): Int =
         (buf[offset].toInt() and 0xFF) or ((buf[offset + 1].toInt() and 0xFF) shl 8)
 
@@ -298,5 +561,25 @@ object ZipSectionReader {
         val b2 = buf[offset + 2].toLong() and 0xFFL
         val b3 = buf[offset + 3].toLong() and 0xFFL
         return b0 or (b1 shl 8) or (b2 shl 16) or (b3 shl 24)
+    }
+
+    private class BoundedRafInputStream(
+        private val raf: RandomAccessFile,
+        private var remaining: Long
+    ) : InputStream() {
+        override fun read(): Int {
+            if (remaining <= 0L) return -1
+            val b = raf.read()
+            if (b >= 0) remaining--
+            return b
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            if (remaining <= 0L) return -1
+            val toRead = minOf(len.toLong(), remaining).toInt()
+            val n = raf.read(b, off, toRead)
+            if (n > 0) remaining -= n.toLong()
+            return n
+        }
     }
 }

@@ -59,12 +59,21 @@
     <string name="zip_select_subtitle">Архив: %1$s</string>
     <string name="action_cancel">Отмена</string>
     <string name="action_close">Закрыть</string>
+    <string name="action_back">Назад</string>
     <string name="filter_all">Все</string>
     <string name="parts_filter_empty">В выбранной категории разделов нет</string>
     <string name="parts_contents">Содержимое</string>
+    <string name="parts_deep_scan">Сканировать внутри</string>
     <string name="zip_section_title">Содержимое секции</string>
-    <string name="zip_section_empty">В ZIP-секции не найдено файлов или архив повреждён</string>
+    <string name="zip_section_empty">В секции не найдено файлов или архив повреждён</string>
     <string name="zip_text_copy">Копировать</string>
+    <string name="viewer_mode_text">Текст</string>
+    <string name="viewer_mode_hex">HEX</string>
+    <string name="viewer_export_file">Экспортировать файл</string>
+    <string name="viewer_open_nested_archive">Открыть как архив</string>
+    <string name="deep_scan_title">Глубокий анализ секции</string>
+    <string name="deep_scan_empty">Встроенные образы (Boot, SquashFS, EXT4, DTB, ELF, ZIP/APK) не обнаружены.</string>
+    <string name="deep_scan_hex">HEX</string>
     <string name="critical_replace_title">Критичный раздел</string>
     <string name="critical_replace_confirm">Всё равно заменить</string>
 </resources>
