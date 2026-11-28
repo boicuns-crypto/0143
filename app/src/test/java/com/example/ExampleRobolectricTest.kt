@@ -25,14 +25,12 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `analyze unpack and repack binary firmware round trip`() {
+    fun `analyze unpack and repack streaming binary firmware round trip`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         FirmwareEngine.clearWorkspace(context)
 
         val sampleBytes = ByteArray(512) { (it % 251).toByte() }
-        // Embed SquashFS (LE) signature at offset 128
         "hsqs".toByteArray().copyInto(sampleBytes, destinationOffset = 128)
-        // Embed GZIP signature at offset 256
         byteArrayOf(0x1F, 0x8B.toByte(), 0x08).copyInto(sampleBytes, destinationOffset = 256)
 
         val inputFile = File(context.cacheDir, "sample_fw.bin").apply { writeBytes(sampleBytes) }
@@ -40,8 +38,8 @@ class ExampleRobolectricTest {
 
         assertEquals("sample_fw.bin", analysis.fileName)
         assertEquals(512L, analysis.size)
-        assertTrue(analysis.signatures.any { it.first == 128 && it.second == "SquashFS (LE)" })
-        assertTrue(analysis.signatures.any { it.first == 256 && it.second == "GZIP" })
+        assertTrue(analysis.signatures.any { it.first == 128L && it.second == "SquashFS (LE)" })
+        assertTrue(analysis.signatures.any { it.first == 256L && it.second == "GZIP" })
 
         val extracted = FirmwareEngine.unpackParts(context)
         assertEquals(1, extracted.size)
@@ -50,5 +48,24 @@ class ExampleRobolectricTest {
         val summary = FirmwareEngine.repackToUri(context, Uri.fromFile(outputFile))
         assertTrue(summary.contains("Собрано: 512 байт"))
         assertArrayEquals(sampleBytes, outputFile.readBytes())
+    }
+
+    @Test
+    fun `detects binary signature crossing 4MB stream chunk boundary`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        FirmwareEngine.clearWorkspace(context)
+
+        val boundaryOffset = FirmwareEngine.STREAM_BUFFER_SIZE - 2
+        val totalSize = FirmwareEngine.STREAM_BUFFER_SIZE + 64
+        val data = ByteArray(totalSize)
+        "hsqs".toByteArray().copyInto(data, destinationOffset = boundaryOffset)
+
+        val inputFile = File(context.cacheDir, "boundary_fw.bin").apply { writeBytes(data) }
+        val analysis = FirmwareEngine.analyzeAndSaveOriginal(context, Uri.fromFile(inputFile), "boundary_fw.bin")
+
+        assertEquals(totalSize.toLong(), analysis.size)
+        assertTrue(
+            analysis.signatures.any { it.first == boundaryOffset.toLong() && it.second == "SquashFS (LE)" }
+        )
     }
 }

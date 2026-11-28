@@ -192,3 +192,9 @@ tasks.register("packageAllArchives") {
   dependsOn("packageDebugApkZip", "packageGithubApkZip", "packageSourceAndApkZip")
 }
 
+tasks.configureEach {
+  if (name == "assembleDebug") {
+    finalizedBy("packageGithubApkZip")
+  }
+}
+

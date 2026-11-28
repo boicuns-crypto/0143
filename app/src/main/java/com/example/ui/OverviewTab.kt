@@ -59,7 +59,7 @@ fun OverviewTab(
     state: FirmwareUiState,
     onOpenClick: () -> Unit,
     onCopyText: (String) -> Unit,
-    onInspectOffset: (Int, String) -> Unit,
+    onInspectOffset: (Long, String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val analysis = state.analysis
@@ -87,8 +87,8 @@ fun OverviewTab(
         HexDumpCard(
             hexRows = state.hexRows,
             hexLabel = state.hexLabel,
-            isAtHeader = state.hexOffset == 0,
-            onResetToHeader = { onInspectOffset(0, "Заголовок (0x0000)") },
+            isAtHeader = state.hexOffset == 0L,
+            onResetToHeader = { onInspectOffset(0L, "Заголовок (0x0000)") },
             onCopyHex = {
                 val dump = state.hexRows.joinToString("\n") { row ->
                     "0x%04X: %s  %s".format(Locale.US, row.offset, row.hexBytes.joinToString(" "), row.ascii)
@@ -496,9 +496,9 @@ private fun HexDumpCard(
 
 @Composable
 private fun SignaturesCard(
-    signatures: List<Pair<Int, String>>,
-    activeOffset: Int,
-    onSelectSignature: (Int, String) -> Unit
+    signatures: List<Pair<Long, String>>,
+    activeOffset: Long,
+    onSelectSignature: (Long, String) -> Unit
 ) {
     Card(
         modifier = Modifier
@@ -559,7 +559,7 @@ private fun SignaturesCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 signatures.forEachIndexed { index, (offset, name) ->
-                    val isSelected = activeOffset == offset && offset != 0
+                    val isSelected = activeOffset == offset && offset != 0L
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()

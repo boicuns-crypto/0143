@@ -30,7 +30,7 @@ data class FirmwareUiState(
     val isBusy: Boolean = false,
     val analysis: AnalysisResult? = null,
     val hexRows: List<HexRow> = emptyList(),
-    val hexOffset: Int = 0,
+    val hexOffset: Long = 0L,
     val hexLabel: String = "Заголовок (0x0000)",
     val parts: List<ManifestPart> = emptyList(),
     val manifestDraft: String = "",
@@ -58,13 +58,13 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
             }
             if (snapshot != null) {
                 val hexRows = withContext(Dispatchers.IO) {
-                    FirmwareEngine.readHexSlice(getApplication(), 0, 64)
+                    FirmwareEngine.readHexSlice(getApplication(), 0L, 64)
                 }
                 _uiState.update {
                     it.copy(
                         analysis = snapshot.analysis,
                         hexRows = hexRows,
-                        hexOffset = 0,
+                        hexOffset = 0L,
                         hexLabel = "Заголовок (0x0000)",
                         parts = snapshot.parts,
                         manifestDraft = snapshot.manifestText,
@@ -100,9 +100,9 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                 runCatching {
                     val displayName = FirmwareEngine.resolveDisplayName(app, uri)
                     val analysis = FirmwareEngine.analyzeAndSaveOriginal(app, uri, displayName)
-                    val hexRows = FirmwareEngine.readHexSlice(app, 0, 64)
+                    val hexRows = FirmwareEngine.readHexSlice(app, 0L, 64)
                     val manifestText = FirmwareEngine.readManifestText(app)
-                    val parts = FirmwareEngine.readManifestParts(app)
+                    val parts = FirmwareEngine.readManifestParts(app, analysis.size)
                     Triple(analysis, hexRows, manifestText to parts)
                 }
             }
@@ -113,7 +113,7 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                         isBusy = false,
                         analysis = analysis,
                         hexRows = hexRows,
-                        hexOffset = 0,
+                        hexOffset = 0L,
                         hexLabel = "Заголовок (0x0000)",
                         parts = parts,
                         manifestDraft = manifestText,
@@ -135,7 +135,7 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun inspectHexAt(offset: Int, label: String) {
+    fun inspectHexAt(offset: Long, label: String) {
         viewModelScope.launch {
             val rows = withContext(Dispatchers.IO) {
                 FirmwareEngine.readHexSlice(getApplication(), offset, 64)
@@ -201,7 +201,7 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun replacePart(partName: String, maxSize: Int, inputUri: Uri) {
+    fun replacePart(partName: String, maxSize: Long, inputUri: Uri) {
         _uiState.update { it.copy(isBusy = true, errorMessage = null) }
         viewModelScope.launch {
             val app = getApplication<Application>()
