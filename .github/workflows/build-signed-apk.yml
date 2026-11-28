@@ -1,0 +1,66 @@
+name: Build Signed APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch: # Кнопка ручного запуска прямо с телефона в браузере
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Скачать код репозитория
+        uses: actions/checkout@v4
+
+      - name: Установить Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Установить Gradle 9.3.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.3.1'
+
+      - name: Подготовить временный keystore для этапа сборки
+        run: |
+          keytool -genkeypair -v \
+            -keystore /tmp/temp-upload.jks \
+            -alias upload \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 1 \
+            -storepass tempstorepass \
+            -keypass tempstorepass \
+            -dname "CN=CI, OU=Build, O=FwTool, L=Unknown, S=Unknown, C=US"
+
+      - name: Собрать Release APK
+        env:
+          KEYSTORE_PATH: /tmp/temp-upload.jks
+          STORE_PASSWORD: tempstorepass
+          KEY_PASSWORD: tempstorepass
+        run: |
+          if [ -f "./gradlew" ]; then
+            chmod +x gradlew
+            ./gradlew assembleRelease
+          else
+            gradle assembleRelease
+          fi
+
+      - name: Подписать APK
+        id: sign_app
+        uses: r0adkll/sign-android-release@v1
+        with:
+          releaseDirectory: app/build/outputs/apk/release
+          signingKeyBase64: ${{ secrets.SIGNING_KEY }}
+          alias: ${{ secrets.ALIAS }}
+          keyStorePassword: ${{ secrets.KEY_STORE_PASSWORD }}
+          keyPassword: ${{ secrets.KEY_PASSWORD }}
+
+      - name: Сохранить готовый APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: fwtool-release-signed
+          path: ${{ steps.sign_app.outputs.signedReleaseFile }}
