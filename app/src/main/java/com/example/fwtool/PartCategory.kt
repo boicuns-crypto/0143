@@ -12,7 +12,7 @@ enum class PartCategory(
     OS_KERNEL("OS / Система", "OS"),
     DRIVERS("Драйвера", "Драйвера"),
     APPS("Программы", "Программы"),
-    DATA_UNKNOWN("Данные / Прочее", "Данные");
+    DATA_UNKNOWN("Данные / Метаданные", "Данные");
 
     companion object {
         fun fromNameOrDefault(raw: String?): PartCategory =
@@ -20,9 +20,28 @@ enum class PartCategory(
     }
 }
 
+enum class PartRisk(val label: String) {
+    SAFE("Безопасно"),
+    CAUTION("Осторожно"),
+    CRITICAL("Критично");
+
+    companion object {
+        fun fromNameOrNull(raw: String?): PartRisk? =
+            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) }
+
+        fun defaultForCategory(category: PartCategory): PartRisk = when (category) {
+            PartCategory.BOOTLOADER -> CRITICAL
+            PartCategory.APPS -> SAFE
+            PartCategory.OS_KERNEL, PartCategory.DRIVERS, PartCategory.DATA_UNKNOWN -> CAUTION
+        }
+    }
+}
+
 data class PartClassification(
     val category: PartCategory,
-    val summary: String
+    val friendlyTitle: String,
+    val summary: String,
+    val risk: PartRisk
 )
 
 object PartClassifier {
@@ -43,15 +62,43 @@ object PartClassifier {
         raf: RandomAccessFile,
         offset: Long,
         partSize: Long,
-        partName: String = ""
+        partName: String = "",
+        isZipHint: Boolean = false
     ): PartClassification {
         val fileLen = raf.length()
         if (offset < 0L || offset >= fileLen || partSize <= 0L) {
-            return PartClassification(PartCategory.DATA_UNKNOWN, "Пустой или некорректный диапазон")
+            return PartClassification(
+                category = PartCategory.DATA_UNKNOWN,
+                friendlyTitle = "Служебный / пустой блок",
+                summary = "Диапазон данных отсутствует или выходит за пределы образа.",
+                risk = PartRisk.CAUTION
+            )
         }
+
+        // Проверяем, является ли секция ZIP-архивом
+        val header4 = ByteArray(4)
+        raf.seek(offset)
+        val hdrRead = raf.read(header4)
+        val looksLikeZip = isZipHint ||
+            partName.endsWith(".zip", ignoreCase = true) ||
+            (hdrRead == 4 && header4.contentEquals(ZIP_MAGIC))
+
+        if (looksLikeZip) {
+            val entries = runCatching { ZipSectionReader.listEntries(raf, offset, partSize) }
+                .getOrDefault(emptyList())
+            if (entries.isNotEmpty()) {
+                return classifyZipEntries(entries)
+            }
+        }
+
         val toRead = minOf(SAMPLE_SIZE_BYTES.toLong(), partSize, fileLen - offset).toInt()
         if (toRead <= 0) {
-            return PartClassification(PartCategory.DATA_UNKNOWN, "Неизвестные бинарные данные")
+            return PartClassification(
+                category = PartCategory.DATA_UNKNOWN,
+                friendlyTitle = "Данные и параметры",
+                summary = "Служебный бинарный раздел прошивки.",
+                risk = PartRisk.CAUTION
+            )
         }
 
         val sample = ByteArray(toRead)
@@ -66,9 +113,102 @@ object PartClassifier {
         return classifySample(sample, total, partName)
     }
 
+    fun classifyZipEntries(entries: List<ZipSectionEntry>): PartClassification {
+        val names = entries.map { it.fileName.lowercase(Locale.US) }
+
+        val hasSignatureFiles = names.any { n ->
+            n.endsWith(".sig") || n.endsWith(".cert") || n.endsWith(".pem") || n.endsWith(".rsa")
+        }
+        val hasMetadataMarkers = names.any { n ->
+            n.endsWith(".md5") || n.endsWith(".sha") || n.endsWith(".sha1") || n.endsWith(".sha256") ||
+                n.contains("manifest") || n.contains("checksum") || n.contains("version")
+        }
+        val hasScriptOrMcu = names.any { n ->
+            n.endsWith(".sh") || n.contains("updater-script") || n.contains("mcu") || n.contains("can")
+        }
+        val hasBootloaderMarkers = names.any { n ->
+            n.contains("u-boot") || n.contains("uboot") || n.contains("bootloader") ||
+                n.contains("gpt") || n.contains("spl")
+        }
+        val hasOsImages = names.any { n ->
+            n.contains("boot.img") || n.contains("system.img") || n.contains("recovery.img") ||
+                n.contains("rootfs") || n.contains("super.img")
+        }
+        val hasDriverMarkers = names.any { n ->
+            n.endsWith(".ko") || n.endsWith(".dtb") || n.contains("vendor") ||
+                n.contains("wifi") || n.contains("bt_fw")
+        }
+        val hasAppOrMediaMarkers = names.any { n ->
+            n.endsWith(".apk") || n.contains("bootanimation") || n.contains("/app/") ||
+                n.endsWith(".png") || n.endsWith(".jpg") || n.endsWith(".bmp") || n.contains("logo")
+        }
+
+        return when {
+            hasBootloaderMarkers -> PartClassification(
+                category = PartCategory.BOOTLOADER,
+                friendlyTitle = "Пакет загрузчика",
+                summary = "Содержит образы загрузчика или разметки памяти. Некорректная замена опасна.",
+                risk = PartRisk.CRITICAL
+            )
+            hasSignatureFiles -> PartClassification(
+                category = PartCategory.DATA_UNKNOWN,
+                friendlyTitle = "Метаданные и проверка целостности",
+                summary = "Содержит цифровые подписи (.sig/.cert) и контрольные суммы. Магнитола проверяет их перед прошивкой.",
+                risk = PartRisk.CRITICAL
+            )
+            hasMetadataMarkers && !hasScriptOrMcu && !hasAppOrMediaMarkers -> PartClassification(
+                category = PartCategory.DATA_UNKNOWN,
+                friendlyTitle = "Метаданные и контрольные суммы",
+                summary = "Содержит список файлов и контрольные суммы. Магнитола сверяет их перед началом прошивки.",
+                risk = PartRisk.CAUTION
+            )
+            hasScriptOrMcu -> PartClassification(
+                category = PartCategory.DRIVERS,
+                friendlyTitle = "Скрипты обновления / прошивка MCU",
+                summary = "Сценарии установки (.sh / updater-script) и микропрограмма контроллера MCU / CAN-шины.",
+                risk = PartRisk.CAUTION
+            )
+            hasOsImages -> PartClassification(
+                category = PartCategory.OS_KERNEL,
+                friendlyTitle = "Ядро и система (OS)",
+                summary = "Архив с образами ядра, восстановления или корневой системы Android/Linux.",
+                risk = PartRisk.CAUTION
+            )
+            hasDriverMarkers -> PartClassification(
+                category = PartCategory.DRIVERS,
+                friendlyTitle = "Драйвера и железо",
+                summary = "Содержит модули ядра (.ko), DTB или прошивки периферийных контроллеров.",
+                risk = PartRisk.CAUTION
+            )
+            hasAppOrMediaMarkers -> PartClassification(
+                category = PartCategory.APPS,
+                friendlyTitle = "Программы и оформление",
+                summary = "Приложения Android (.apk), анимация загрузки (bootanimation) и графические ресурсы.",
+                risk = PartRisk.SAFE
+            )
+            hasMetadataMarkers -> PartClassification(
+                category = PartCategory.DATA_UNKNOWN,
+                friendlyTitle = "Метаданные и контрольные суммы",
+                summary = "Содержит манифесты, версии и контрольные суммы для проверки пакета обновления.",
+                risk = PartRisk.CAUTION
+            )
+            else -> PartClassification(
+                category = PartCategory.DATA_UNKNOWN,
+                friendlyTitle = "Архив данных (${entries.size} файл.)",
+                summary = "Вложенный ZIP-пакет прошивки. Откройте «Содержимое», чтобы просмотреть файлы.",
+                risk = PartRisk.CAUTION
+            )
+        }
+    }
+
     fun classifySample(sample: ByteArray, length: Int, partName: String = ""): PartClassification {
         if (length <= 0) {
-            return PartClassification(PartCategory.DATA_UNKNOWN, "Неизвестные бинарные данные")
+            return PartClassification(
+                category = PartCategory.DATA_UNKNOWN,
+                friendlyTitle = "Данные и конфигурация",
+                summary = "Служебный бинарный блок прошивки.",
+                risk = PartRisk.CAUTION
+            )
         }
 
         val hasUBoot = containsBytes(sample, length, UBOOT_MAGIC, maxScan = minOf(length, 4096))
@@ -86,12 +226,22 @@ object PartClassifier {
         val asciiLower = extractAsciiLower(sample, length)
         val nameLower = partName.lowercase(Locale.US)
 
-        // 1. BOOTLOADER
+        // 1. BOOTLOADER (Критично)
         if (hasUBoot) {
-            return PartClassification(PartCategory.BOOTLOADER, "Загрузчик U-Boot (uImage)")
+            return PartClassification(
+                category = PartCategory.BOOTLOADER,
+                friendlyTitle = "Загрузчик U-Boot",
+                summary = "Отвечает за первичный запуск платы и передачу управления ОС. Ошибка приведёт к «кирпичу».",
+                risk = PartRisk.CRITICAL
+            )
         }
         if (hasGpt) {
-            return PartClassification(PartCategory.BOOTLOADER, "Таблица разделов GPT (EFI PART)")
+            return PartClassification(
+                category = PartCategory.BOOTLOADER,
+                friendlyTitle = "Таблица разделов (GPT)",
+                summary = "Определяет разметку внутренней памяти устройства. Повреждение нарушит загрузку.",
+                risk = PartRisk.CRITICAL
+            )
         }
         if (
             containsAny(asciiLower, "u-boot", "fastboot", "little kernel", "lk_boot") ||
@@ -99,30 +249,45 @@ object PartClassifier {
             containsWord(asciiLower, "lk") ||
             containsAny(nameLower, "uboot", "u_boot", "bootloader", "gpt", "spl", "fastboot", "lk")
         ) {
-            val detail = when {
-                asciiLower.contains("fastboot") || nameLower.contains("fastboot") -> "Загрузчик Fastboot"
-                asciiLower.contains("u-boot") || nameLower.contains("uboot") -> "Загрузчик U-Boot / SPL"
-                else -> "Загрузчик SPL / LK"
-            }
-            return PartClassification(PartCategory.BOOTLOADER, detail)
+            return PartClassification(
+                category = PartCategory.BOOTLOADER,
+                friendlyTitle = "Загрузчик системы",
+                summary = "Низкоуровневый загрузчик (SPL / Fastboot / LK). Критичен для запуска магнитолы.",
+                risk = PartRisk.CRITICAL
+            )
         }
 
-        // 2. OS / KERNEL
+        // Цифровые подписи / сертификаты в бинарнике -> Критично
+        if (containsAny(asciiLower, ".sig", ".cert", "-----begin certificate", "-----begin rsa")) {
+            return PartClassification(
+                category = PartCategory.DATA_UNKNOWN,
+                friendlyTitle = "Цифровые подписи и сертификаты",
+                summary = "Ключи и подписи проверки подлинности прошивки. Повреждение заблокирует установку.",
+                risk = PartRisk.CRITICAL
+            )
+        }
+
+        // 2. OS / KERNEL (Осторожно)
         if (hasAndroidBoot) {
-            val detail = if (asciiLower.contains("recovery") || nameLower.contains("recovery")) {
-                "Образ восстановления Android (recovery.img)"
-            } else {
-                "Ядро Android / boot.img"
-            }
-            return PartClassification(PartCategory.OS_KERNEL, detail)
+            val isRec = asciiLower.contains("recovery") || nameLower.contains("recovery")
+            return PartClassification(
+                category = PartCategory.OS_KERNEL,
+                friendlyTitle = if (isRec) "Образ восстановления (Recovery)" else "Ядро и система (boot.img)",
+                summary = if (isRec) {
+                    "Режим аварийного восстановления и установки обновлений Android."
+                } else {
+                    "Содержит ядро Linux/Android и стартовый ramdisk для запуска системы."
+                },
+                risk = PartRisk.CAUTION
+            )
         }
         if (containsAny(asciiLower, "linux version", "init.rc", "system.img", "build.prop")) {
-            val detail = when {
-                asciiLower.contains("linux version") -> "Ядро Linux / boot-образ"
-                asciiLower.contains("build.prop") || asciiLower.contains("system.img") -> "Системный раздел Android (system)"
-                else -> "Системная конфигурация ОС (init.rc)"
-            }
-            return PartClassification(PartCategory.OS_KERNEL, detail)
+            return PartClassification(
+                category = PartCategory.OS_KERNEL,
+                friendlyTitle = "Ядро и система (OS)",
+                summary = "Компоненты операционной системы Android/Linux, службы запуска и системные параметры.",
+                risk = PartRisk.CAUTION
+            )
         }
 
         val hasOsPaths = containsAny(asciiLower, "/system", "/etc/", "/bin/", "build.prop")
@@ -144,34 +309,37 @@ object PartClassifier {
             "classes.dex",
             "/app/",
             "/priv-app/"
-        ) || containsAny(nameLower, "app", "apk", "priv_app")
+        ) || containsAny(nameLower, "app", "apk", "priv_app", "logo", "bootanimation")
 
-        // 3. APPS (явные Android-приложения / пакеты)
+        // 3. APPS / Графика (Безопасно)
         if (hasAppMarkers) {
-            val detail = when {
-                hasZip || asciiLower.contains("androidmanifest.xml") || asciiLower.contains("classes.dex") ->
-                    "Пакет приложения Android (APK / DEX)"
-                asciiLower.contains("/priv-app/") -> "Системные приложения (/priv-app/)"
-                else -> "Пользовательские программы (/app/, .apk)"
-            }
-            return PartClassification(PartCategory.APPS, detail)
+            return PartClassification(
+                category = PartCategory.APPS,
+                friendlyTitle = "Приложения и графика",
+                summary = if (hasZip || asciiLower.contains("androidmanifest.xml")) {
+                    "Пакет приложений Android (.apk) или пользовательских программ интерфейса."
+                } else {
+                    "Программы, иконки и визуальные ресурсы пользовательского уровня."
+                },
+                risk = PartRisk.SAFE
+            )
         }
 
-        // 4. DRIVERS
-        if (hasDtb) {
-            return PartClassification(PartCategory.DRIVERS, "Device Tree Blob (DTB) / описание железа")
-        }
-        if (hasDriverMarkers) {
-            val detail = when {
-                asciiLower.contains("/vendor") || asciiLower.contains("/lib/modules") || asciiLower.contains(".ko") ->
-                    "Модули ядра и драйвера (vendor / .ko)"
-                asciiLower.contains("mcu") || asciiLower.contains("canbus") ->
-                    "Прошивка контроллера MCU / CAN-bus"
-                asciiLower.contains("wifi") || asciiLower.contains("bt_fw") ->
-                    "Драйвера и прошивка Wi-Fi / Bluetooth"
-                else -> "Драйвера и аппаратные модули"
-            }
-            return PartClassification(PartCategory.DRIVERS, detail)
+        // 4. DRIVERS (Осторожно)
+        if (hasDtb || hasDriverMarkers) {
+            return PartClassification(
+                category = PartCategory.DRIVERS,
+                friendlyTitle = "Драйвера и железо",
+                summary = when {
+                    hasDtb -> "Таблица оборудования (Device Tree Blob) для инициализации экрана, звука и портов."
+                    asciiLower.contains("mcu") || asciiLower.contains("canbus") ->
+                        "Прошивка контроллера MCU / CAN-адаптера автомобиля (кнопки руля, климат, питание)."
+                    asciiLower.contains("wifi") || asciiLower.contains("bt_fw") ->
+                        "Микропрограммы и драйвера беспроводных модулей Wi-Fi и Bluetooth."
+                    else -> "Модули ядра (.ko) и драйвера аппаратных компонентов (/vendor)."
+                },
+                risk = PartRisk.CAUTION
+            )
         }
 
         // 5. Файловые системы ОС (SquashFS / EXT4 / UBIFS)
@@ -181,28 +349,55 @@ object PartClassifier {
                 hasExt4 -> "EXT4"
                 else -> "UBIFS"
             }
-            val detail = if (hasOsPaths) {
-                "Файловая система ОС $fsName (/system, /etc, /bin)"
-            } else {
-                "Образ файловой системы ОС ($fsName)"
-            }
-            return PartClassification(PartCategory.OS_KERNEL, detail)
+            return PartClassification(
+                category = PartCategory.OS_KERNEL,
+                friendlyTitle = "Ядро и система ($fsName)",
+                summary = if (hasOsPaths) {
+                    "Образ корневой файловой системы ОС ($fsName) с каталогами /system, /etc и /bin."
+                } else {
+                    "Образ файловой системы ($fsName) с системными файлами прошивки."
+                },
+                risk = PartRisk.CAUTION
+            )
         }
 
-        // 6. Пользовательские ELF-бинарники -> APPS
+        // 6. Пользовательские ELF-бинарники -> APPS (Безопасно)
         if (hasElf) {
-            return PartClassification(PartCategory.APPS, "Исполняемый ELF-бинарник (user-space)")
+            return PartClassification(
+                category = PartCategory.APPS,
+                friendlyTitle = "Программы и утилиты (ELF)",
+                summary = "Исполняемый бинарник пользовательского уровня (приложение или сервис).",
+                risk = PartRisk.SAFE
+            )
         }
 
         if (hasOsPaths) {
-            return PartClassification(PartCategory.OS_KERNEL, "Системные файлы ОС (/system, /etc, /bin)")
+            return PartClassification(
+                category = PartCategory.OS_KERNEL,
+                friendlyTitle = "Ядро и система (OS)",
+                summary = "Системные каталоги и конфигурационные файлы операционной системы.",
+                risk = PartRisk.CAUTION
+            )
         }
 
-        return PartClassification(PartCategory.DATA_UNKNOWN, "Пользовательские данные / прочий раздел")
+        if (containsAny(asciiLower, "png", "jfif", "bmp", "bootanimation", "splash")) {
+            return PartClassification(
+                category = PartCategory.APPS,
+                friendlyTitle = "Графика и заставка",
+                summary = "Логотип загрузки, картинки и элементы оформления интерфейса.",
+                risk = PartRisk.SAFE
+            )
+        }
+
+        return PartClassification(
+            category = PartCategory.DATA_UNKNOWN,
+            friendlyTitle = "Данные и конфигурация",
+            summary = "Вспомогательный бинарный раздел или пользовательские настройки.",
+            risk = PartRisk.CAUTION
+        )
     }
 
     private fun hasExt4Superblock(sample: ByteArray, length: Int): Boolean {
-        // В EXT2/3/4 магическое число 0xEF53 (LE: 0x53 0xEF) лежит по смещению 1024 + 0x38 = 0x438
         val magicOffset = 0x438
         if (length <= magicOffset + 1) return false
         return sample[magicOffset] == 0x53.toByte() && sample[magicOffset + 1] == 0xEF.toByte()

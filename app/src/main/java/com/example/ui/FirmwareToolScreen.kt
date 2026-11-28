@@ -78,6 +78,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.fwtool.ManifestPart
+import com.example.fwtool.PartRisk
 
 private data class NavDestination(
     val tab: ToolTab,
@@ -105,6 +106,7 @@ fun FirmwareToolScreen(
 
     var pendingExportPart by remember { mutableStateOf<ManifestPart?>(null) }
     var pendingReplacePart by remember { mutableStateOf<ManifestPart?>(null) }
+    var criticalWarningPart by remember { mutableStateOf<ManifestPart?>(null) }
 
     BackHandler(enabled = state.selectedTab != ToolTab.OVERVIEW) {
         viewModel.selectTab(ToolTab.OVERVIEW)
@@ -370,13 +372,18 @@ fun FirmwareToolScreen(
                                 state = state,
                                 onUnpackClick = viewModel::unpackParts,
                                 onSelectCategoryFilter = viewModel::selectCategoryFilter,
+                                onInspectZipSection = viewModel::openZipSectionContents,
                                 onExportPart = { part ->
                                     pendingExportPart = part
                                     exportPartLauncher.launch(part.name)
                                 },
                                 onReplacePart = { part ->
-                                    pendingReplacePart = part
-                                    replacePartLauncher.launch(arrayOf("*/*"))
+                                    if (part.risk == PartRisk.CRITICAL) {
+                                        criticalWarningPart = part
+                                    } else {
+                                        pendingReplacePart = part
+                                        replacePartLauncher.launch(arrayOf("*/*"))
+                                    }
                                 }
                             )
                             ToolTab.MANIFEST -> ManifestTab(
@@ -407,6 +414,36 @@ fun FirmwareToolScreen(
                 onDismiss = viewModel::cancelZipDialog
             )
             ZipDialogState.Hidden -> Unit
+        }
+
+        state.zipSectionViewer?.let { viewerState ->
+            ZipSectionContentsDialog(
+                state = viewerState,
+                onSelectEntry = { entry ->
+                    viewModel.openZipTextEntry(viewerState.part, entry)
+                },
+                onDismiss = viewModel::closeZipSectionContents
+            )
+        }
+
+        state.zipTextPreview?.let { previewState ->
+            ZipTextPreviewDialog(
+                state = previewState,
+                onCopyText = copyToClipboard,
+                onDismiss = viewModel::closeZipTextPreview
+            )
+        }
+
+        criticalWarningPart?.let { critPart ->
+            CriticalReplaceWarningDialog(
+                part = critPart,
+                onConfirmReplace = {
+                    criticalWarningPart = null
+                    pendingReplacePart = critPart
+                    replacePartLauncher.launch(arrayOf("*/*"))
+                },
+                onDismiss = { criticalWarningPart = null }
+            )
         }
     }
 }

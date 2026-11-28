@@ -81,7 +81,8 @@ fun OverviewTab(
     ) {
         FileTelemetryCard(
             analysis = analysis,
-            onCopyText = onCopyText
+            onCopyText = onCopyText,
+            onInspectOffset = onInspectOffset
         )
 
         HexDumpCard(
@@ -245,7 +246,8 @@ private fun WorkflowHintRow(step: String, text: String) {
 @Composable
 private fun FileTelemetryCard(
     analysis: AnalysisResult,
-    onCopyText: (String) -> Unit
+    onCopyText: (String) -> Unit,
+    onInspectOffset: (Long, String) -> Unit
 ) {
     Card(
         modifier = Modifier
@@ -294,6 +296,40 @@ private fun FileTelemetryCard(
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onTertiaryContainer,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
+            }
+
+            analysis.desaInfo?.let { desa ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(MaterialTheme.shapes.small)
+                        .background(MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f))
+                        .clickable {
+                            onInspectOffset(
+                                desa.postTableOffset,
+                                "После таблицы DESA (0x%04X)".format(Locale.US, desa.postTableOffset)
+                            )
+                        }
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                        .testTag("desa_container_banner"),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = "Формат: DESA (секций: ${desa.partCount}, версия: ${desa.version})",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                    )
+                    Text(
+                        text = "После таблицы (0x%04X): ${desa.postTableHex}".format(
+                            Locale.US,
+                            desa.postTableOffset
+                        ),
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer
                     )
                 }
             }

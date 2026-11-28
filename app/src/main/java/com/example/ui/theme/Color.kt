@@ -90,3 +90,20 @@ val CatDataFgDark = Color(0xFFCBD5E1)
 val CatDataBgLight = Color(0xFFE2E8F0)
 val CatDataFgLight = Color(0xFF334155)
 
+// Risk Indicator Colors
+val RiskSafeBgDark = Color(0xFF064E3B)
+val RiskSafeFgDark = Color(0xFF6EE7B7)
+val RiskSafeBgLight = Color(0xFFD1FAE5)
+val RiskSafeFgLight = Color(0xFF047857)
+
+val RiskCautionBgDark = Color(0xFF451A03)
+val RiskCautionFgDark = Color(0xFFFCD34D)
+val RiskCautionBgLight = Color(0xFFFEF3C7)
+val RiskCautionFgLight = Color(0xFFB45309)
+
+val RiskCriticalBgDark = Color(0xFF5C1414)
+val RiskCriticalFgDark = Color(0xFFFCA5A5)
+val RiskCriticalBgLight = Color(0xFFFEE2E2)
+val RiskCriticalFgLight = Color(0xFFB91C1C)
+
+

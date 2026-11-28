@@ -58,6 +58,13 @@
     <string name="zip_select_title">Выберите файл из ZIP-архива</string>
     <string name="zip_select_subtitle">Архив: %1$s</string>
     <string name="action_cancel">Отмена</string>
+    <string name="action_close">Закрыть</string>
     <string name="filter_all">Все</string>
     <string name="parts_filter_empty">В выбранной категории разделов нет</string>
+    <string name="parts_contents">Содержимое</string>
+    <string name="zip_section_title">Содержимое секции</string>
+    <string name="zip_section_empty">В ZIP-секции не найдено файлов или архив повреждён</string>
+    <string name="zip_text_copy">Копировать</string>
+    <string name="critical_replace_title">Критичный раздел</string>
+    <string name="critical_replace_confirm">Всё равно заменить</string>
 </resources>

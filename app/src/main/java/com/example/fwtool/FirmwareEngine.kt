@@ -14,13 +14,34 @@ import java.util.Arrays
 import java.util.Locale
 import java.util.zip.CRC32
 
+data class DesaEntry(
+    val index: Int,
+    val id: Long,
+    val flags: Long,
+    val offset: Long,
+    val size: Long,
+    val isZip: Boolean
+) {
+    val fileName: String
+        get() = if (isZip) "desa_part_$index.zip" else "desa_part_$index.bin"
+}
+
+data class DesaInfo(
+    val partCount: Long,
+    val version: Long,
+    val postTableOffset: Long,
+    val postTableHex: String,
+    val entries: List<DesaEntry>
+)
+
 data class AnalysisResult(
     val fileName: String,
     val size: Long,
     val sha256: String,
     val crc32: String,
     val headerHex: String,
-    val signatures: List<Pair<Long, String>>
+    val signatures: List<Pair<Long, String>>,
+    val desaInfo: DesaInfo? = null
 )
 
 data class HexRow(
@@ -35,7 +56,10 @@ data class ManifestPart(
     val size: Long,
     val padByte: Int,
     val category: PartCategory = PartCategory.DATA_UNKNOWN,
+    val friendlyTitle: String = "",
     val summary: String = "",
+    val risk: PartRisk = PartRisk.CAUTION,
+    val isZipSection: Boolean = false,
     val isExtracted: Boolean,
     val extractedSize: Long?,
     val isModified: Boolean
@@ -50,6 +74,13 @@ data class WorkspaceSnapshot(
 object FirmwareEngine {
 
     const val STREAM_BUFFER_SIZE = 4 * 1024 * 1024 // 4 МБ
+
+    private const val DESA_HEADER_SIZE = 12L // 0x00..0x0B
+    private const val DESA_ENTRY_SIZE = 16L  // id(4) + flags(4) + offset(4) + size(4)
+    private const val MAX_DESA_PARTS = 4096L
+
+    private val DESA_MAGIC = byteArrayOf(0x44, 0x45, 0x53, 0x41) // "DESA"
+    private val ZIP_MAGIC = byteArrayOf(0x50, 0x4B, 0x03, 0x04)
 
     private val SIGNATURES = linkedMapOf(
         "GPT (EFI PART)" to "EFI PART".toByteArray(),
@@ -114,7 +145,7 @@ object FirmwareEngine {
         }
 
         val expectedSize = resolveFileSize(context, uri)
-        val analysis = try {
+        val rawAnalysis = try {
             context.contentResolver.openInputStream(uri)?.use { input ->
                 origFile.outputStream().use { output ->
                     analyzeStream(
@@ -130,6 +161,9 @@ object FirmwareEngine {
             if (origFile.exists()) origFile.delete()
             throw t
         }
+
+        val desaInfo = parseDesaInfoIfPresent(origFile)
+        val analysis = rawAnalysis.copy(desaInfo = desaInfo)
 
         buildAndWriteClassifiedManifest(origFile, File(dir, "manifest.json"), analysis)
         return analysis
@@ -152,7 +186,7 @@ object FirmwareEngine {
         }
 
         val expectedSize = sourceFile.length().takeIf { it > 0L }
-        val analysis = try {
+        val rawAnalysis = try {
             if (sourceFile.renameTo(origFile)) {
                 origFile.inputStream().use { input ->
                     analyzeStream(
@@ -185,6 +219,9 @@ object FirmwareEngine {
             }
         }
 
+        val desaInfo = parseDesaInfoIfPresent(origFile)
+        val analysis = rawAnalysis.copy(desaInfo = desaInfo)
+
         buildAndWriteClassifiedManifest(origFile, File(dir, "manifest.json"), analysis)
         return analysis
     }
@@ -202,15 +239,101 @@ object FirmwareEngine {
             JSONObject(manifestText).optString("original_name", "firmware.bin")
         }.getOrDefault("firmware.bin").ifBlank { "firmware.bin" }
 
-        val analysis = origFile.inputStream().use { input ->
+        val rawAnalysis = origFile.inputStream().use { input ->
             analyzeStream(input = input, copyOutput = null, displayName = displayName)
         }
+        val desaInfo = parseDesaInfoIfPresent(origFile)
+        val analysis = rawAnalysis.copy(desaInfo = desaInfo)
         val parts = readManifestParts(context, origFile.length())
         return WorkspaceSnapshot(
             analysis = analysis,
             manifestText = manifestText,
             parts = parts
         )
+    }
+
+    fun parseDesaInfoIfPresent(origFile: File): DesaInfo? {
+        if (!origFile.exists() || origFile.length() < DESA_HEADER_SIZE) return null
+        return RandomAccessFile(origFile, "r").use { raf ->
+            val fileLen = raf.length()
+            val header = ByteArray(12)
+            raf.seek(0L)
+            raf.readFully(header)
+            if (!header.sliceArray(0 until 4).contentEquals(DESA_MAGIC)) {
+                return@use null
+            }
+
+            val partCount = readUInt32LE(header, 4)
+            val version = readUInt32LE(header, 8)
+            val tableEnd = DESA_HEADER_SIZE + partCount * DESA_ENTRY_SIZE
+            if (partCount <= 0L || partCount > MAX_DESA_PARTS || tableEnd > fileLen) {
+                return@use null
+            }
+
+            val entryBuf = ByteArray(16)
+            val magicBuf = ByteArray(4)
+            val entries = ArrayList<DesaEntry>(partCount.toInt())
+
+            for (i in 0 until partCount.toInt()) {
+                raf.seek(DESA_HEADER_SIZE + i * DESA_ENTRY_SIZE)
+                raf.readFully(entryBuf)
+                val id = readUInt32LE(entryBuf, 0)
+                val flags = readUInt32LE(entryBuf, 4)
+                val offset = readUInt32LE(entryBuf, 8)
+                val size = readUInt32LE(entryBuf, 12)
+
+                val isZip = if (offset in 0L until fileLen && size >= 4L && offset + 4L <= fileLen) {
+                    raf.seek(offset)
+                    raf.readFully(magicBuf)
+                    magicBuf.contentEquals(ZIP_MAGIC)
+                } else {
+                    false
+                }
+
+                entries.add(
+                    DesaEntry(
+                        index = i,
+                        id = id,
+                        flags = flags,
+                        offset = offset,
+                        size = size,
+                        isZip = isZip
+                    )
+                )
+            }
+
+            val postLen = minOf(4L, (fileLen - tableEnd).coerceAtLeast(0L)).toInt()
+            val postHex = if (postLen > 0) {
+                val postBytes = ByteArray(postLen)
+                raf.seek(tableEnd)
+                raf.readFully(postBytes)
+                postBytes.joinToString(" ") { "%02X".format(Locale.US, it) }
+            } else {
+                "—"
+            }
+
+            DesaInfo(
+                partCount = partCount,
+                version = version,
+                postTableOffset = tableEnd,
+                postTableHex = postHex,
+                entries = entries
+            )
+        }
+    }
+
+    fun isDesaWorkspace(context: Context): Boolean {
+        val dir = workDir(context)
+        val origFile = File(dir, "original.bin")
+        if (!origFile.exists() || origFile.length() < DESA_HEADER_SIZE) return false
+        val magic = ByteArray(4)
+        return runCatching {
+            RandomAccessFile(origFile, "r").use { raf ->
+                raf.seek(0L)
+                raf.readFully(magic)
+                magic.contentEquals(DESA_MAGIC)
+            }
+        }.getOrDefault(false)
     }
 
     fun readHexSlice(context: Context, startOffset: Long, length: Int = 64): List<HexRow> {
@@ -289,14 +412,23 @@ object FirmwareEngine {
                     "Размер раздела $name ($offset + $size) выходит за пределы файла ($fileLen)"
                 }
                 if (!part.has("category") || part.optString("category").isBlank() ||
-                    !part.has("summary") || part.optString("summary").isBlank()
+                    !part.has("friendly_title") || part.optString("friendly_title").isBlank() ||
+                    !part.has("summary") || part.optString("summary").isBlank() ||
+                    !part.has("risk") || part.optString("risk").isBlank()
                 ) {
-                    val classification = PartClassifier.classifyFromFile(raf, offset, size, name)
+                    val isZip = part.optBoolean("is_zip", false) || name.endsWith(".zip", ignoreCase = true)
+                    val classification = PartClassifier.classifyFromFile(raf, offset, size, name, isZip)
                     if (!part.has("category") || part.optString("category").isBlank()) {
                         part.put("category", classification.category.name)
                     }
+                    if (!part.has("friendly_title") || part.optString("friendly_title").isBlank()) {
+                        part.put("friendly_title", classification.friendlyTitle)
+                    }
                     if (!part.has("summary") || part.optString("summary").isBlank()) {
                         part.put("summary", classification.summary)
+                    }
+                    if (!part.has("risk") || part.optString("risk").isBlank()) {
+                        part.put("risk", classification.risk.name)
                     }
                 }
             }
@@ -311,7 +443,12 @@ object FirmwareEngine {
         val origFile = File(dir, "original.bin")
         require(origFile.exists()) { "Сначала откройте исходный .bin файл" }
         val manifestFile = File(dir, "manifest.json")
-        val formatted = buildAndWriteClassifiedManifest(origFile, manifestFile, analysis)
+        val resolvedAnalysis = if (analysis.desaInfo == null) {
+            analysis.copy(desaInfo = parseDesaInfoIfPresent(origFile))
+        } else {
+            analysis
+        }
+        val formatted = buildAndWriteClassifiedManifest(origFile, manifestFile, resolvedAnalysis)
         return formatted to readManifestParts(context, origFile.length())
     }
 
@@ -339,13 +476,26 @@ object FirmwareEngine {
                 val padByte = part.optInt("pad_byte", 0) and 0xFF
 
                 val rawCategory = part.optString("category", "")
+                val rawFriendlyTitle = part.optString("friendly_title", "")
                 val rawSummary = part.optString("summary", "")
-                val classification = if (rawCategory.isBlank() || rawSummary.isBlank()) {
-                    PartClassifier.classifyFromFile(raf, offset, size, name)
+                val rawRisk = PartRisk.fromNameOrNull(part.optString("risk", ""))
+                val isZipHint = part.optBoolean("is_zip", false) ||
+                    name.endsWith(".zip", ignoreCase = true) ||
+                    hasZipMagicAtOffset(raf, offset, fileLen)
+
+                val classification = if (
+                    rawCategory.isBlank() ||
+                    rawFriendlyTitle.isBlank() ||
+                    rawSummary.isBlank() ||
+                    rawRisk == null
+                ) {
+                    PartClassifier.classifyFromFile(raf, offset, size, name, isZipHint)
                 } else {
                     PartClassification(
                         category = PartCategory.fromNameOrDefault(rawCategory),
-                        summary = rawSummary
+                        friendlyTitle = rawFriendlyTitle,
+                        summary = rawSummary,
+                        risk = rawRisk
                     )
                 }
 
@@ -373,7 +523,10 @@ object FirmwareEngine {
                         size = size,
                         padByte = padByte,
                         category = classification.category,
+                        friendlyTitle = classification.friendlyTitle,
                         summary = classification.summary,
+                        risk = classification.risk,
+                        isZipSection = isZipHint,
                         isExtracted = extracted,
                         extractedSize = extractedSize,
                         isModified = modified
@@ -446,6 +599,7 @@ object FirmwareEngine {
 
     fun replacePartFromUri(context: Context, partName: String, maxSize: Long, inputUri: Uri): String {
         require(isValidPartName(partName)) { "Недопустимое имя раздела: $partName" }
+        val isDesa = isDesaWorkspace(context)
         val partsDir = File(workDir(context), "parts").apply { mkdirs() }
         val targetPart = File(partsDir, partName)
         val tmpPart = File(partsDir, "$partName.tmp")
@@ -459,8 +613,14 @@ object FirmwareEngine {
                         val read = input.read(buffer)
                         if (read <= 0) break
                         totalWritten += read.toLong()
-                        require(totalWritten <= maxSize) {
-                            "Файл больше слота $partName ($totalWritten > $maxSize байт)"
+                        if (!isDesa) {
+                            require(totalWritten <= maxSize) {
+                                "Файл больше слота $partName ($totalWritten > $maxSize байт)"
+                            }
+                        } else {
+                            require(totalWritten <= 0xFFFFFFFFL) {
+                                "Размер секции DESA превышает 4 ГБ ($totalWritten байт)"
+                            }
                         }
                         out.write(buffer, 0, read)
                     }
@@ -481,7 +641,11 @@ object FirmwareEngine {
             if (tmpPart.exists()) tmpPart.delete()
         }
 
-        return "Раздел $partName заменён ($totalWritten / $maxSize байт)"
+        return if (isDesa && totalWritten != maxSize) {
+            "Секция $partName заменена ($totalWritten байт, размер пересчитается при сборке DESA)"
+        } else {
+            "Раздел $partName заменён ($totalWritten / $maxSize байт)"
+        }
     }
 
     fun repackToUri(context: Context, outputUri: Uri): String {
@@ -497,66 +661,81 @@ object FirmwareEngine {
         val buffer = ByteArray(STREAM_BUFFER_SIZE)
         var patchedCount = 0
 
+        val desa = parseDesaInfoIfPresent(origFile)
+        val isDesa = desa != null
+
         try {
-            // 1. Потоково копируем original.bin во временный файл repacked_tmp.bin
-            origFile.inputStream().use { input ->
-                tmpFile.outputStream().use { output ->
-                    copyStreamWithBuffer(input, output, buffer)
+            val sizeChangedInDesa = desa != null && hasAnyDesaSizeChanged(parts, partsDir)
+
+            if (desa != null && sizeChangedInDesa) {
+                patchedCount = repackDesaSequential(
+                    origFile = origFile,
+                    tmpFile = tmpFile,
+                    parts = parts,
+                    partsDir = partsDir,
+                    desaInfo = desa,
+                    buffer = buffer
+                )
+            } else {
+                // Потоково копируем original.bin во временный файл repacked_tmp.bin
+                origFile.inputStream().use { input ->
+                    tmpFile.outputStream().use { output ->
+                        copyStreamWithBuffer(input, output, buffer)
+                    }
+                }
+
+                // Открываем repacked_tmp.bin через RandomAccessFile("rw") и точечно вшиваем разделы
+                RandomAccessFile(tmpFile, "rw").use { raf ->
+                    val imageLength = raf.length()
+                    for (i in 0 until parts.length()) {
+                        val part = parts.getJSONObject(i)
+                        val name = part.getString("name")
+                        require(isValidPartName(name)) { "Недопустимое имя раздела: $name" }
+                        val offset = part.getLong("offset")
+                        val maxSize = part.getLong("size")
+                        val padByte = (part.optInt("pad_byte", 0) and 0xFF).toByte()
+                        val partFile = File(partsDir, name)
+                        if (!partFile.exists()) continue
+
+                        val partSize = partFile.length()
+                        require(partSize <= maxSize) {
+                            "Раздел $name больше исходного слота ($partSize > $maxSize)"
+                        }
+                        require(offset >= 0L && maxSize > 0L && offset + maxSize <= imageLength) {
+                            "Слот $name выходит за пределы образа"
+                        }
+
+                        raf.seek(offset)
+                        var written = 0L
+                        partFile.inputStream().use { partIn ->
+                            while (true) {
+                                val read = partIn.read(buffer)
+                                if (read <= 0) break
+                                raf.write(buffer, 0, read)
+                                written += read.toLong()
+                            }
+                        }
+
+                        // Добиваем остаток слота pad-байтом (для не-DESA или если размер совпал, но меньше слота)
+                        var padRemaining = maxSize - written
+                        if (padRemaining > 0L) {
+                            val fillLen = minOf(padRemaining, buffer.size.toLong()).toInt()
+                            Arrays.fill(buffer, 0, fillLen, padByte)
+                            while (padRemaining > 0L) {
+                                val chunk = minOf(padRemaining, fillLen.toLong()).toInt()
+                                raf.write(buffer, 0, chunk)
+                                padRemaining -= chunk.toLong()
+                            }
+                        }
+                        patchedCount++
+                    }
+
+                    // TODO: Пересчёт контрольных сумм под конкретную магнитолу
+                    recalculateChecksums(raf)
                 }
             }
 
-            // 2. Открываем repacked_tmp.bin через RandomAccessFile("rw") и точечно вшиваем разделы
-            RandomAccessFile(tmpFile, "rw").use { raf ->
-                val imageLength = raf.length()
-                for (i in 0 until parts.length()) {
-                    val part = parts.getJSONObject(i)
-                    val name = part.getString("name")
-                    require(isValidPartName(name)) { "Недопустимое имя раздела: $name" }
-                    val offset = part.getLong("offset")
-                    val maxSize = part.getLong("size")
-                    val padByte = (part.optInt("pad_byte", 0) and 0xFF).toByte()
-                    val partFile = File(partsDir, name)
-                    if (!partFile.exists()) continue
-
-                    val partSize = partFile.length()
-                    require(partSize <= maxSize) {
-                        "Раздел $name больше исходного слота ($partSize > $maxSize)"
-                    }
-                    require(offset >= 0L && maxSize > 0L && offset + maxSize <= imageLength) {
-                        "Слот $name выходит за пределы образа"
-                    }
-
-                    // Записываем данные раздела потоково
-                    raf.seek(offset)
-                    var written = 0L
-                    partFile.inputStream().use { partIn ->
-                        while (true) {
-                            val read = partIn.read(buffer)
-                            if (read <= 0) break
-                            raf.write(buffer, 0, read)
-                            written += read.toLong()
-                        }
-                    }
-
-                    // Добиваем остаток слота pad-байтом
-                    var padRemaining = maxSize - written
-                    if (padRemaining > 0L) {
-                        val fillLen = minOf(padRemaining, buffer.size.toLong()).toInt()
-                        Arrays.fill(buffer, 0, fillLen, padByte)
-                        while (padRemaining > 0L) {
-                            val chunk = minOf(padRemaining, fillLen.toLong()).toInt()
-                            raf.write(buffer, 0, chunk)
-                            padRemaining -= chunk.toLong()
-                        }
-                    }
-                    patchedCount++
-                }
-
-                // TODO: Пересчёт контрольных сумм под конкретную магнитолу
-                recalculateChecksums(raf)
-            }
-
-            // 3. Потоково выгружаем repacked_tmp.bin в выбранный пользователем выходной Uri
+            // Потоково выгружаем repacked_tmp.bin в выбранный пользователем выходной Uri
             val digest = MessageDigest.getInstance("SHA-256")
             val crc32 = CRC32()
             var outSize = 0L
@@ -577,6 +756,15 @@ object FirmwareEngine {
             val crcHex = "0x%08X".format(Locale.US, crc32.value)
             val sha256 = digest.digest().joinToString("") { "%02x".format(Locale.US, it) }
             return buildString {
+                if (isDesa) {
+                    appendLine(
+                        if (sizeChangedInDesa) {
+                            "Контейнер DESA пересобран последовательно (таблица offset/size обновлена)"
+                        } else {
+                            "Контейнер DESA собран (размеры секций сохранены)"
+                        }
+                    )
+                }
                 appendLine("Собрано: $outSize байт")
                 appendLine("Вшито разделов: $patchedCount")
                 appendLine("CRC32:  $crcHex")
@@ -589,12 +777,150 @@ object FirmwareEngine {
         }
     }
 
+    private fun hasAnyDesaSizeChanged(parts: JSONArray, partsDir: File): Boolean {
+        for (i in 0 until parts.length()) {
+            val part = parts.optJSONObject(i) ?: continue
+            val name = part.optString("name", "")
+            val origSize = part.optLong("size", 0L)
+            if (!isValidPartName(name)) continue
+            val partFile = File(partsDir, name)
+            if (partFile.exists() && partFile.length() != origSize) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun repackDesaSequential(
+        origFile: File,
+        tmpFile: File,
+        parts: JSONArray,
+        partsDir: File,
+        desaInfo: DesaInfo,
+        buffer: ByteArray
+    ): Int {
+        val origFileLen = origFile.length()
+        val tableEnd = DESA_HEADER_SIZE + desaInfo.partCount * DESA_ENTRY_SIZE
+        val minSectionOffset = (0 until parts.length())
+            .mapNotNull { idx -> parts.optJSONObject(idx)?.optLong("offset", Long.MAX_VALUE) }
+            .filter { it >= tableEnd }
+            .minOrNull() ?: desaInfo.postTableOffset
+
+        val headerCopySize = minOf(maxOf(tableEnd, minSectionOffset), origFileLen)
+        val updatedOffsets = ArrayList<Pair<Long, Long>>(parts.length())
+        var patchedCount = 0
+
+        RandomAccessFile(origFile, "r").use { origRaf ->
+            tmpFile.outputStream().use { tmpOut ->
+                // 1. Копируем заголовок DESA вместе с таблицей и байтами до начала первой секции
+                copyRangeFromRaf(origRaf, 0L, headerCopySize, tmpOut, buffer)
+                var currentOffset = headerCopySize
+
+                // 2. Последовательно дописываем все секции друг за другом
+                for (i in 0 until parts.length()) {
+                    val part = parts.getJSONObject(i)
+                    val name = part.getString("name")
+                    require(isValidPartName(name)) { "Недопустимое имя раздела: $name" }
+                    val origOffset = part.getLong("offset")
+                    val origSize = part.getLong("size")
+                    val partFile = File(partsDir, name)
+
+                    val writtenSize: Long = if (partFile.exists()) {
+                        val fileSize = partFile.length()
+                        partFile.inputStream().use { partIn ->
+                            copyStreamWithBuffer(partIn, tmpOut, buffer)
+                        }
+                        patchedCount++
+                        fileSize
+                    } else {
+                        val copyLen = minOf(origSize, (origFileLen - origOffset).coerceAtLeast(0L))
+                        copyRangeFromRaf(origRaf, origOffset, copyLen, tmpOut, buffer)
+                        copyLen
+                    }
+
+                    require(currentOffset <= 0xFFFFFFFFL && writtenSize <= 0xFFFFFFFFL) {
+                        "Секция $name выходит за 32-битный предел таблицы DESA"
+                    }
+                    updatedOffsets.add(currentOffset to writtenSize)
+                    currentOffset += writtenSize
+                }
+            }
+        }
+
+        // 3. Обновляем поля offset и size в 16-байтных записях таблицы DESA (начиная с 0x0C)
+        RandomAccessFile(tmpFile, "rw").use { raf ->
+            val u32Buf = ByteArray(4)
+            val entriesToUpdate = minOf(desaInfo.partCount.toInt(), updatedOffsets.size)
+            for (i in 0 until entriesToUpdate) {
+                val (newOffset, newSize) = updatedOffsets[i]
+                val entryBase = DESA_HEADER_SIZE + i * DESA_ENTRY_SIZE
+                writeUInt32LE(u32Buf, newOffset)
+                raf.seek(entryBase + 8L)
+                raf.write(u32Buf)
+                writeUInt32LE(u32Buf, newSize)
+                raf.seek(entryBase + 12L)
+                raf.write(u32Buf)
+            }
+
+            // TODO: Пересчёт контрольных сумм под конкретную магнитолу
+            recalculateChecksums(raf)
+        }
+
+        return patchedCount
+    }
+
+    fun inspectZipSection(context: Context, part: ManifestPart): List<ZipSectionEntry> {
+        val dir = workDir(context)
+        val partFile = if (isValidPartName(part.name)) File(File(dir, "parts"), part.name) else null
+        if (partFile != null && partFile.exists()) {
+            return ZipSectionReader.listEntriesFromPartFile(partFile)
+        }
+        val origFile = File(dir, "original.bin")
+        require(origFile.exists()) { "Исходный .bin файл не найден" }
+        return RandomAccessFile(origFile, "r").use { raf ->
+            ZipSectionReader.listEntries(raf, part.offset, part.size)
+        }
+    }
+
+    fun readZipSectionTextPreview(
+        context: Context,
+        part: ManifestPart,
+        entry: ZipSectionEntry
+    ): String {
+        val dir = workDir(context)
+        val partFile = if (isValidPartName(part.name)) File(File(dir, "parts"), part.name) else null
+        if (partFile != null && partFile.exists()) {
+            return ZipSectionReader.readEntryTextPreview(
+                sourceFile = partFile,
+                baseOffset = 0L,
+                sectionSize = partFile.length(),
+                entry = entry
+            )
+        }
+        val origFile = File(dir, "original.bin")
+        require(origFile.exists()) { "Исходный .bin файл не найден" }
+        return ZipSectionReader.readEntryTextPreview(
+            sourceFile = origFile,
+            baseOffset = part.offset,
+            sectionSize = part.size,
+            entry = entry
+        )
+    }
+
     fun clearWorkspace(context: Context) {
         val dir = workDir(context)
         if (dir.exists()) {
             dir.deleteRecursively()
         }
         dir.mkdirs()
+    }
+
+    private fun hasZipMagicAtOffset(raf: RandomAccessFile, offset: Long, fileLen: Long): Boolean {
+        if (offset < 0L || offset + 4L > fileLen) return false
+        val buf = ByteArray(4)
+        raf.seek(offset)
+        val read = raf.read(buf)
+        return read == 4 && buf.contentEquals(ZIP_MAGIC)
     }
 
     private fun buildAndWriteClassifiedManifest(
@@ -604,18 +930,52 @@ object FirmwareEngine {
     ): String {
         val fileLen = origFile.length()
         val partsArray = JSONArray()
+        val desa = analysis.desaInfo
 
         RandomAccessFile(origFile, "r").use { raf ->
-            if (analysis.signatures.isEmpty()) {
+            if (desa != null) {
+                for (entry in desa.entries) {
+                    val safeSize = if (entry.offset in 0L until fileLen) {
+                        minOf(entry.size, fileLen - entry.offset).coerceAtLeast(0L)
+                    } else {
+                        entry.size
+                    }
+                    val fileName = entry.fileName
+                    val cls = PartClassifier.classifyFromFile(
+                        raf = raf,
+                        offset = entry.offset,
+                        partSize = safeSize,
+                        partName = fileName,
+                        isZipHint = entry.isZip
+                    )
+                    partsArray.put(JSONObject().apply {
+                        put("name", fileName)
+                        put("offset", entry.offset)
+                        put("size", entry.size)
+                        put("pad_byte", 0)
+                        put("desa_id", entry.id)
+                        put("desa_flags", entry.flags)
+                        put("is_zip", entry.isZip)
+                        put("category", cls.category.name)
+                        put("friendly_title", cls.friendlyTitle)
+                        put("summary", cls.summary)
+                        put("risk", cls.risk.name)
+                    })
+                }
+            } else if (analysis.signatures.isEmpty()) {
                 val partSize = minOf(4096L, fileLen)
-                val cls = PartClassifier.classifyFromFile(raf, 0L, partSize, "header.bin")
+                val isZip = hasZipMagicAtOffset(raf, 0L, fileLen)
+                val cls = PartClassifier.classifyFromFile(raf, 0L, partSize, "header.bin", isZip)
                 partsArray.put(JSONObject().apply {
                     put("name", "header.bin")
                     put("offset", 0L)
                     put("size", partSize)
                     put("pad_byte", 0)
+                    put("is_zip", isZip)
                     put("category", cls.category.name)
+                    put("friendly_title", cls.friendlyTitle)
                     put("summary", cls.summary)
+                    put("risk", cls.risk.name)
                 })
             } else {
                 val offsets = mutableListOf<Pair<Long, String>>()
@@ -634,19 +994,25 @@ object FirmwareEngine {
                     val (start, label) = offsets[i]
                     val end = if (i + 1 < offsets.size) offsets[i + 1].first else fileLen
                     val partSize = (end - start).coerceAtLeast(1L)
-                    val fileName = if (i == 0 && start == 0L && label == "header") {
+                    val isZip = hasZipMagicAtOffset(raf, start, fileLen)
+                    val baseName = if (i == 0 && start == 0L && label == "header") {
                         "header.bin"
+                    } else if (isZip) {
+                        "%02d_%s_0x%x.zip".format(Locale.US, i, label, start)
                     } else {
                         "%02d_%s_0x%x.bin".format(Locale.US, i, label, start)
                     }
-                    val cls = PartClassifier.classifyFromFile(raf, start, partSize, fileName)
+                    val cls = PartClassifier.classifyFromFile(raf, start, partSize, baseName, isZip)
                     partsArray.put(JSONObject().apply {
-                        put("name", fileName)
+                        put("name", baseName)
                         put("offset", start)
                         put("size", partSize)
                         put("pad_byte", 0)
+                        put("is_zip", isZip)
                         put("category", cls.category.name)
+                        put("friendly_title", cls.friendlyTitle)
                         put("summary", cls.summary)
+                        put("risk", cls.risk.name)
                     })
                 }
             }
@@ -656,6 +1022,15 @@ object FirmwareEngine {
             put("original_name", analysis.fileName)
             put("original_size", fileLen)
             put("original_sha256", analysis.sha256)
+            if (desa != null) {
+                put("container_format", "DESA")
+                put("desa", JSONObject().apply {
+                    put("part_count", desa.partCount)
+                    put("version", desa.version)
+                    put("post_table_offset", desa.postTableOffset)
+                    put("post_table_hex", desa.postTableHex)
+                })
+            }
             put("parts", partsArray)
         }
         val formatted = manifest.toString(2)
@@ -710,7 +1085,6 @@ object FirmwareEngine {
 
                 var nextAllowedGlobalOffset = lastEndOffsets[name] ?: 0L
 
-                // Поиск сигнатур, пересекающих стык предыдущего чанка (хвоста) и текущего буфера
                 if (tailLen > 0) {
                     val headTake = minOf(bytesRead, sig.size - 1)
                     val combinedLen = tailLen + headTake
@@ -735,7 +1109,6 @@ object FirmwareEngine {
                     }
                 }
 
-                // Поиск сигнатур внутри текущего чанка
                 var pos = 0
                 if (nextAllowedGlobalOffset > totalBytes) {
                     val skip = nextAllowedGlobalOffset - totalBytes
@@ -755,7 +1128,6 @@ object FirmwareEngine {
                 lastEndOffsets[name] = nextAllowedGlobalOffset
             }
 
-            // Сохраняем короткий «хвост» текущего чанка для следующего шага
             if (bytesRead >= overlap) {
                 System.arraycopy(buffer, bytesRead - overlap, tail, 0, overlap)
                 tailLen = overlap
@@ -795,6 +1167,39 @@ object FirmwareEngine {
             headerHex = headerHex,
             signatures = found
         )
+    }
+
+    private fun readUInt32LE(buf: ByteArray, offset: Int): Long {
+        val b0 = buf[offset].toLong() and 0xFFL
+        val b1 = buf[offset + 1].toLong() and 0xFFL
+        val b2 = buf[offset + 2].toLong() and 0xFFL
+        val b3 = buf[offset + 3].toLong() and 0xFFL
+        return b0 or (b1 shl 8) or (b2 shl 16) or (b3 shl 24)
+    }
+
+    private fun writeUInt32LE(buf: ByteArray, value: Long) {
+        buf[0] = (value and 0xFFL).toByte()
+        buf[1] = ((value ushr 8) and 0xFFL).toByte()
+        buf[2] = ((value ushr 16) and 0xFFL).toByte()
+        buf[3] = ((value ushr 24) and 0xFFL).toByte()
+    }
+
+    private fun copyRangeFromRaf(
+        raf: RandomAccessFile,
+        offset: Long,
+        length: Long,
+        output: OutputStream,
+        buffer: ByteArray
+    ) {
+        raf.seek(offset)
+        var remaining = length
+        while (remaining > 0L) {
+            val toRead = minOf(remaining, buffer.size.toLong()).toInt()
+            val read = raf.read(buffer, 0, toRead)
+            if (read <= 0) break
+            output.write(buffer, 0, read)
+            remaining -= read.toLong()
+        }
     }
 
     private fun streamsEqual(

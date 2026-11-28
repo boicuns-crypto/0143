@@ -13,6 +13,7 @@ import com.example.fwtool.WrongZipPasswordException
 import com.example.fwtool.ZipArchiveHelper
 import com.example.fwtool.ZipEntryInfo
 import com.example.fwtool.ZipInspectionResult
+import com.example.fwtool.ZipSectionEntry
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -44,6 +45,21 @@ sealed interface ZipDialogState {
     ) : ZipDialogState
 }
 
+data class ZipSectionViewerState(
+    val part: ManifestPart,
+    val entries: List<ZipSectionEntry>,
+    val isLoading: Boolean = false,
+    val error: String? = null
+)
+
+data class ZipTextPreviewState(
+    val partName: String,
+    val entry: ZipSectionEntry,
+    val content: String = "",
+    val isLoading: Boolean = false,
+    val error: String? = null
+)
+
 data class FirmwareUiState(
     val selectedTab: ToolTab = ToolTab.OVERVIEW,
     val isDarkTheme: Boolean = true,
@@ -60,6 +76,8 @@ data class FirmwareUiState(
     val manifestDirty: Boolean = false,
     val logText: String = "Выберите .bin файл прошивки или .zip архив для анализа.",
     val zipDialogState: ZipDialogState = ZipDialogState.Hidden,
+    val zipSectionViewer: ZipSectionViewerState? = null,
+    val zipTextPreview: ZipTextPreviewState? = null,
     val snackbarMessage: String? = null,
     val errorMessage: String? = null
 ) {
@@ -739,6 +757,104 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun openZipSectionContents(part: ManifestPart) {
+        _uiState.update {
+            it.copy(
+                zipSectionViewer = ZipSectionViewerState(
+                    part = part,
+                    entries = emptyList(),
+                    isLoading = true
+                )
+            )
+        }
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { FirmwareEngine.inspectZipSection(getApplication(), part) }
+            }
+            result.onSuccess { entries ->
+                _uiState.update {
+                    it.copy(
+                        zipSectionViewer = ZipSectionViewerState(
+                            part = part,
+                            entries = entries,
+                            isLoading = false
+                        )
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        zipSectionViewer = ZipSectionViewerState(
+                            part = part,
+                            entries = emptyList(),
+                            isLoading = false,
+                            error = err.message ?: "Не удалось прочитать содержимое ZIP"
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun closeZipSectionContents() {
+        _uiState.update { it.copy(zipSectionViewer = null) }
+    }
+
+    fun openZipTextEntry(part: ManifestPart, entry: ZipSectionEntry) {
+        if (!entry.isTextPreviewable) {
+            val msg = if (entry.uncompressedSize > 256 * 1024L) {
+                "Файл больше 256 КБ — для просмотра экспортируйте секцию"
+            } else {
+                "Предпросмотр доступен только для текстовых файлов до 256 КБ"
+            }
+            showMessage(msg)
+            return
+        }
+        _uiState.update {
+            it.copy(
+                zipTextPreview = ZipTextPreviewState(
+                    partName = part.name,
+                    entry = entry,
+                    isLoading = true
+                )
+            )
+        }
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    FirmwareEngine.readZipSectionTextPreview(getApplication(), part, entry)
+                }
+            }
+            result.onSuccess { content ->
+                _uiState.update {
+                    it.copy(
+                        zipTextPreview = ZipTextPreviewState(
+                            partName = part.name,
+                            entry = entry,
+                            content = content,
+                            isLoading = false
+                        )
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        zipTextPreview = ZipTextPreviewState(
+                            partName = part.name,
+                            entry = entry,
+                            isLoading = false,
+                            error = err.message ?: "Не удалось прочитать файл"
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun closeZipTextPreview() {
+        _uiState.update { it.copy(zipTextPreview = null) }
+    }
+
     fun showMessage(msg: String) {
         _uiState.update { it.copy(snackbarMessage = msg) }
     }
@@ -759,7 +875,7 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
             "  Нет разделов"
         } else {
             parts.joinToString("\n") { p ->
-                "  [${p.category.displayName}] ${p.name} — ${p.summary}"
+                "  [${p.risk.label} | ${p.category.displayName}] ${p.friendlyTitle} (${p.name}) — ${p.summary}"
             }
         }
         return buildString {
@@ -768,6 +884,10 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
             appendLine("Размер: ${r.size} байт")
             appendLine("CRC32:  ${r.crc32}")
             appendLine("SHA256: ${r.sha256.take(24)}...")
+            r.desaInfo?.let { desa ->
+                appendLine("Формат контейнера: DESA (секций: ${desa.partCount}, версия: ${desa.version})")
+                appendLine("После таблицы (0x%04X): ${desa.postTableHex}".format(Locale.US, desa.postTableOffset))
+            }
             appendLine()
             appendLine("Заголовок (64 Б):")
             appendLine(r.headerHex)

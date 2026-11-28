@@ -6,6 +6,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -17,6 +18,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -25,6 +27,7 @@ import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeveloperBoard
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Save
@@ -38,6 +41,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -56,11 +60,13 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.fwtool.ManifestPart
 import com.example.fwtool.PartCategory
+import com.example.fwtool.PartRisk
 import com.example.ui.theme.CatAppsBgDark
 import com.example.ui.theme.CatAppsBgLight
 import com.example.ui.theme.CatAppsFgDark
@@ -82,10 +88,28 @@ import com.example.ui.theme.CatOsBgLight
 import com.example.ui.theme.CatOsFgDark
 import com.example.ui.theme.CatOsFgLight
 import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.example.ui.theme.RiskCautionBgDark
+import com.example.ui.theme.RiskCautionBgLight
+import com.example.ui.theme.RiskCautionFgDark
+import com.example.ui.theme.RiskCautionFgLight
+import com.example.ui.theme.RiskCriticalBgDark
+import com.example.ui.theme.RiskCriticalBgLight
+import com.example.ui.theme.RiskCriticalFgDark
+import com.example.ui.theme.RiskCriticalFgLight
+import com.example.ui.theme.RiskSafeBgDark
+import com.example.ui.theme.RiskSafeBgLight
+import com.example.ui.theme.RiskSafeFgDark
+import com.example.ui.theme.RiskSafeFgLight
 import java.util.Locale
 
 private data class CategoryBadgeStyle(
     val icon: ImageVector,
+    val bg: Color,
+    val fg: Color
+)
+
+private data class RiskBadgeStyle(
+    val dot: Color,
     val bg: Color,
     val fg: Color
 )
@@ -119,11 +143,31 @@ private fun categoryStyle(category: PartCategory, darkTheme: Boolean): CategoryB
         )
     }
 
+private fun riskStyle(risk: PartRisk, darkTheme: Boolean): RiskBadgeStyle =
+    when (risk) {
+        PartRisk.SAFE -> RiskBadgeStyle(
+            dot = Color(0xFF22C55E),
+            bg = if (darkTheme) RiskSafeBgDark else RiskSafeBgLight,
+            fg = if (darkTheme) RiskSafeFgDark else RiskSafeFgLight
+        )
+        PartRisk.CAUTION -> RiskBadgeStyle(
+            dot = Color(0xFFF59E0B),
+            bg = if (darkTheme) RiskCautionBgDark else RiskCautionBgLight,
+            fg = if (darkTheme) RiskCautionFgDark else RiskCautionFgLight
+        )
+        PartRisk.CRITICAL -> RiskBadgeStyle(
+            dot = Color(0xFFEF4444),
+            bg = if (darkTheme) RiskCriticalBgDark else RiskCriticalBgLight,
+            fg = if (darkTheme) RiskCriticalFgDark else RiskCriticalFgLight
+        )
+    }
+
 @Composable
 fun PartsTab(
     state: FirmwareUiState,
     onUnpackClick: () -> Unit,
     onSelectCategoryFilter: (PartCategory?) -> Unit,
+    onInspectZipSection: (ManifestPart) -> Unit,
     onExportPart: (ManifestPart) -> Unit,
     onReplacePart: (ManifestPart) -> Unit,
     modifier: Modifier = Modifier
@@ -255,6 +299,7 @@ fun PartsTab(
                     index = index,
                     isDarkTheme = state.isDarkTheme,
                     isBusy = state.isBusy,
+                    onInspectZip = { onInspectZipSection(part) },
                     onExport = { onExportPart(part) },
                     onReplace = { onReplacePart(part) }
                 )
@@ -271,10 +316,12 @@ private fun PartItemCard(
     index: Int,
     isDarkTheme: Boolean,
     isBusy: Boolean,
+    onInspectZip: () -> Unit,
     onExport: () -> Unit,
     onReplace: () -> Unit
 ) {
     val catStyle = categoryStyle(part.category, isDarkTheme)
+    val riskBadge = riskStyle(part.risk, isDarkTheme)
 
     val (statusLabel, badgeBg, badgeFg) = when {
         part.isModified -> Triple(
@@ -306,33 +353,64 @@ private fun PartItemCard(
             modifier = Modifier.padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            // Верхняя строка: категория + индикатор риска + статус извлечения
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = catStyle.bg,
-                    modifier = Modifier.testTag("part_category_badge_$index")
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = riskBadge.bg,
+                        modifier = Modifier.testTag("part_risk_badge_$index")
                     ) {
-                        Icon(
-                            imageVector = catStyle.icon,
-                            contentDescription = null,
-                            tint = catStyle.fg,
-                            modifier = Modifier.size(14.dp)
-                        )
-                        Text(
-                            text = part.category.displayName,
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = catStyle.fg
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(riskBadge.dot)
+                            )
+                            Text(
+                                text = part.risk.label,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = riskBadge.fg
+                            )
+                        }
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = catStyle.bg,
+                        modifier = Modifier.testTag("part_category_badge_$index")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = catStyle.icon,
+                                contentDescription = null,
+                                tint = catStyle.fg,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                text = part.category.shortLabel,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Medium,
+                                color = catStyle.fg
+                            )
+                        }
                     }
                 }
 
@@ -344,63 +422,92 @@ private fun PartItemCard(
                         text = statusLabel,
                         style = MaterialTheme.typography.labelMedium,
                         color = badgeFg,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                     )
                 }
             }
 
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            // 1. Понятное название крупно + 2. Краткое пояснение простым языком
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
-                    text = part.name,
-                    fontFamily = JetBrainsMonoFontFamily,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 14.sp,
+                    text = part.friendlyTitle.ifBlank { part.name },
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.onSurface
                 )
                 if (part.summary.isNotBlank()) {
                     Text(
                         text = part.summary,
                         style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
 
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+            // 4. Технические детали мелким шрифтом ниже
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(MaterialTheme.shapes.small)
                     .background(MaterialTheme.colorScheme.surfaceContainer)
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
-                    text = "offset: 0x%06X".format(Locale.US, part.offset),
+                    text = part.name,
                     fontFamily = JetBrainsMonoFontFamily,
-                    fontSize = 11.5.sp,
-                    color = MaterialTheme.colorScheme.secondary
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
                 )
+                Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = "slot: ${formatByteSize(part.size)}",
+                    text = "0x%08X • %s".format(Locale.US, part.offset, formatByteSize(part.size)),
                     fontFamily = JetBrainsMonoFontFamily,
-                    fontSize = 11.5.sp,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                Text(
-                    text = "pad: 0x%02X".format(Locale.US, part.padByte),
-                    fontFamily = JetBrainsMonoFontFamily,
-                    fontSize = 11.5.sp,
+                    fontSize = 11.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
 
+            // Действия с секцией
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                if (part.isZipSection || part.name.endsWith(".zip", ignoreCase = true)) {
+                    FilledTonalButton(
+                        onClick = onInspectZip,
+                        enabled = !isBusy,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("zip_contents_button_$index")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.FolderOpen,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = stringResource(R.string.parts_contents),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
                 OutlinedButton(
                     onClick = onExport,
                     enabled = part.isExtracted && !isBusy,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                     modifier = Modifier
                         .weight(1f)
                         .testTag("export_part_button_$index")
@@ -410,12 +517,18 @@ private fun PartItemCard(
                         contentDescription = null,
                         modifier = Modifier.size(16.dp)
                     )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(stringResource(R.string.parts_export))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = stringResource(R.string.parts_export),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
+
                 FilledTonalButton(
                     onClick = onReplace,
                     enabled = !isBusy,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                     modifier = Modifier
                         .weight(1f)
                         .testTag("replace_part_button_$index")
@@ -425,8 +538,12 @@ private fun PartItemCard(
                         contentDescription = null,
                         modifier = Modifier.size(16.dp)
                     )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(stringResource(R.string.parts_replace))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = stringResource(R.string.parts_replace),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
         }
