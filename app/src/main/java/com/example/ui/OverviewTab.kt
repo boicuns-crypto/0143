@@ -60,6 +60,7 @@ fun OverviewTab(
     onOpenClick: () -> Unit,
     onCopyText: (String) -> Unit,
     onInspectOffset: (Long, String) -> Unit,
+    onOpenPartsTab: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val analysis = state.analysis
@@ -82,7 +83,8 @@ fun OverviewTab(
         FileTelemetryCard(
             analysis = analysis,
             onCopyText = onCopyText,
-            onInspectOffset = onInspectOffset
+            onInspectOffset = onInspectOffset,
+            onOpenPartsTab = onOpenPartsTab
         )
 
         HexDumpCard(
@@ -247,7 +249,8 @@ private fun WorkflowHintRow(step: String, text: String) {
 private fun FileTelemetryCard(
     analysis: AnalysisResult,
     onCopyText: (String) -> Unit,
-    onInspectOffset: (Long, String) -> Unit
+    onInspectOffset: (Long, String) -> Unit,
+    onOpenPartsTab: () -> Unit
 ) {
     Card(
         modifier = Modifier
@@ -330,6 +333,32 @@ private fun FileTelemetryCard(
                         fontFamily = JetBrainsMonoFontFamily,
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onSecondaryContainer
+                    )
+                }
+            }
+
+            analysis.payloadInfo?.let { crau ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(MaterialTheme.shapes.small)
+                        .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f))
+                        .clickable { onOpenPartsTab() }
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                        .testTag("crau_container_banner"),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = "Формат: CrAU Android OTA (v${crau.fileFormatVersion})",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                    )
+                    Text(
+                        text = "Блок: ${crau.blockSize} Б • Разделов: ${crau.partitions.size} • Нажмите для извлечения .img",
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer
                     )
                 }
             }

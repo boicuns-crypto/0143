@@ -68,6 +68,7 @@ import com.example.R
 import com.example.fwtool.ManifestPart
 import com.example.fwtool.PartCategory
 import com.example.fwtool.PartRisk
+import com.example.fwtool.PayloadPartition
 import com.example.ui.theme.CatAppsBgDark
 import com.example.ui.theme.CatAppsBgLight
 import com.example.ui.theme.CatAppsFgDark
@@ -109,7 +110,7 @@ internal data class CategoryBadgeStyle(
     val fg: Color
 )
 
-private data class RiskBadgeStyle(
+internal data class RiskBadgeStyle(
     val dot: Color,
     val bg: Color,
     val fg: Color
@@ -144,7 +145,7 @@ internal fun categoryStyle(category: PartCategory, darkTheme: Boolean): Category
         )
     }
 
-private fun riskStyle(risk: PartRisk, darkTheme: Boolean): RiskBadgeStyle =
+internal fun riskStyle(risk: PartRisk, darkTheme: Boolean): RiskBadgeStyle =
     when (risk) {
         PartRisk.SAFE -> RiskBadgeStyle(
             dot = Color(0xFF22C55E),
@@ -172,6 +173,7 @@ fun PartsTab(
     onDeepScanSection: (ManifestPart) -> Unit,
     onExportPart: (ManifestPart) -> Unit,
     onReplacePart: (ManifestPart) -> Unit,
+    onExtractPayloadPartition: (PayloadPartition) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     if (!state.hasOriginal) {
@@ -179,6 +181,23 @@ fun PartsTab(
             icon = Icons.Rounded.FolderZip,
             title = "Нет загруженного образа",
             subtitle = "Сначала выполните шаг 1 — откройте .bin файл или .zip архив прошивки.",
+            modifier = modifier
+        )
+        return
+    }
+
+    val payloadInfo = state.analysis?.payloadInfo
+    if (payloadInfo != null) {
+        PayloadPartitionsContent(
+            manifestInfo = payloadInfo,
+            selectedCategoryFilter = state.selectedCategoryFilter,
+            isDarkTheme = state.isDarkTheme,
+            isBusy = state.isBusy || state.payloadExtractPartitionName != null,
+            extractingPartitionName = state.payloadExtractPartitionName,
+            extractProgress = state.payloadExtractProgress,
+            lastExtractionResult = state.payloadLastResult,
+            onSelectCategoryFilter = onSelectCategoryFilter,
+            onExtractPartition = onExtractPayloadPartition,
             modifier = modifier
         )
         return

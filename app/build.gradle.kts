@@ -122,6 +122,8 @@ dependencies {
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.coroutines.core)
   implementation("net.lingala.zip4j:zip4j:2.11.5")
+  implementation("org.apache.commons:commons-compress:1.26.1")
+  implementation("org.tukaani:xz:1.9")
   // implementation(libs.logging.interceptor)
   // implementation(libs.moshi.kotlin)
   // implementation(libs.okhttp)

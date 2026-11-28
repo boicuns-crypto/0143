@@ -298,6 +298,7 @@ fun ZipEntrySelectionDialog(
 fun ZipSectionContentsDialog(
     state: ZipSectionViewerState,
     onSelectEntry: (ZipSectionEntry) -> Unit,
+    onParsePayload: (ZipSectionEntry) -> Unit = {},
     onNavigateBack: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -368,7 +369,9 @@ fun ZipSectionContentsDialog(
                             items = entries,
                             key = { idx, item -> "${item.fileName}_$idx" }
                         ) { index, entry ->
-                            Row(
+                            val isPayloadBin = entry.displayName.equals("payload.bin", ignoreCase = true) &&
+                                !entry.isEncrypted
+                            Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(MaterialTheme.shapes.small)
@@ -376,73 +379,99 @@ fun ZipSectionContentsDialog(
                                     .clickable { onSelectEntry(entry) }
                                     .padding(horizontal = 12.dp, vertical = 10.dp)
                                     .testTag("zip_section_entry_$index"),
-                                verticalAlignment = Alignment.CenterVertically
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Icon(
-                                    imageVector = when {
-                                        entry.isNestedArchive -> Icons.Rounded.Archive
-                                        entry.isTextPreviewable -> Icons.AutoMirrored.Rounded.Article
-                                        else -> Icons.Rounded.Description
-                                    },
-                                    contentDescription = null,
-                                    tint = when {
-                                        entry.isNestedArchive -> MaterialTheme.colorScheme.tertiary
-                                        entry.isTextPreviewable -> MaterialTheme.colorScheme.primary
-                                        else -> MaterialTheme.colorScheme.secondary
-                                    },
-                                    modifier = Modifier.size(20.dp)
-                                )
-                                Spacer(modifier = Modifier.width(10.dp))
-                                Column(
-                                    modifier = Modifier.weight(1f),
-                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text(
-                                        text = entry.fileName,
-                                        fontFamily = JetBrainsMonoFontFamily,
-                                        fontWeight = FontWeight.Medium,
-                                        fontSize = 12.sp,
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis
+                                    Icon(
+                                        imageVector = when {
+                                            isPayloadBin -> Icons.Rounded.Memory
+                                            entry.isNestedArchive -> Icons.Rounded.Archive
+                                            entry.isTextPreviewable -> Icons.AutoMirrored.Rounded.Article
+                                            else -> Icons.Rounded.Description
+                                        },
+                                        contentDescription = null,
+                                        tint = when {
+                                            isPayloadBin -> MaterialTheme.colorScheme.primary
+                                            entry.isNestedArchive -> MaterialTheme.colorScheme.tertiary
+                                            entry.isTextPreviewable -> MaterialTheme.colorScheme.primary
+                                            else -> MaterialTheme.colorScheme.secondary
+                                        },
+                                        modifier = Modifier.size(20.dp)
                                     )
-                                    Row(
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        verticalAlignment = Alignment.CenterVertically
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp)
                                     ) {
                                         Text(
-                                            text = entry.roleHint,
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = MaterialTheme.colorScheme.secondary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f, fill = false)
-                                        )
-                                        Text(
-                                            text = "• ${formatByteSize(entry.uncompressedSize)}",
+                                            text = entry.fileName,
                                             fontFamily = JetBrainsMonoFontFamily,
-                                            fontSize = 11.sp,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            fontWeight = FontWeight.Medium,
+                                            fontSize = 12.sp,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = entry.roleHint,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = MaterialTheme.colorScheme.secondary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false)
+                                            )
+                                            Text(
+                                                text = "• ${formatByteSize(entry.uncompressedSize)}",
+                                                fontFamily = JetBrainsMonoFontFamily,
+                                                fontSize = 11.sp,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        Text(
+                                            text = if (entry.isNestedArchive) {
+                                                "Архив • Текст / HEX / Открыть / Экспорт"
+                                            } else {
+                                                "Нажмите: Текст / HEX / Экспорт"
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary
                                         )
                                     }
-                                    Text(
-                                        text = if (entry.isNestedArchive) {
-                                            "Архив • Текст / HEX / Открыть / Экспорт"
-                                        } else {
-                                            "Нажмите: Текст / HEX / Экспорт"
-                                        },
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
+                                    if (entry.isEncrypted) {
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Icon(
+                                            imageVector = Icons.Rounded.Lock,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.secondary,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
                                 }
-                                if (entry.isEncrypted) {
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Icon(
-                                        imageVector = Icons.Rounded.Lock,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.secondary,
-                                        modifier = Modifier.size(16.dp)
-                                    )
+
+                                if (isPayloadBin) {
+                                    FilledTonalButton(
+                                        onClick = { onParsePayload(entry) },
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 48.dp)
+                                            .testTag("zip_entry_parse_crau_$index")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Memory,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(stringResource(R.string.payload_parse_button))
+                                    }
                                 }
                             }
                         }
@@ -484,11 +513,14 @@ fun ZipEntryViewerDialog(
     onCopyText: (String) -> Unit,
     onExportFile: () -> Unit,
     onOpenAsArchive: () -> Unit,
+    onParsePayload: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val preview = state.preview
     val showNestedArchiveButton = !state.isLoading && !state.entry.isEncrypted &&
         (preview?.detectedNestedArchive == true || state.entry.isNestedArchive)
+    val showParsePayloadButton = !state.isLoading && !state.entry.isEncrypted &&
+        state.entry.displayName.equals("payload.bin", ignoreCase = true)
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -703,6 +735,25 @@ fun ZipEntryViewerDialog(
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(stringResource(R.string.viewer_export_file))
+                        }
+
+                        if (showParsePayloadButton) {
+                            Button(
+                                onClick = onParsePayload,
+                                enabled = !state.isExporting,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("viewer_parse_payload_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Memory,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(stringResource(R.string.payload_parse_button))
+                            }
                         }
 
                         if (showNestedArchiveButton) {

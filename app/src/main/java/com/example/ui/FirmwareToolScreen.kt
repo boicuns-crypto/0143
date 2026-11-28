@@ -79,6 +79,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.fwtool.ManifestPart
 import com.example.fwtool.PartRisk
+import com.example.fwtool.PayloadPartition
 
 private data class NavDestination(
     val tab: ToolTab,
@@ -106,6 +107,7 @@ fun FirmwareToolScreen(
 
     var pendingExportPart by remember { mutableStateOf<ManifestPart?>(null) }
     var pendingReplacePart by remember { mutableStateOf<ManifestPart?>(null) }
+    var pendingPayloadPartition by remember { mutableStateOf<PayloadPartition?>(null) }
     var criticalWarningPart by remember { mutableStateOf<ManifestPart?>(null) }
 
     BackHandler(enabled = state.selectedTab != ToolTab.OVERVIEW) {
@@ -160,6 +162,17 @@ fun FirmwareToolScreen(
     ) { uri ->
         if (uri != null) {
             viewModel.exportCurrentZipEntry(uri)
+        }
+    }
+
+    // Извлечение .img раздела из CrAU payload.bin
+    val extractPayloadImgLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        val partition = pendingPayloadPartition
+        pendingPayloadPartition = null
+        if (uri != null && partition != null) {
+            viewModel.extractPayloadPartition(partition, uri)
         }
     }
 
@@ -375,7 +388,8 @@ fun FirmwareToolScreen(
                                 state = state,
                                 onOpenClick = { openFileLauncher.launch(arrayOf("*/*")) },
                                 onCopyText = copyToClipboard,
-                                onInspectOffset = viewModel::inspectHexAt
+                                onInspectOffset = viewModel::inspectHexAt,
+                                onOpenPartsTab = { viewModel.selectTab(ToolTab.PARTS) }
                             )
                             ToolTab.PARTS -> PartsTab(
                                 state = state,
@@ -394,6 +408,10 @@ fun FirmwareToolScreen(
                                         pendingReplacePart = part
                                         replacePartLauncher.launch(arrayOf("*/*"))
                                     }
+                                },
+                                onExtractPayloadPartition = { partition ->
+                                    pendingPayloadPartition = partition
+                                    extractPayloadImgLauncher.launch(partition.imgFileName)
                                 }
                             )
                             ToolTab.MANIFEST -> ManifestTab(
@@ -430,6 +448,7 @@ fun FirmwareToolScreen(
             ZipSectionContentsDialog(
                 state = viewerState,
                 onSelectEntry = viewModel::openZipEntryViewer,
+                onParsePayload = viewModel::openPayloadFromZipEntry,
                 onNavigateBack = viewModel::navigateBackInArchive,
                 onDismiss = viewModel::closeZipSectionContents
             )
@@ -445,7 +464,21 @@ fun FirmwareToolScreen(
                     exportZipEntryLauncher.launch(suggested)
                 },
                 onOpenAsArchive = viewModel::openCurrentEntryAsNestedArchive,
+                onParsePayload = { viewModel.openPayloadFromZipEntry(entryViewerState.entry) },
                 onDismiss = viewModel::closeZipEntryViewer
+            )
+        }
+
+        state.payloadViewer?.let { payloadViewerState ->
+            PayloadViewerDialog(
+                state = payloadViewerState,
+                isDarkTheme = state.isDarkTheme,
+                onSelectCategoryFilter = viewModel::selectPayloadViewerFilter,
+                onExtractPartition = { partition ->
+                    pendingPayloadPartition = partition
+                    extractPayloadImgLauncher.launch(partition.imgFileName)
+                },
+                onDismiss = viewModel::closePayloadViewer
             )
         }
 

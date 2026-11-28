@@ -76,4 +76,11 @@
     <string name="deep_scan_hex">HEX</string>
     <string name="critical_replace_title">Критичный раздел</string>
     <string name="critical_replace_confirm">Всё равно заменить</string>
+
+    <string name="payload_parse_button">Разобрать разделы (CrAU)</string>
+    <string name="payload_extract_img">Извлечь .img</string>
+    <string name="payload_screen_title">Разделы Android OTA (CrAU)</string>
+    <string name="payload_sha_ok">[OK] SHA-256 совпал</string>
+    <string name="payload_sha_mismatch">Предупреждение: SHA-256 не совпал!</string>
+    <string name="payload_sha_unavailable">SHA-256 посчитан (в манифесте хэш отсутствует)</string>
 </resources>

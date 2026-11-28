@@ -12,6 +12,10 @@ import com.example.fwtool.FirmwareEngine
 import com.example.fwtool.HexRow
 import com.example.fwtool.ManifestPart
 import com.example.fwtool.PartCategory
+import com.example.fwtool.PayloadEngine
+import com.example.fwtool.PayloadExtractionResult
+import com.example.fwtool.PayloadManifestInfo
+import com.example.fwtool.PayloadPartition
 import com.example.fwtool.WrongZipPasswordException
 import com.example.fwtool.ZipArchiveHelper
 import com.example.fwtool.ZipEntryInfo
@@ -92,6 +96,17 @@ data class DeepScanDialogState(
     val error: String? = null
 )
 
+data class PayloadViewerState(
+    val sourceTitle: String,
+    val payloadFile: File,
+    val manifestInfo: PayloadManifestInfo,
+    val selectedCategoryFilter: PartCategory? = null,
+    val extractingPartitionName: String? = null,
+    val extractProgress: Float? = null,
+    val lastExtractionResult: PayloadExtractionResult? = null,
+    val error: String? = null
+)
+
 data class FirmwareUiState(
     val selectedTab: ToolTab = ToolTab.OVERVIEW,
     val isDarkTheme: Boolean = true,
@@ -111,6 +126,10 @@ data class FirmwareUiState(
     val zipSectionViewer: ZipSectionViewerState? = null,
     val zipEntryViewer: ZipEntryViewerState? = null,
     val deepScanDialog: DeepScanDialogState? = null,
+    val payloadViewer: PayloadViewerState? = null,
+    val payloadExtractPartitionName: String? = null,
+    val payloadExtractProgress: Float? = null,
+    val payloadLastResult: PayloadExtractionResult? = null,
     val snackbarMessage: String? = null,
     val errorMessage: String? = null
 ) {
@@ -464,6 +483,7 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                     isBusy = false,
                     progress = null,
                     progressMessage = null,
+                    selectedTab = if (analysis.payloadInfo != null) ToolTab.PARTS else it.selectedTab,
                     analysis = analysis,
                     hexRows = hexRows,
                     hexOffset = 0L,
@@ -472,8 +492,15 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                     selectedCategoryFilter = null,
                     manifestDraft = manifestText,
                     manifestDirty = false,
+                    payloadExtractPartitionName = null,
+                    payloadExtractProgress = null,
+                    payloadLastResult = null,
                     logText = logHeader + formatAnalysisLog(analysis, parts, restored = false),
-                    snackbarMessage = "Анализ завершён: ${analysis.fileName}"
+                    snackbarMessage = if (analysis.payloadInfo != null) {
+                        "CrAU payload.bin: разделов ${analysis.payloadInfo.partitions.size}"
+                    } else {
+                        "Анализ завершён: ${analysis.fileName}"
+                    }
                 )
             }
         }.onFailure { err ->
@@ -1113,6 +1140,205 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
         inspectHexAt(hit.absoluteOffset, label)
     }
 
+    fun openPayloadFromZipEntry(entry: ZipSectionEntry) {
+        val viewer = _uiState.value.zipSectionViewer ?: return
+        val level = viewer.currentLevel ?: return
+        _uiState.update {
+            it.copy(
+                zipEntryViewer = null,
+                zipSectionViewer = null,
+                isBusy = true,
+                progress = null,
+                progressMessage = "Потоковое извлечение ${entry.displayName} (CrAU)…",
+                errorMessage = null
+            )
+        }
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    FirmwareEngine.extractPayloadFromArchiveEntryToTemp(
+                        context = app,
+                        sourceFile = level.sourceFile,
+                        part = viewer.part,
+                        baseOffset = level.baseOffset,
+                        sectionSize = level.sectionSize,
+                        entry = entry
+                    )
+                }
+            }
+            withContext(Dispatchers.IO) {
+                FirmwareEngine.clearNestedArchiveCache(app)
+            }
+            result.onSuccess { (tempPayloadFile, info) ->
+                _uiState.update {
+                    it.copy(
+                        isBusy = false,
+                        progress = null,
+                        progressMessage = null,
+                        payloadViewer = PayloadViewerState(
+                            sourceTitle = "${entry.displayName} (${viewer.part.name})",
+                            payloadFile = tempPayloadFile,
+                            manifestInfo = info
+                        ),
+                        logText = "Открыт CrAU payload.bin (${entry.displayName}): v${info.fileFormatVersion}, " +
+                            "блок ${info.blockSize} Б, разделов ${info.partitions.size}",
+                        snackbarMessage = "Найдено разделов CrAU: ${info.partitions.size}"
+                    )
+                }
+            }.onFailure { err ->
+                val msg = "Ошибка разбора payload.bin: ${err.message}"
+                _uiState.update {
+                    it.copy(
+                        isBusy = false,
+                        progress = null,
+                        progressMessage = null,
+                        logText = msg,
+                        errorMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun selectPayloadViewerFilter(category: PartCategory?) {
+        _uiState.update { state ->
+            val pv = state.payloadViewer ?: return@update state
+            state.copy(payloadViewer = pv.copy(selectedCategoryFilter = category))
+        }
+    }
+
+    fun closePayloadViewer() {
+        _uiState.update { it.copy(payloadViewer = null) }
+        viewModelScope.launch(Dispatchers.IO) {
+            FirmwareEngine.clearPayloadCache(getApplication())
+        }
+    }
+
+    fun extractPayloadPartition(partition: PayloadPartition, outputUri: Uri) {
+        val activeViewer = _uiState.value.payloadViewer
+        val app = getApplication<Application>()
+        val payloadFile = activeViewer?.payloadFile ?: FirmwareEngine.originalBinaryFile(app)
+        val manifestInfo = activeViewer?.manifestInfo ?: _uiState.value.analysis?.payloadInfo ?: return
+
+        if (activeViewer != null) {
+            _uiState.update {
+                it.copy(
+                    payloadViewer = activeViewer.copy(
+                        extractingPartitionName = partition.name,
+                        extractProgress = 0f,
+                        lastExtractionResult = null,
+                        error = null
+                    )
+                )
+            }
+        } else {
+            _uiState.update {
+                it.copy(
+                    isBusy = true,
+                    progress = 0f,
+                    progressMessage = "Извлечение ${partition.imgFileName}…",
+                    payloadExtractPartitionName = partition.name,
+                    payloadExtractProgress = 0f,
+                    payloadLastResult = null,
+                    errorMessage = null
+                )
+            }
+        }
+
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    PayloadEngine.extractPartition(
+                        context = app,
+                        payloadFile = payloadFile,
+                        dataOffset = manifestInfo.dataOffset,
+                        partition = partition,
+                        blockSize = manifestInfo.blockSize,
+                        outputUri = outputUri
+                    ) { fraction ->
+                        _uiState.update { state ->
+                            if (state.payloadViewer != null) {
+                                state.copy(
+                                    payloadViewer = state.payloadViewer.copy(extractProgress = fraction)
+                                )
+                            } else {
+                                state.copy(
+                                    progress = fraction,
+                                    progressMessage = "Извлечение ${partition.imgFileName} (${(fraction * 100).toInt()}%)",
+                                    payloadExtractProgress = fraction
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            result.onSuccess { res ->
+                val statusMsg = when (res.sha256Matched) {
+                    true -> "[OK] SHA-256 совпал • ${res.imgFileName}"
+                    false -> "[ВНИМАНИЕ] SHA-256 не совпал • ${res.imgFileName}"
+                    null -> "Извлечено ${res.imgFileName} (${res.bytesWritten} Б)"
+                }
+                val detailLog = buildString {
+                    appendLine(statusMsg)
+                    appendLine("Размер: ${res.bytesWritten} байт")
+                    appendLine("SHA-256 факт:  ${res.actualSha256}")
+                    res.expectedSha256?.let { append("SHA-256 план:  $it") }
+                }
+                _uiState.update { state ->
+                    if (state.payloadViewer != null) {
+                        state.copy(
+                            payloadViewer = state.payloadViewer.copy(
+                                extractingPartitionName = null,
+                                extractProgress = null,
+                                lastExtractionResult = res,
+                                error = null
+                            ),
+                            logText = detailLog,
+                            snackbarMessage = statusMsg
+                        )
+                    } else {
+                        state.copy(
+                            isBusy = false,
+                            progress = null,
+                            progressMessage = null,
+                            payloadExtractPartitionName = null,
+                            payloadExtractProgress = null,
+                            payloadLastResult = res,
+                            logText = detailLog,
+                            snackbarMessage = statusMsg
+                        )
+                    }
+                }
+            }.onFailure { err ->
+                val msg = "Ошибка извлечения ${partition.imgFileName}: ${err.message}"
+                _uiState.update { state ->
+                    if (state.payloadViewer != null) {
+                        state.copy(
+                            payloadViewer = state.payloadViewer.copy(
+                                extractingPartitionName = null,
+                                extractProgress = null,
+                                error = msg
+                            ),
+                            logText = msg
+                        )
+                    } else {
+                        state.copy(
+                            isBusy = false,
+                            progress = null,
+                            progressMessage = null,
+                            payloadExtractPartitionName = null,
+                            payloadExtractProgress = null,
+                            logText = msg,
+                            errorMessage = msg
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     fun showMessage(msg: String) {
         _uiState.update { it.copy(snackbarMessage = msg) }
     }
@@ -1145,6 +1371,9 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
             r.desaInfo?.let { desa ->
                 appendLine("Формат контейнера: DESA (секций: ${desa.partCount}, версия: ${desa.version})")
                 appendLine("После таблицы (0x%04X): ${desa.postTableHex}".format(Locale.US, desa.postTableOffset))
+            }
+            r.payloadInfo?.let { crau ->
+                appendLine("Формат контейнера: CrAU (Android A/B OTA v${crau.fileFormatVersion}, блок: ${crau.blockSize} Б, разделов: ${crau.partitions.size})")
             }
             appendLine()
             appendLine("Заголовок (64 Б):")

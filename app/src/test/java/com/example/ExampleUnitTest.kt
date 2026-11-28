@@ -270,6 +270,229 @@ class ExampleUnitTest {
         }
     }
 
+    @Test
+    fun `parses CrAU v2 manifest and extracts partitions with REPLACE BZ XZ ZERO and SHA256 verification`() {
+        val tmpDir = kotlin.io.path.createTempDirectory("crau_test").toFile()
+        try {
+            val blockSize = 4096
+            val bootBlock0 = ByteArray(blockSize) { i -> ((i * 7) and 0xFF).toByte() }
+            val bootBlock1 = ByteArray(blockSize) { i -> ((i * 13 + 5) and 0xFF).toByte() }
+            val expectedBoot = bootBlock0 + bootBlock1
+            val bootSha256 = sha256Bytes(expectedBoot)
+
+            val sysBlock0 = ByteArray(blockSize) { i -> ((i * 3 + 11) and 0xFF).toByte() }
+            val sysBlock1 = ByteArray(blockSize) // ZERO
+            val expectedSystem = sysBlock0 + sysBlock1
+            val systemSha256 = sha256Bytes(expectedSystem)
+
+            // Compress bootBlock1 via BZip2 and sysBlock0 via XZ
+            val bzCompressed = java.io.ByteArrayOutputStream().use { baos ->
+                org.apache.commons.compress.compressors.bzip2.BZip2CompressorOutputStream(baos).use { bz ->
+                    bz.write(bootBlock1)
+                }
+                baos.toByteArray()
+            }
+            val xzCompressed = java.io.ByteArrayOutputStream().use { baos ->
+                org.tukaani.xz.XZOutputStream(baos, org.tukaani.xz.LZMA2Options(1)).use { xz ->
+                    xz.write(sysBlock0)
+                }
+                baos.toByteArray()
+            }
+
+            // Concatenate payload data blobs
+            val dataStream = java.io.ByteArrayOutputStream()
+            val bootOp0Offset = 0L
+            dataStream.write(bootBlock0)
+            val bootOp1Offset = dataStream.size().toLong()
+            dataStream.write(bzCompressed)
+            val sysOp0Offset = dataStream.size().toLong()
+            dataStream.write(xzCompressed)
+            val dataBytes = dataStream.toByteArray()
+
+            // Encode DeltaArchiveManifest protobuf
+            val bootProto = encodePartitionUpdate(
+                name = "boot",
+                size = expectedBoot.size.toLong(),
+                sha256 = bootSha256,
+                operations = listOf(
+                    encodeInstallOp(0, bootOp0Offset, bootBlock0.size.toLong(), listOf(0L to 1L)),
+                    encodeInstallOp(1, bootOp1Offset, bzCompressed.size.toLong(), listOf(1L to 1L))
+                )
+            )
+            val systemProto = encodePartitionUpdate(
+                name = "system",
+                size = expectedSystem.size.toLong(),
+                sha256 = systemSha256,
+                operations = listOf(
+                    encodeInstallOp(8, sysOp0Offset, xzCompressed.size.toLong(), listOf(0L to 1L)),
+                    encodeInstallOp(6, 0L, 0L, listOf(1L to 1L))
+                )
+            )
+            val vendorProto = encodePartitionUpdate(
+                name = "vendor",
+                size = 4096L,
+                sha256 = ByteArray(32),
+                operations = listOf(encodeInstallOp(6, 0L, 0L, listOf(0L to 1L)))
+            )
+            val vbmetaProto = encodePartitionUpdate(
+                name = "vbmeta",
+                size = 4096L,
+                sha256 = ByteArray(32),
+                operations = listOf(encodeInstallOp(6, 0L, 0L, listOf(0L to 1L)))
+            )
+
+            val manifestBytes = java.io.ByteArrayOutputStream().use { m ->
+                writeProtoVarintField(m, 3, blockSize.toLong()) // block_size = 4096
+                writeProtoBytesField(m, 13, bootProto)
+                writeProtoBytesField(m, 13, systemProto)
+                writeProtoBytesField(m, 13, vendorProto)
+                writeProtoBytesField(m, 13, vbmetaProto)
+                m.toByteArray()
+            }
+
+            val metadataSigSize = 8
+            val metadataSigBytes = ByteArray(metadataSigSize) { 0x5A }
+
+            val payloadFile = java.io.File(tmpDir, "payload.bin")
+            payloadFile.outputStream().use { out ->
+                out.write("CrAU".toByteArray())
+                writeUInt64BE(out, 2L) // version = 2
+                writeUInt64BE(out, manifestBytes.size.toLong())
+                writeUInt32BE(out, metadataSigSize.toLong())
+                out.write(manifestBytes)
+                out.write(metadataSigBytes)
+                out.write(dataBytes)
+            }
+
+            val info = com.example.fwtool.PayloadEngine.parseManifestIfPresent(payloadFile)!!
+            assertEquals(2L, info.fileFormatVersion)
+            assertEquals(manifestBytes.size.toLong(), info.manifestSize)
+            assertEquals(metadataSigSize, info.metadataSignatureSize)
+            assertEquals(24L + manifestBytes.size + metadataSigSize, info.dataOffset)
+            assertEquals(4096, info.blockSize)
+            assertEquals(4, info.partitions.size)
+
+            val bootPart = info.partitions[0]
+            val systemPart = info.partitions[1]
+            val vendorPart = info.partitions[2]
+            val vbmetaPart = info.partitions[3]
+
+            assertEquals("boot", bootPart.name)
+            assertEquals("boot.img", bootPart.imgFileName)
+            assertEquals(PartCategory.OS_KERNEL, bootPart.category)
+            assertEquals(PartCategory.OS_KERNEL, systemPart.category)
+            assertEquals(PartCategory.DRIVERS, vendorPart.category)
+            assertEquals(PartCategory.BOOTLOADER, vbmetaPart.category)
+            assertEquals(com.example.fwtool.PartRisk.CRITICAL, vbmetaPart.risk)
+
+            val outBootFile = java.io.File(tmpDir, "boot.img")
+            val bootRes = com.example.fwtool.PayloadEngine.extractPartitionToFile(
+                payloadFile = payloadFile,
+                dataOffset = info.dataOffset,
+                partition = bootPart,
+                blockSize = info.blockSize,
+                outImgFile = outBootFile
+            )
+            assertEquals(true, bootRes.sha256Matched)
+            assertEquals(expectedBoot.size.toLong(), bootRes.bytesWritten)
+            org.junit.Assert.assertArrayEquals(expectedBoot, outBootFile.readBytes())
+
+            val outSystemFile = java.io.File(tmpDir, "system.img")
+            val sysRes = com.example.fwtool.PayloadEngine.extractPartitionToFile(
+                payloadFile = payloadFile,
+                dataOffset = info.dataOffset,
+                partition = systemPart,
+                blockSize = info.blockSize,
+                outImgFile = outSystemFile
+            )
+            assertEquals(true, sysRes.sha256Matched)
+            assertEquals(expectedSystem.size.toLong(), sysRes.bytesWritten)
+            org.junit.Assert.assertArrayEquals(expectedSystem, outSystemFile.readBytes())
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    private fun sha256Bytes(data: ByteArray): ByteArray =
+        java.security.MessageDigest.getInstance("SHA-256").digest(data)
+
+    private fun encodePartitionUpdate(
+        name: String,
+        size: Long,
+        sha256: ByteArray,
+        operations: List<ByteArray>
+    ): ByteArray {
+        val partInfo = java.io.ByteArrayOutputStream().use { pi ->
+            writeProtoVarintField(pi, 1, size)
+            writeProtoBytesField(pi, 2, sha256)
+            pi.toByteArray()
+        }
+        return java.io.ByteArrayOutputStream().use { pu ->
+            writeProtoBytesField(pu, 1, name.toByteArray())
+            writeProtoBytesField(pu, 7, partInfo)
+            operations.forEach { op -> writeProtoBytesField(pu, 8, op) }
+            pu.toByteArray()
+        }
+    }
+
+    private fun encodeInstallOp(
+        type: Int,
+        dataOffset: Long,
+        dataLength: Long,
+        dstExtents: List<Pair<Long, Long>>
+    ): ByteArray {
+        return java.io.ByteArrayOutputStream().use { op ->
+            writeProtoVarintField(op, 1, type.toLong())
+            if (dataOffset > 0L) writeProtoVarintField(op, 2, dataOffset)
+            if (dataLength > 0L) writeProtoVarintField(op, 3, dataLength)
+            dstExtents.forEach { (start, count) ->
+                val extBytes = java.io.ByteArrayOutputStream().use { ex ->
+                    writeProtoVarintField(ex, 1, start)
+                    writeProtoVarintField(ex, 2, count)
+                    ex.toByteArray()
+                }
+                writeProtoBytesField(op, 6, extBytes)
+            }
+            op.toByteArray()
+        }
+    }
+
+    private fun writeProtoVarintField(out: java.io.ByteArrayOutputStream, fieldNumber: Int, value: Long) {
+        writeVarint(out, (fieldNumber shl 3).toLong())
+        writeVarint(out, value)
+    }
+
+    private fun writeProtoBytesField(out: java.io.ByteArrayOutputStream, fieldNumber: Int, bytes: ByteArray) {
+        writeVarint(out, ((fieldNumber shl 3) or 2).toLong())
+        writeVarint(out, bytes.size.toLong())
+        out.write(bytes)
+    }
+
+    private fun writeVarint(out: java.io.ByteArrayOutputStream, value: Long) {
+        var v = value
+        while (true) {
+            if ((v and 0x7FL.inv()) == 0L) {
+                out.write(v.toInt())
+                return
+            }
+            out.write(((v.toInt() and 0x7F) or 0x80))
+            v = v ushr 7
+        }
+    }
+
+    private fun writeUInt32BE(out: java.io.OutputStream, value: Long) {
+        out.write(((value ushr 24) and 0xFF).toInt())
+        out.write(((value ushr 16) and 0xFF).toInt())
+        out.write(((value ushr 8) and 0xFF).toInt())
+        out.write((value and 0xFF).toInt())
+    }
+
+    private fun writeUInt64BE(out: java.io.OutputStream, value: Long) {
+        for (shift in 56 downTo 0 step 8) {
+            out.write(((value ushr shift) and 0xFF).toInt())
+        }
+    }
+
     private fun putUInt32LE(buf: ByteArray, offset: Int, value: Long) {
         buf[offset] = (value and 0xFF).toByte()
         buf[offset + 1] = ((value ushr 8) and 0xFF).toByte()

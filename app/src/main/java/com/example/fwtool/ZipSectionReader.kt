@@ -74,6 +74,8 @@ object ZipSectionReader {
         val ext = baseName.substringAfterLast('.', "")
 
         return when {
+            baseName == "payload.bin" -> "Контейнер разделов Android OTA (CrAU)"
+
             baseName == "cert" || baseName == "sign" ||
                 baseName.startsWith("cert.") || baseName.startsWith("sign.") ||
                 ext in setOf("sig", "pem", "cert", "crt", "der", "rsa", "key", "p7b") ->

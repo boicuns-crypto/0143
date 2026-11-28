@@ -41,7 +41,8 @@ data class AnalysisResult(
     val crc32: String,
     val headerHex: String,
     val signatures: List<Pair<Long, String>>,
-    val desaInfo: DesaInfo? = null
+    val desaInfo: DesaInfo? = null,
+    val payloadInfo: PayloadManifestInfo? = null
 )
 
 data class HexRow(
@@ -171,7 +172,8 @@ object FirmwareEngine {
         }
 
         val desaInfo = parseDesaInfoIfPresent(origFile)
-        val analysis = rawAnalysis.copy(desaInfo = desaInfo)
+        val payloadInfo = if (desaInfo == null) PayloadEngine.parseManifestIfPresent(origFile) else null
+        val analysis = rawAnalysis.copy(desaInfo = desaInfo, payloadInfo = payloadInfo)
 
         buildAndWriteClassifiedManifest(origFile, File(dir, "manifest.json"), analysis)
         return analysis
@@ -228,7 +230,8 @@ object FirmwareEngine {
         }
 
         val desaInfo = parseDesaInfoIfPresent(origFile)
-        val analysis = rawAnalysis.copy(desaInfo = desaInfo)
+        val payloadInfo = if (desaInfo == null) PayloadEngine.parseManifestIfPresent(origFile) else null
+        val analysis = rawAnalysis.copy(desaInfo = desaInfo, payloadInfo = payloadInfo)
 
         buildAndWriteClassifiedManifest(origFile, File(dir, "manifest.json"), analysis)
         return analysis
@@ -251,7 +254,8 @@ object FirmwareEngine {
             analyzeStream(input = input, copyOutput = null, displayName = displayName)
         }
         val desaInfo = parseDesaInfoIfPresent(origFile)
-        val analysis = rawAnalysis.copy(desaInfo = desaInfo)
+        val payloadInfo = if (desaInfo == null) PayloadEngine.parseManifestIfPresent(origFile) else null
+        val analysis = rawAnalysis.copy(desaInfo = desaInfo, payloadInfo = payloadInfo)
         val parts = readManifestParts(context, origFile.length())
         return WorkspaceSnapshot(
             analysis = analysis,
@@ -985,6 +989,39 @@ object FirmwareEngine {
         }
     }
 
+    fun extractPayloadFromArchiveEntryToTemp(
+        context: Context,
+        sourceFile: File?,
+        part: ManifestPart?,
+        baseOffset: Long,
+        sectionSize: Long,
+        entry: ZipSectionEntry
+    ): Pair<File, PayloadManifestInfo> {
+        val (file, off, sz) = resolveZipSectionSource(context, sourceFile, part, baseOffset, sectionSize)
+        val cacheDir = File(context.cacheDir, "payload_cache").apply { mkdirs() }
+        val destFile = File(cacheDir, "payload_from_archive.bin")
+        ZipSectionReader.extractEntryToTempFile(
+            sourceFile = file,
+            baseOffset = off,
+            sectionSize = sz,
+            entry = entry,
+            destFile = destFile
+        )
+        val info = PayloadEngine.parseManifestIfPresent(destFile)
+            ?: run {
+                if (destFile.exists()) destFile.delete()
+                error("Файл ${entry.displayName} не является валидным контейнером CrAU (payload.bin)")
+            }
+        return destFile to info
+    }
+
+    fun clearPayloadCache(context: Context) {
+        runCatching { File(context.cacheDir, "payload_cache").deleteRecursively() }
+        runCatching { File(context.cacheDir, "payload_extract").deleteRecursively() }
+    }
+
+    fun originalBinaryFile(context: Context): File = File(workDir(context), "original.bin")
+
     fun deepScanSection(
         context: Context,
         part: ManifestPart,
@@ -1229,6 +1266,7 @@ object FirmwareEngine {
 
     fun clearWorkspace(context: Context) {
         clearNestedArchiveCache(context)
+        clearPayloadCache(context)
         val dir = workDir(context)
         if (dir.exists()) {
             dir.deleteRecursively()
@@ -1252,6 +1290,7 @@ object FirmwareEngine {
         val fileLen = origFile.length()
         val partsArray = JSONArray()
         val desa = analysis.desaInfo
+        val payload = analysis.payloadInfo
 
         RandomAccessFile(origFile, "r").use { raf ->
             if (desa != null) {
@@ -1281,6 +1320,20 @@ object FirmwareEngine {
                         put("friendly_title", cls.friendlyTitle)
                         put("summary", cls.summary)
                         put("risk", cls.risk.name)
+                    })
+                }
+            } else if (payload != null) {
+                for (p in payload.partitions) {
+                    partsArray.put(JSONObject().apply {
+                        put("name", p.imgFileName)
+                        put("offset", payload.dataOffset)
+                        put("size", p.sizeBytes)
+                        put("pad_byte", 0)
+                        put("is_zip", false)
+                        put("category", p.category.name)
+                        put("friendly_title", p.imgFileName)
+                        put("summary", p.summary)
+                        put("risk", p.risk.name)
                     })
                 }
             } else if (analysis.signatures.isEmpty()) {
@@ -1350,6 +1403,15 @@ object FirmwareEngine {
                     put("version", desa.version)
                     put("post_table_offset", desa.postTableOffset)
                     put("post_table_hex", desa.postTableHex)
+                })
+            } else if (payload != null) {
+                put("container_format", "CRAU")
+                put("crau", JSONObject().apply {
+                    put("version", payload.fileFormatVersion)
+                    put("block_size", payload.blockSize)
+                    put("manifest_size", payload.manifestSize)
+                    put("data_offset", payload.dataOffset)
+                    put("partitions_count", payload.partitions.size)
                 })
             }
             put("parts", partsArray)
