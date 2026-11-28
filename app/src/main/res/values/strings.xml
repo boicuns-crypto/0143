@@ -50,4 +50,14 @@
     <string name="msg_workspace_cleared">Рабочая область очищена</string>
     <string name="msg_manifest_saved">manifest.json сохранён</string>
     <string name="msg_manifest_generated">manifest.json обновлён по сигнатурам</string>
+
+    <string name="zip_password_title">Архив защищён паролем</string>
+    <string name="zip_password_label">Пароль архива</string>
+    <string name="zip_password_hint_found">Подсказка из имени файла: %1$s</string>
+    <string name="zip_password_confirm">Распаковать</string>
+    <string name="zip_select_title">Выберите файл из ZIP-архива</string>
+    <string name="zip_select_subtitle">Архив: %1$s</string>
+    <string name="action_cancel">Отмена</string>
+    <string name="filter_all">Все</string>
+    <string name="parts_filter_empty">В выбранной категории разделов нет</string>
 </resources>

@@ -302,11 +302,38 @@ fun FirmwareToolScreen(
                     )
 
                     AnimatedVisibility(visible = state.isBusy) {
-                        LinearProgressIndicator(
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .testTag("busy_indicator")
-                        )
+                                .background(MaterialTheme.colorScheme.surface)
+                                .padding(horizontal = 16.dp, vertical = 6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            state.progressMessage?.let { label ->
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            val p = state.progress
+                            if (p != null) {
+                                LinearProgressIndicator(
+                                    progress = { p.coerceIn(0f, 1f) },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("busy_indicator")
+                                )
+                            } else {
+                                LinearProgressIndicator(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("busy_indicator")
+                                )
+                            }
+                        }
                     }
 
                     AnimatedVisibility(visible = state.errorMessage != null) {
@@ -342,6 +369,7 @@ fun FirmwareToolScreen(
                             ToolTab.PARTS -> PartsTab(
                                 state = state,
                                 onUnpackClick = viewModel::unpackParts,
+                                onSelectCategoryFilter = viewModel::selectCategoryFilter,
                                 onExportPart = { part ->
                                     pendingExportPart = part
                                     exportPartLauncher.launch(part.name)
@@ -365,6 +393,20 @@ fun FirmwareToolScreen(
                     }
                 }
             }
+        }
+
+        when (val zipDialog = state.zipDialogState) {
+            is ZipDialogState.PasswordRequired -> ZipPasswordDialog(
+                state = zipDialog,
+                onConfirm = viewModel::submitZipPassword,
+                onDismiss = viewModel::cancelZipDialog
+            )
+            is ZipDialogState.SelectEntry -> ZipEntrySelectionDialog(
+                state = zipDialog,
+                onSelectEntry = viewModel::selectZipEntry,
+                onDismiss = viewModel::cancelZipDialog
+            )
+            ZipDialogState.Hidden -> Unit
         }
     }
 }

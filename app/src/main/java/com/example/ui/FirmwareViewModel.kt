@@ -8,6 +8,11 @@ import com.example.fwtool.AnalysisResult
 import com.example.fwtool.FirmwareEngine
 import com.example.fwtool.HexRow
 import com.example.fwtool.ManifestPart
+import com.example.fwtool.PartCategory
+import com.example.fwtool.WrongZipPasswordException
+import com.example.fwtool.ZipArchiveHelper
+import com.example.fwtool.ZipEntryInfo
+import com.example.fwtool.ZipInspectionResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -24,18 +29,37 @@ enum class ToolTab {
     LOG
 }
 
+sealed interface ZipDialogState {
+    data object Hidden : ZipDialogState
+
+    data class PasswordRequired(
+        val inspection: ZipInspectionResult,
+        val targetEntry: ZipEntryInfo?,
+        val passwordError: String? = null
+    ) : ZipDialogState
+
+    data class SelectEntry(
+        val inspection: ZipInspectionResult,
+        val password: String?
+    ) : ZipDialogState
+}
+
 data class FirmwareUiState(
     val selectedTab: ToolTab = ToolTab.OVERVIEW,
     val isDarkTheme: Boolean = true,
     val isBusy: Boolean = false,
+    val progress: Float? = null,
+    val progressMessage: String? = null,
     val analysis: AnalysisResult? = null,
     val hexRows: List<HexRow> = emptyList(),
     val hexOffset: Long = 0L,
     val hexLabel: String = "Заголовок (0x0000)",
     val parts: List<ManifestPart> = emptyList(),
+    val selectedCategoryFilter: PartCategory? = null,
     val manifestDraft: String = "",
     val manifestDirty: Boolean = false,
-    val logText: String = "Выберите .bin файл прошивки для анализа.",
+    val logText: String = "Выберите .bin файл прошивки или .zip архив для анализа.",
+    val zipDialogState: ZipDialogState = ZipDialogState.Hidden,
     val snackbarMessage: String? = null,
     val errorMessage: String? = null
 ) {
@@ -69,7 +93,7 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                         parts = snapshot.parts,
                         manifestDraft = snapshot.manifestText,
                         manifestDirty = false,
-                        logText = formatAnalysisLog(snapshot.analysis, restored = true)
+                        logText = formatAnalysisLog(snapshot.analysis, snapshot.parts, restored = true)
                     )
                 }
             }
@@ -78,6 +102,10 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
 
     fun selectTab(tab: ToolTab) {
         _uiState.update { it.copy(selectedTab = tab) }
+    }
+
+    fun selectCategoryFilter(category: PartCategory?) {
+        _uiState.update { it.copy(selectedCategoryFilter = category) }
     }
 
     fun toggleTheme() {
@@ -93,45 +121,330 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun openBinary(uri: Uri) {
-        _uiState.update { it.copy(isBusy = true, errorMessage = null) }
+        _uiState.update {
+            it.copy(
+                isBusy = true,
+                progress = null,
+                progressMessage = "Проверка файла…",
+                errorMessage = null,
+                zipDialogState = ZipDialogState.Hidden
+            )
+        }
         viewModelScope.launch {
             val app = getApplication<Application>()
-            val result = withContext(Dispatchers.IO) {
+            val isZipAndName = withContext(Dispatchers.IO) {
                 runCatching {
                     val displayName = FirmwareEngine.resolveDisplayName(app, uri)
-                    val analysis = FirmwareEngine.analyzeAndSaveOriginal(app, uri, displayName)
-                    val hexRows = FirmwareEngine.readHexSlice(app, 0L, 64)
-                    val manifestText = FirmwareEngine.readManifestText(app)
-                    val parts = FirmwareEngine.readManifestParts(app, analysis.size)
-                    Triple(analysis, hexRows, manifestText to parts)
+                    val isZip = ZipArchiveHelper.isZipFile(app, uri, displayName)
+                    displayName to isZip
                 }
             }
-            result.onSuccess { (analysis, hexRows, manifestAndParts) ->
-                val (manifestText, parts) = manifestAndParts
-                _uiState.update {
-                    it.copy(
-                        isBusy = false,
-                        analysis = analysis,
-                        hexRows = hexRows,
-                        hexOffset = 0L,
-                        hexLabel = "Заголовок (0x0000)",
-                        parts = parts,
-                        manifestDraft = manifestText,
-                        manifestDirty = false,
-                        logText = formatAnalysisLog(analysis, restored = false),
-                        snackbarMessage = "Анализ завершён: ${analysis.fileName}"
-                    )
-                }
-            }.onFailure { err ->
+
+            isZipAndName.onFailure { err ->
                 val message = "Ошибка: ${err.message ?: "не удалось открыть файл"}"
                 _uiState.update {
                     it.copy(
                         isBusy = false,
+                        progress = null,
+                        progressMessage = null,
                         logText = message,
                         errorMessage = message
                     )
                 }
+                return@launch
             }
+
+            val (displayName, isZip) = isZipAndName.getOrThrow()
+            if (isZip) {
+                handleZipArchive(uri, displayName)
+            } else {
+                analyzeRawBinary(uri, displayName)
+            }
+        }
+    }
+
+    private suspend fun handleZipArchive(uri: Uri, displayName: String) {
+        val app = getApplication<Application>()
+        val inspectionResult = withContext(Dispatchers.IO) {
+            runCatching {
+                ZipArchiveHelper.copyAndInspectZip(app, uri, displayName) { fraction, label ->
+                    updateProgress(fraction, label)
+                }
+            }
+        }
+
+        inspectionResult.onFailure { err ->
+            val msg = "Ошибка ZIP-архива: ${err.message ?: "не удалось прочитать архив"}"
+            _uiState.update {
+                it.copy(
+                    isBusy = false,
+                    progress = null,
+                    progressMessage = null,
+                    logText = msg,
+                    errorMessage = msg
+                )
+            }
+            return
+        }
+
+        val inspection = inspectionResult.getOrThrow()
+        val singleBin = inspection.binEntries.singleOrNull()
+
+        when {
+            inspection.isEncrypted -> {
+                _uiState.update {
+                    it.copy(
+                        isBusy = false,
+                        progress = null,
+                        progressMessage = null,
+                        zipDialogState = ZipDialogState.PasswordRequired(
+                            inspection = inspection,
+                            targetEntry = singleBin,
+                            passwordError = null
+                        )
+                    )
+                }
+            }
+            singleBin != null -> {
+                extractZipEntryAndAnalyze(inspection, singleBin, password = null)
+            }
+            else -> {
+                _uiState.update {
+                    it.copy(
+                        isBusy = false,
+                        progress = null,
+                        progressMessage = null,
+                        zipDialogState = ZipDialogState.SelectEntry(
+                            inspection = inspection,
+                            password = null
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun submitZipPassword(password: String) {
+        val current = _uiState.value.zipDialogState as? ZipDialogState.PasswordRequired ?: return
+        val target = current.targetEntry
+        if (target != null) {
+            _uiState.update {
+                it.copy(
+                    zipDialogState = ZipDialogState.Hidden,
+                    isBusy = true,
+                    progress = 0f,
+                    progressMessage = "Распаковка ${target.displayName}…",
+                    errorMessage = null
+                )
+            }
+            viewModelScope.launch {
+                extractZipEntryAndAnalyze(current.inspection, target, password)
+            }
+        } else {
+            _uiState.update {
+                it.copy(
+                    zipDialogState = ZipDialogState.SelectEntry(
+                        inspection = current.inspection,
+                        password = password
+                    )
+                )
+            }
+        }
+    }
+
+    fun selectZipEntry(entry: ZipEntryInfo) {
+        val current = _uiState.value.zipDialogState as? ZipDialogState.SelectEntry ?: return
+        val needsPassword = (entry.isEncrypted || current.inspection.isEncrypted) && current.password.isNullOrEmpty()
+        if (needsPassword) {
+            _uiState.update {
+                it.copy(
+                    zipDialogState = ZipDialogState.PasswordRequired(
+                        inspection = current.inspection,
+                        targetEntry = entry,
+                        passwordError = null
+                    )
+                )
+            }
+            return
+        }
+
+        _uiState.update {
+            it.copy(
+                zipDialogState = ZipDialogState.Hidden,
+                isBusy = true,
+                progress = 0f,
+                progressMessage = "Распаковка ${entry.displayName}…",
+                errorMessage = null
+            )
+        }
+        viewModelScope.launch {
+            extractZipEntryAndAnalyze(current.inspection, entry, current.password)
+        }
+    }
+
+    fun cancelZipDialog() {
+        val state = _uiState.value.zipDialogState
+        val tempFile = when (state) {
+            is ZipDialogState.PasswordRequired -> state.inspection.tempZipFile
+            is ZipDialogState.SelectEntry -> state.inspection.tempZipFile
+            ZipDialogState.Hidden -> null
+        }
+        _uiState.update {
+            it.copy(
+                zipDialogState = ZipDialogState.Hidden,
+                isBusy = false,
+                progress = null,
+                progressMessage = null
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            ZipArchiveHelper.deleteTempZip(getApplication(), tempFile)
+        }
+    }
+
+    private suspend fun extractZipEntryAndAnalyze(
+        inspection: ZipInspectionResult,
+        entry: ZipEntryInfo,
+        password: String?
+    ) {
+        val app = getApplication<Application>()
+        val extractResult = withContext(Dispatchers.IO) {
+            runCatching {
+                ZipArchiveHelper.extractEntryToTempFile(
+                    context = app,
+                    tempZipFile = inspection.tempZipFile,
+                    entry = entry,
+                    password = password
+                ) { fraction, label ->
+                    updateProgress(fraction, label)
+                }
+            }
+        }
+
+        val extractedFile = extractResult.getOrElse { err ->
+            if (err is WrongZipPasswordException) {
+                _uiState.update {
+                    it.copy(
+                        isBusy = false,
+                        progress = null,
+                        progressMessage = null,
+                        zipDialogState = ZipDialogState.PasswordRequired(
+                            inspection = inspection,
+                            targetEntry = entry,
+                            passwordError = err.message ?: "Неверный пароль архива"
+                        )
+                    )
+                }
+            } else {
+                withContext(Dispatchers.IO) {
+                    ZipArchiveHelper.deleteTempZip(app, inspection.tempZipFile)
+                }
+                val msg = "Ошибка распаковки ZIP: ${err.message}"
+                _uiState.update {
+                    it.copy(
+                        isBusy = false,
+                        progress = null,
+                        progressMessage = null,
+                        logText = msg,
+                        errorMessage = msg
+                    )
+                }
+            }
+            return
+        }
+
+        // Удаляем временный ZIP сразу после успешного извлечения
+        withContext(Dispatchers.IO) {
+            ZipArchiveHelper.deleteTempZip(app, inspection.tempZipFile)
+        }
+
+        val analysisResult = withContext(Dispatchers.IO) {
+            runCatching {
+                val analysis = FirmwareEngine.analyzeAndSaveOriginalFromFile(
+                    context = app,
+                    sourceFile = extractedFile,
+                    displayName = entry.displayName
+                ) { fraction, label ->
+                    updateProgress(fraction, label)
+                }
+                val hexRows = FirmwareEngine.readHexSlice(app, 0L, 64)
+                val manifestText = FirmwareEngine.readManifestText(app)
+                val parts = FirmwareEngine.readManifestParts(app, analysis.size)
+                Triple(analysis, hexRows, manifestText to parts)
+            }
+        }
+
+        applyAnalysisResult(analysisResult, fromArchiveName = inspection.archiveName)
+    }
+
+    private suspend fun analyzeRawBinary(uri: Uri, displayName: String) {
+        val app = getApplication<Application>()
+        val result = withContext(Dispatchers.IO) {
+            runCatching {
+                val analysis = FirmwareEngine.analyzeAndSaveOriginal(
+                    context = app,
+                    uri = uri,
+                    displayName = displayName
+                ) { fraction, label ->
+                    updateProgress(fraction, label)
+                }
+                val hexRows = FirmwareEngine.readHexSlice(app, 0L, 64)
+                val manifestText = FirmwareEngine.readManifestText(app)
+                val parts = FirmwareEngine.readManifestParts(app, analysis.size)
+                Triple(analysis, hexRows, manifestText to parts)
+            }
+        }
+        applyAnalysisResult(result, fromArchiveName = null)
+    }
+
+    private fun applyAnalysisResult(
+        result: Result<Triple<AnalysisResult, List<HexRow>, Pair<String, List<ManifestPart>>>>,
+        fromArchiveName: String?
+    ) {
+        result.onSuccess { (analysis, hexRows, manifestAndParts) ->
+            val (manifestText, parts) = manifestAndParts
+            val logHeader = if (fromArchiveName != null) {
+                "Извлечено из ZIP ($fromArchiveName) и проанализировано:\n"
+            } else {
+                ""
+            }
+            _uiState.update {
+                it.copy(
+                    isBusy = false,
+                    progress = null,
+                    progressMessage = null,
+                    analysis = analysis,
+                    hexRows = hexRows,
+                    hexOffset = 0L,
+                    hexLabel = "Заголовок (0x0000)",
+                    parts = parts,
+                    selectedCategoryFilter = null,
+                    manifestDraft = manifestText,
+                    manifestDirty = false,
+                    logText = logHeader + formatAnalysisLog(analysis, parts, restored = false),
+                    snackbarMessage = "Анализ завершён: ${analysis.fileName}"
+                )
+            }
+        }.onFailure { err ->
+            val message = "Ошибка: ${err.message ?: "не удалось открыть файл"}"
+            _uiState.update {
+                it.copy(
+                    isBusy = false,
+                    progress = null,
+                    progressMessage = null,
+                    logText = message,
+                    errorMessage = message
+                )
+            }
+        }
+    }
+
+    private fun updateProgress(fraction: Float?, message: String) {
+        _uiState.update {
+            it.copy(
+                progress = fraction,
+                progressMessage = message
+            )
         }
     }
 
@@ -152,7 +465,14 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
 
     fun unpackParts() {
         if (!_uiState.value.hasOriginal || _uiState.value.isBusy) return
-        _uiState.update { it.copy(isBusy = true, errorMessage = null) }
+        _uiState.update {
+            it.copy(
+                isBusy = true,
+                progress = null,
+                progressMessage = "Распаковка разделов…",
+                errorMessage = null
+            )
+        }
         viewModelScope.launch {
             val app = getApplication<Application>()
             val result = withContext(Dispatchers.IO) {
@@ -168,6 +488,8 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                 _uiState.update {
                     it.copy(
                         isBusy = false,
+                        progress = null,
+                        progressMessage = null,
                         parts = parts,
                         logText = log,
                         snackbarMessage = "Распаковано разделов: ${extracted.size}"
@@ -176,33 +498,65 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
             }.onFailure { err ->
                 val msg = "Ошибка распаковки: ${err.message}"
                 _uiState.update {
-                    it.copy(isBusy = false, logText = msg, errorMessage = msg)
+                    it.copy(
+                        isBusy = false,
+                        progress = null,
+                        progressMessage = null,
+                        logText = msg,
+                        errorMessage = msg
+                    )
                 }
             }
         }
     }
 
     fun exportPart(partName: String, outputUri: Uri) {
-        _uiState.update { it.copy(isBusy = true, errorMessage = null) }
+        _uiState.update {
+            it.copy(
+                isBusy = true,
+                progress = null,
+                progressMessage = "Экспорт $partName…",
+                errorMessage = null
+            )
+        }
         viewModelScope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching { FirmwareEngine.exportPartToUri(getApplication(), partName, outputUri) }
             }
             result.onSuccess { msg ->
                 _uiState.update {
-                    it.copy(isBusy = false, logText = msg, snackbarMessage = msg)
+                    it.copy(
+                        isBusy = false,
+                        progress = null,
+                        progressMessage = null,
+                        logText = msg,
+                        snackbarMessage = msg
+                    )
                 }
             }.onFailure { err ->
                 val msg = "Ошибка экспорта: ${err.message}"
                 _uiState.update {
-                    it.copy(isBusy = false, logText = msg, errorMessage = msg)
+                    it.copy(
+                        isBusy = false,
+                        progress = null,
+                        progressMessage = null,
+                        logText = msg,
+                        errorMessage = msg
+                    )
                 }
             }
         }
     }
 
     fun replacePart(partName: String, maxSize: Long, inputUri: Uri) {
-        _uiState.update { it.copy(isBusy = true, errorMessage = null) }
+        _uiState.update {
+            it.copy(
+                isBusy = true,
+                progress = null,
+                progressMessage = "Замена $partName…",
+                errorMessage = null
+            )
+        }
         viewModelScope.launch {
             val app = getApplication<Application>()
             val result = withContext(Dispatchers.IO) {
@@ -216,6 +570,8 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                 _uiState.update {
                     it.copy(
                         isBusy = false,
+                        progress = null,
+                        progressMessage = null,
                         parts = parts,
                         logText = msg,
                         snackbarMessage = msg
@@ -224,7 +580,13 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
             }.onFailure { err ->
                 val msg = "Ошибка замены: ${err.message}"
                 _uiState.update {
-                    it.copy(isBusy = false, logText = msg, errorMessage = msg)
+                    it.copy(
+                        isBusy = false,
+                        progress = null,
+                        progressMessage = null,
+                        logText = msg,
+                        errorMessage = msg
+                    )
                 }
             }
         }
@@ -237,7 +599,14 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
     fun saveManifest() {
         if (!_uiState.value.hasOriginal || _uiState.value.isBusy) return
         val draft = _uiState.value.manifestDraft
-        _uiState.update { it.copy(isBusy = true, errorMessage = null) }
+        _uiState.update {
+            it.copy(
+                isBusy = true,
+                progress = null,
+                progressMessage = "Сохранение и классификация разделов…",
+                errorMessage = null
+            )
+        }
         viewModelScope.launch {
             val app = getApplication<Application>()
             val result = withContext(Dispatchers.IO) {
@@ -251,6 +620,8 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                 _uiState.update {
                     it.copy(
                         isBusy = false,
+                        progress = null,
+                        progressMessage = null,
                         manifestDraft = formatted,
                         manifestDirty = false,
                         parts = parts,
@@ -261,7 +632,12 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
             }.onFailure { err ->
                 val msg = err.message ?: "Ошибка сохранения manifest.json"
                 _uiState.update {
-                    it.copy(isBusy = false, errorMessage = msg)
+                    it.copy(
+                        isBusy = false,
+                        progress = null,
+                        progressMessage = null,
+                        errorMessage = msg
+                    )
                 }
             }
         }
@@ -269,7 +645,14 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
 
     fun autoGenerateManifestFromSignatures() {
         val analysis = _uiState.value.analysis ?: return
-        _uiState.update { it.copy(isBusy = true, errorMessage = null) }
+        _uiState.update {
+            it.copy(
+                isBusy = true,
+                progress = null,
+                progressMessage = "Классификация разделов по сигнатурам…",
+                errorMessage = null
+            )
+        }
         viewModelScope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
@@ -280,16 +663,24 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                 _uiState.update {
                     it.copy(
                         isBusy = false,
+                        progress = null,
+                        progressMessage = null,
                         manifestDraft = formatted,
                         manifestDirty = false,
                         parts = parts,
+                        selectedCategoryFilter = null,
                         logText = "Создан manifest.json по сигнатурам (${parts.size} разделов).",
                         snackbarMessage = "manifest.json обновлён (${parts.size} разделов)"
                     )
                 }
             }.onFailure { err ->
                 _uiState.update {
-                    it.copy(isBusy = false, errorMessage = "Ошибка: ${err.message}")
+                    it.copy(
+                        isBusy = false,
+                        progress = null,
+                        progressMessage = null,
+                        errorMessage = "Ошибка: ${err.message}"
+                    )
                 }
             }
         }
@@ -297,7 +688,14 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
 
     fun repackToUri(outputUri: Uri) {
         if (!_uiState.value.hasOriginal || _uiState.value.isBusy) return
-        _uiState.update { it.copy(isBusy = true, errorMessage = null) }
+        _uiState.update {
+            it.copy(
+                isBusy = true,
+                progress = null,
+                progressMessage = "Потоковая сборка образа .bin…",
+                errorMessage = null
+            )
+        }
         viewModelScope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching { FirmwareEngine.repackToUri(getApplication(), outputUri) }
@@ -306,6 +704,8 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                 _uiState.update {
                     it.copy(
                         isBusy = false,
+                        progress = null,
+                        progressMessage = null,
                         logText = summary,
                         snackbarMessage = "Образ успешно пересобран"
                     )
@@ -313,7 +713,13 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
             }.onFailure { err ->
                 val msg = "Ошибка сборки: ${err.message}"
                 _uiState.update {
-                    it.copy(isBusy = false, logText = msg, errorMessage = msg)
+                    it.copy(
+                        isBusy = false,
+                        progress = null,
+                        progressMessage = null,
+                        logText = msg,
+                        errorMessage = msg
+                    )
                 }
             }
         }
@@ -337,12 +743,23 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(snackbarMessage = msg) }
     }
 
-    private fun formatAnalysisLog(r: AnalysisResult, restored: Boolean): String {
+    private fun formatAnalysisLog(
+        r: AnalysisResult,
+        parts: List<ManifestPart>,
+        restored: Boolean
+    ): String {
         val sigs = if (r.signatures.isEmpty()) {
             "  Не найдены"
         } else {
             r.signatures.joinToString("\n") {
                 "  0x%08X — %s".format(Locale.US, it.first, it.second)
+            }
+        }
+        val classified = if (parts.isEmpty()) {
+            "  Нет разделов"
+        } else {
+            parts.joinToString("\n") { p ->
+                "  [${p.category.displayName}] ${p.name} — ${p.summary}"
             }
         }
         return buildString {
@@ -356,7 +773,10 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
             appendLine(r.headerHex)
             appendLine()
             appendLine("Сигнатуры:")
-            append(sigs)
+            appendLine(sigs)
+            appendLine()
+            appendLine("Классификация разделов:")
+            append(classified)
         }
     }
 }

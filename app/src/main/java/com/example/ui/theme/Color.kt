@@ -63,3 +63,30 @@ val OnErrorContainerLight = Color(0xFF7F1D1D)
 
 val OnBgLight = Color(0xFF0F172A)
 val OnSurfaceVariantLight = Color(0xFF475569)
+
+// Semantic Partition Category Badge Colors
+val CatBootloaderBgDark = Color(0xFF472C00)
+val CatBootloaderFgDark = Color(0xFFFFD180)
+val CatBootloaderBgLight = Color(0xFFFEF3C7)
+val CatBootloaderFgLight = Color(0xFF92400E)
+
+val CatOsBgDark = Color(0xFF0B3B59)
+val CatOsFgDark = Color(0xFF7DD3FC)
+val CatOsBgLight = Color(0xFFE0F2FE)
+val CatOsFgLight = Color(0xFF0369A1)
+
+val CatDriversBgDark = Color(0xFF07422E)
+val CatDriversFgDark = Color(0xFF6EE7B7)
+val CatDriversBgLight = Color(0xFFD1FAE5)
+val CatDriversFgLight = Color(0xFF047857)
+
+val CatAppsBgDark = Color(0xFF321E5A)
+val CatAppsFgDark = Color(0xFFD8B4FE)
+val CatAppsBgLight = Color(0xFFF3E8FF)
+val CatAppsFgLight = Color(0xFF6B21A8)
+
+val CatDataBgDark = Color(0xFF1E2D49)
+val CatDataFgDark = Color(0xFFCBD5E1)
+val CatDataBgLight = Color(0xFFE2E8F0)
+val CatDataFgLight = Color(0xFF334155)
+

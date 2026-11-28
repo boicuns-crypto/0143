@@ -34,6 +34,8 @@ data class ManifestPart(
     val offset: Long,
     val size: Long,
     val padByte: Int,
+    val category: PartCategory = PartCategory.DATA_UNKNOWN,
+    val summary: String = "",
     val isExtracted: Boolean,
     val extractedSize: Long?,
     val isModified: Boolean
@@ -50,10 +52,12 @@ object FirmwareEngine {
     const val STREAM_BUFFER_SIZE = 4 * 1024 * 1024 // 4 МБ
 
     private val SIGNATURES = linkedMapOf(
+        "GPT (EFI PART)" to "EFI PART".toByteArray(),
         "SquashFS (LE)" to "hsqs".toByteArray(),
         "SquashFS (BE)" to "sqsh".toByteArray(),
         "U-Boot uImage" to byteArrayOf(0x27, 0x05, 0x19, 0x56),
         "Android Boot" to "ANDROID!".toByteArray(),
+        "Device Tree (DTB)" to byteArrayOf(0xD0.toByte(), 0x0D, 0xFE.toByte(), 0xED.toByte()),
         "Sparse Image" to byteArrayOf(0x3A, 0xFF.toByte(), 0x26, 0xED.toByte()),
         "UBIFS/UBI" to "UBI#".toByteArray(),
         "ELF Binary" to byteArrayOf(0x7F, 'E'.code.toByte(), 'L'.code.toByte(), 'F'.code.toByte()),
@@ -80,7 +84,28 @@ object FirmwareEngine {
         return uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() } ?: "firmware.bin"
     }
 
-    fun analyzeAndSaveOriginal(context: Context, uri: Uri, displayName: String): AnalysisResult {
+    fun resolveFileSize(context: Context, uri: Uri): Long? {
+        val cursor = runCatching {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)
+        }.getOrNull()
+        cursor?.use {
+            if (it.moveToFirst()) {
+                val idx = it.getColumnIndex(OpenableColumns.SIZE)
+                if (idx >= 0 && !it.isNull(idx)) {
+                    val size = it.getLong(idx)
+                    if (size > 0L) return size
+                }
+            }
+        }
+        return null
+    }
+
+    fun analyzeAndSaveOriginal(
+        context: Context,
+        uri: Uri,
+        displayName: String,
+        onProgress: ((Float?, String) -> Unit)? = null
+    ): AnalysisResult {
         val dir = workDir(context)
         val origFile = File(dir, "original.bin")
         val partsDir = File(dir, "parts")
@@ -88,10 +113,17 @@ object FirmwareEngine {
             partsDir.deleteRecursively()
         }
 
+        val expectedSize = resolveFileSize(context, uri)
         val analysis = try {
             context.contentResolver.openInputStream(uri)?.use { input ->
                 origFile.outputStream().use { output ->
-                    analyzeStream(input = input, copyOutput = output, displayName = displayName)
+                    analyzeStream(
+                        input = input,
+                        copyOutput = output,
+                        displayName = displayName,
+                        expectedSize = expectedSize,
+                        onProgress = onProgress
+                    )
                 }
             } ?: error("Не удалось прочитать файл")
         } catch (t: Throwable) {
@@ -99,21 +131,61 @@ object FirmwareEngine {
             throw t
         }
 
-        // Создаём базовый manifest.json
-        val manifest = JSONObject().apply {
-            put("original_name", displayName)
-            put("original_size", analysis.size)
-            put("original_sha256", analysis.sha256)
-            put("parts", JSONArray().apply {
-                put(JSONObject().apply {
-                    put("name", "header.bin")
-                    put("offset", 0L)
-                    put("size", minOf(4096L, analysis.size))
-                    put("pad_byte", 0)
-                })
-            })
+        buildAndWriteClassifiedManifest(origFile, File(dir, "manifest.json"), analysis)
+        return analysis
+    }
+
+    fun analyzeAndSaveOriginalFromFile(
+        context: Context,
+        sourceFile: File,
+        displayName: String,
+        onProgress: ((Float?, String) -> Unit)? = null
+    ): AnalysisResult {
+        val dir = workDir(context)
+        val origFile = File(dir, "original.bin")
+        val partsDir = File(dir, "parts")
+        if (partsDir.exists()) {
+            partsDir.deleteRecursively()
         }
-        File(dir, "manifest.json").writeText(manifest.toString(2))
+        if (origFile.exists()) {
+            origFile.delete()
+        }
+
+        val expectedSize = sourceFile.length().takeIf { it > 0L }
+        val analysis = try {
+            if (sourceFile.renameTo(origFile)) {
+                origFile.inputStream().use { input ->
+                    analyzeStream(
+                        input = input,
+                        copyOutput = null,
+                        displayName = displayName,
+                        expectedSize = expectedSize,
+                        onProgress = onProgress
+                    )
+                }
+            } else {
+                sourceFile.inputStream().use { input ->
+                    origFile.outputStream().use { output ->
+                        analyzeStream(
+                            input = input,
+                            copyOutput = output,
+                            displayName = displayName,
+                            expectedSize = expectedSize,
+                            onProgress = onProgress
+                        )
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            if (origFile.exists()) origFile.delete()
+            throw t
+        } finally {
+            if (sourceFile.exists() && sourceFile.absolutePath != origFile.absolutePath) {
+                sourceFile.delete()
+            }
+        }
+
+        buildAndWriteClassifiedManifest(origFile, File(dir, "manifest.json"), analysis)
         return analysis
     }
 
@@ -201,19 +273,32 @@ object FirmwareEngine {
         val partsArr = parsed.optJSONArray("parts")
             ?: error("В manifest.json отсутствует массив \"parts\"")
 
-        for (i in 0 until partsArr.length()) {
-            val part = partsArr.getJSONObject(i)
-            val name = part.optString("name", "").trim()
-            val offset = part.optLong("offset", -1L)
-            val size = part.optLong("size", -1L)
-            require(isValidPartName(name)) {
-                "Недопустимое имя раздела #$i: \"$name\""
-            }
-            require(offset in 0L until fileLen) {
-                "Смещение раздела $name ($offset) вне пределов файла ($fileLen)"
-            }
-            require(size > 0L && offset + size <= fileLen) {
-                "Размер раздела $name ($offset + $size) выходит за пределы файла ($fileLen)"
+        RandomAccessFile(origFile, "r").use { raf ->
+            for (i in 0 until partsArr.length()) {
+                val part = partsArr.getJSONObject(i)
+                val name = part.optString("name", "").trim()
+                val offset = part.optLong("offset", -1L)
+                val size = part.optLong("size", -1L)
+                require(isValidPartName(name)) {
+                    "Недопустимое имя раздела #$i: \"$name\""
+                }
+                require(offset in 0L until fileLen) {
+                    "Смещение раздела $name ($offset) вне пределов файла ($fileLen)"
+                }
+                require(size > 0L && offset + size <= fileLen) {
+                    "Размер раздела $name ($offset + $size) выходит за пределы файла ($fileLen)"
+                }
+                if (!part.has("category") || part.optString("category").isBlank() ||
+                    !part.has("summary") || part.optString("summary").isBlank()
+                ) {
+                    val classification = PartClassifier.classifyFromFile(raf, offset, size, name)
+                    if (!part.has("category") || part.optString("category").isBlank()) {
+                        part.put("category", classification.category.name)
+                    }
+                    if (!part.has("summary") || part.optString("summary").isBlank()) {
+                        part.put("summary", classification.summary)
+                    }
+                }
             }
         }
 
@@ -225,47 +310,9 @@ object FirmwareEngine {
         val dir = workDir(context)
         val origFile = File(dir, "original.bin")
         require(origFile.exists()) { "Сначала откройте исходный .bin файл" }
-        val fileLen = origFile.length()
-
-        val offsets = mutableListOf<Pair<Long, String>>()
-        if (analysis.signatures.none { it.first == 0L }) {
-            offsets.add(0L to "header")
-        }
-        val seenOffsets = HashSet<Long>()
-        for ((offset, label) in analysis.signatures) {
-            if (seenOffsets.add(offset)) {
-                offsets.add(offset to sanitizePartLabel(label))
-            }
-        }
-        offsets.sortBy { it.first }
-
-        val partsArray = JSONArray()
-        for (i in offsets.indices) {
-            val (start, label) = offsets[i]
-            val end = if (i + 1 < offsets.size) offsets[i + 1].first else fileLen
-            val partSize = (end - start).coerceAtLeast(1L)
-            val fileName = if (i == 0 && start == 0L && label == "header") {
-                "header.bin"
-            } else {
-                "%02d_%s_0x%x.bin".format(Locale.US, i, label, start)
-            }
-            partsArray.put(JSONObject().apply {
-                put("name", fileName)
-                put("offset", start)
-                put("size", partSize)
-                put("pad_byte", 0)
-            })
-        }
-
-        val manifest = JSONObject().apply {
-            put("original_name", analysis.fileName)
-            put("original_size", fileLen)
-            put("original_sha256", analysis.sha256)
-            put("parts", partsArray)
-        }
-        val formatted = manifest.toString(2)
-        File(dir, "manifest.json").writeText(formatted)
-        return formatted to readManifestParts(context, fileLen)
+        val manifestFile = File(dir, "manifest.json")
+        val formatted = buildAndWriteClassifiedManifest(origFile, manifestFile, analysis)
+        return formatted to readManifestParts(context, origFile.length())
     }
 
     fun readManifestParts(context: Context, cachedOriginalSize: Long? = null): List<ManifestPart> {
@@ -290,6 +337,18 @@ object FirmwareEngine {
                 val offset = part.optLong("offset", 0L).coerceAtLeast(0L)
                 val size = part.optLong("size", 0L).coerceAtLeast(0L)
                 val padByte = part.optInt("pad_byte", 0) and 0xFF
+
+                val rawCategory = part.optString("category", "")
+                val rawSummary = part.optString("summary", "")
+                val classification = if (rawCategory.isBlank() || rawSummary.isBlank()) {
+                    PartClassifier.classifyFromFile(raf, offset, size, name)
+                } else {
+                    PartClassification(
+                        category = PartCategory.fromNameOrDefault(rawCategory),
+                        summary = rawSummary
+                    )
+                }
+
                 val partFile = if (isValidPartName(name)) File(partsDir, name) else null
                 val extracted = partFile?.exists() == true
                 val extractedSize = if (partFile != null && extracted) partFile.length() else null
@@ -313,6 +372,8 @@ object FirmwareEngine {
                         offset = offset,
                         size = size,
                         padByte = padByte,
+                        category = classification.category,
+                        summary = classification.summary,
                         isExtracted = extracted,
                         extractedSize = extractedSize,
                         isModified = modified
@@ -536,10 +597,78 @@ object FirmwareEngine {
         dir.mkdirs()
     }
 
+    private fun buildAndWriteClassifiedManifest(
+        origFile: File,
+        manifestFile: File,
+        analysis: AnalysisResult
+    ): String {
+        val fileLen = origFile.length()
+        val partsArray = JSONArray()
+
+        RandomAccessFile(origFile, "r").use { raf ->
+            if (analysis.signatures.isEmpty()) {
+                val partSize = minOf(4096L, fileLen)
+                val cls = PartClassifier.classifyFromFile(raf, 0L, partSize, "header.bin")
+                partsArray.put(JSONObject().apply {
+                    put("name", "header.bin")
+                    put("offset", 0L)
+                    put("size", partSize)
+                    put("pad_byte", 0)
+                    put("category", cls.category.name)
+                    put("summary", cls.summary)
+                })
+            } else {
+                val offsets = mutableListOf<Pair<Long, String>>()
+                if (analysis.signatures.none { it.first == 0L }) {
+                    offsets.add(0L to "header")
+                }
+                val seenOffsets = HashSet<Long>()
+                for ((offset, label) in analysis.signatures) {
+                    if (seenOffsets.add(offset)) {
+                        offsets.add(offset to sanitizePartLabel(label))
+                    }
+                }
+                offsets.sortBy { it.first }
+
+                for (i in offsets.indices) {
+                    val (start, label) = offsets[i]
+                    val end = if (i + 1 < offsets.size) offsets[i + 1].first else fileLen
+                    val partSize = (end - start).coerceAtLeast(1L)
+                    val fileName = if (i == 0 && start == 0L && label == "header") {
+                        "header.bin"
+                    } else {
+                        "%02d_%s_0x%x.bin".format(Locale.US, i, label, start)
+                    }
+                    val cls = PartClassifier.classifyFromFile(raf, start, partSize, fileName)
+                    partsArray.put(JSONObject().apply {
+                        put("name", fileName)
+                        put("offset", start)
+                        put("size", partSize)
+                        put("pad_byte", 0)
+                        put("category", cls.category.name)
+                        put("summary", cls.summary)
+                    })
+                }
+            }
+        }
+
+        val manifest = JSONObject().apply {
+            put("original_name", analysis.fileName)
+            put("original_size", fileLen)
+            put("original_sha256", analysis.sha256)
+            put("parts", partsArray)
+        }
+        val formatted = manifest.toString(2)
+        manifestFile.writeText(formatted)
+        return formatted
+    }
+
     private fun analyzeStream(
         input: InputStream,
         copyOutput: OutputStream?,
-        displayName: String
+        displayName: String,
+        expectedSize: Long? = null,
+        onProgress: ((Float?, String) -> Unit)? = null
     ): AnalysisResult {
         val buffer = ByteArray(STREAM_BUFFER_SIZE)
         val digest = MessageDigest.getInstance("SHA-256")
@@ -558,6 +687,8 @@ object FirmwareEngine {
         val matchCounts = HashMap<String, Int>(SIGNATURES.size)
         val lastEndOffsets = HashMap<String, Long>(SIGNATURES.size)
         val found = mutableListOf<Pair<Long, String>>()
+
+        onProgress?.invoke(if (expectedSize != null && expectedSize > 0L) 0f else null, "Анализ $displayName…")
 
         while (true) {
             val bytesRead = input.read(buffer)
@@ -638,6 +769,15 @@ object FirmwareEngine {
             }
 
             totalBytes += bytesRead.toLong()
+            if (onProgress != null) {
+                val fraction = if (expectedSize != null && expectedSize > 0L) {
+                    (totalBytes.toFloat() / expectedSize.toFloat()).coerceIn(0f, 1f)
+                } else {
+                    null
+                }
+                val pct = fraction?.let { " (${(it * 100).toInt()}%)" }.orEmpty()
+                onProgress(fraction, "Анализ $displayName$pct")
+            }
         }
 
         require(totalBytes > 0L) { "Выбранный файл пустой (0 байт)" }
