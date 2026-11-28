@@ -1,0 +1,457 @@
+package com.example.ui
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Code
+import androidx.compose.material.icons.outlined.FolderZip
+import androidx.compose.material.icons.outlined.Memory
+import androidx.compose.material.icons.outlined.Terminal
+import androidx.compose.material.icons.rounded.Build
+import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.FileOpen
+import androidx.compose.material.icons.rounded.FolderZip
+import androidx.compose.material.icons.rounded.LightMode
+import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material.icons.rounded.Unarchive
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.R
+import com.example.fwtool.ManifestPart
+
+private data class NavDestination(
+    val tab: ToolTab,
+    val labelRes: Int,
+    val selectedIcon: ImageVector,
+    val unselectedIcon: ImageVector,
+    val testTag: String
+)
+
+private val NAV_DESTINATIONS = listOf(
+    NavDestination(ToolTab.OVERVIEW, R.string.nav_overview, Icons.Rounded.Memory, Icons.Outlined.Memory, "nav_overview"),
+    NavDestination(ToolTab.PARTS, R.string.nav_parts, Icons.Rounded.FolderZip, Icons.Outlined.FolderZip, "nav_parts"),
+    NavDestination(ToolTab.MANIFEST, R.string.nav_manifest, Icons.Rounded.Code, Icons.Outlined.Code, "nav_manifest"),
+    NavDestination(ToolTab.LOG, R.string.nav_log, Icons.Rounded.Terminal, Icons.Outlined.Terminal, "nav_log")
+)
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun FirmwareToolScreen(
+    viewModel: FirmwareViewModel
+) {
+    val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    var pendingExportPart by remember { mutableStateOf<ManifestPart?>(null) }
+    var pendingReplacePart by remember { mutableStateOf<ManifestPart?>(null) }
+
+    BackHandler(enabled = state.selectedTab != ToolTab.OVERVIEW) {
+        viewModel.selectTab(ToolTab.OVERVIEW)
+    }
+
+    LaunchedEffect(state.snackbarMessage) {
+        val msg = state.snackbarMessage ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(msg)
+        viewModel.consumeSnackbar()
+    }
+
+    // 1. Выбор исходного .bin
+    val openFileLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) viewModel.openBinary(uri)
+    }
+
+    // 3. Сохранение пересобранного .bin
+    val saveRepackedLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        if (uri != null) viewModel.repackToUri(uri)
+    }
+
+    // Экспорт отдельного раздела
+    val exportPartLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        val part = pendingExportPart
+        pendingExportPart = null
+        if (uri != null && part != null) {
+            viewModel.exportPart(part.name, uri)
+        }
+    }
+
+    // Замена отдельного раздела из файла
+    val replacePartLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        val part = pendingReplacePart
+        pendingReplacePart = null
+        if (uri != null && part != null) {
+            viewModel.replacePart(part.name, part.size, uri)
+        }
+    }
+
+    val copyToClipboard: (String) -> Unit = { text ->
+        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText("Firmware Bin Tool", text))
+        viewModel.showMessage(context.getString(R.string.msg_copied))
+    }
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val isExpanded = maxWidth >= 720.dp
+
+        Scaffold(
+            contentWindowInsets = WindowInsets.safeDrawing,
+            containerColor = MaterialTheme.colorScheme.background,
+            snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+            topBar = {
+                TopAppBar(
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = MaterialTheme.colorScheme.surface,
+                        titleContentColor = MaterialTheme.colorScheme.onSurface
+                    ),
+                    title = {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Memory,
+                                        contentDescription = stringResource(R.string.cd_app_icon),
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
+                            Column {
+                                Text(
+                                    text = stringResource(R.string.app_name),
+                                    style = MaterialTheme.typography.titleLarge,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = state.analysis?.fileName ?: stringResource(R.string.subtitle_engine),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (state.hasOriginal) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    },
+                    actions = {
+                        IconButton(
+                            onClick = viewModel::toggleTheme,
+                            modifier = Modifier.testTag("toggle_theme_button")
+                        ) {
+                            Icon(
+                                imageVector = if (state.isDarkTheme) Icons.Rounded.LightMode else Icons.Rounded.DarkMode,
+                                contentDescription = stringResource(R.string.cd_theme_toggle)
+                            )
+                        }
+                        if (state.hasOriginal) {
+                            IconButton(
+                                onClick = viewModel::clearWorkspace,
+                                enabled = !state.isBusy,
+                                modifier = Modifier.testTag("clear_workspace_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.DeleteSweep,
+                                    contentDescription = stringResource(R.string.cd_clear_workspace)
+                                )
+                            }
+                        }
+                    }
+                )
+            },
+            bottomBar = {
+                if (!isExpanded) {
+                    NavigationBar(
+                        containerColor = MaterialTheme.colorScheme.surface,
+                        tonalElevation = 0.dp
+                    ) {
+                        NAV_DESTINATIONS.forEach { dest ->
+                            val selected = state.selectedTab == dest.tab
+                            NavigationBarItem(
+                                selected = selected,
+                                onClick = { viewModel.selectTab(dest.tab) },
+                                icon = {
+                                    Icon(
+                                        imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
+                                        contentDescription = stringResource(dest.labelRes)
+                                    )
+                                },
+                                label = { Text(stringResource(dest.labelRes)) },
+                                modifier = Modifier.testTag(dest.testTag)
+                            )
+                        }
+                    }
+                }
+            }
+        ) { innerPadding ->
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+            ) {
+                if (isExpanded) {
+                    NavigationRail(
+                        containerColor = MaterialTheme.colorScheme.surface,
+                        modifier = Modifier.fillMaxHeight()
+                    ) {
+                        Spacer(modifier = Modifier.height(12.dp))
+                        NAV_DESTINATIONS.forEach { dest ->
+                            val selected = state.selectedTab == dest.tab
+                            NavigationRailItem(
+                                selected = selected,
+                                onClick = { viewModel.selectTab(dest.tab) },
+                                icon = {
+                                    Icon(
+                                        imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
+                                        contentDescription = stringResource(dest.labelRes)
+                                    )
+                                },
+                                label = { Text(stringResource(dest.labelRes)) },
+                                modifier = Modifier.testTag(dest.testTag)
+                            )
+                        }
+                    }
+                }
+
+                Column(modifier = Modifier.fillMaxSize()) {
+                    PipelineActionBar(
+                        hasOriginal = state.hasOriginal,
+                        isBusy = state.isBusy,
+                        onOpenBin = { openFileLauncher.launch(arrayOf("*/*")) },
+                        onUnpack = viewModel::unpackParts,
+                        onRepack = {
+                            val suggested = state.analysis?.fileName
+                                ?.let { "repacked_$it" }
+                                ?: "repacked_firmware.bin"
+                            saveRepackedLauncher.launch(suggested)
+                        }
+                    )
+
+                    AnimatedVisibility(visible = state.isBusy) {
+                        LinearProgressIndicator(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("busy_indicator")
+                        )
+                    }
+
+                    AnimatedVisibility(visible = state.errorMessage != null) {
+                        state.errorMessage?.let { err ->
+                            Surface(
+                                color = MaterialTheme.colorScheme.errorContainer,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.4f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                                shape = MaterialTheme.shapes.small
+                            ) {
+                                Text(
+                                    text = err,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier.padding(12.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                    Box(modifier = Modifier.weight(1f)) {
+                        when (state.selectedTab) {
+                            ToolTab.OVERVIEW -> OverviewTab(
+                                state = state,
+                                onOpenClick = { openFileLauncher.launch(arrayOf("*/*")) },
+                                onCopyText = copyToClipboard,
+                                onInspectOffset = viewModel::inspectHexAt
+                            )
+                            ToolTab.PARTS -> PartsTab(
+                                state = state,
+                                onUnpackClick = viewModel::unpackParts,
+                                onExportPart = { part ->
+                                    pendingExportPart = part
+                                    exportPartLauncher.launch(part.name)
+                                },
+                                onReplacePart = { part ->
+                                    pendingReplacePart = part
+                                    replacePartLauncher.launch(arrayOf("*/*"))
+                                }
+                            )
+                            ToolTab.MANIFEST -> ManifestTab(
+                                state = state,
+                                onDraftChange = viewModel::updateManifestDraft,
+                                onSaveManifest = viewModel::saveManifest,
+                                onAutoGenerate = viewModel::autoGenerateManifestFromSignatures
+                            )
+                            ToolTab.LOG -> LogTab(
+                                logText = state.logText,
+                                onCopyLog = { copyToClipboard(state.logText) }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PipelineActionBar(
+    hasOriginal: Boolean,
+    isBusy: Boolean,
+    onOpenBin: () -> Unit,
+    onUnpack: () -> Unit,
+    onRepack: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(MaterialTheme.colorScheme.surface)
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Button(
+                onClick = onOpenBin,
+                enabled = !isBusy,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp)
+                    .testTag("open_bin_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.FileOpen,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = stringResource(R.string.step_open_bin),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            FilledTonalButton(
+                onClick = onUnpack,
+                enabled = hasOriginal && !isBusy,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp)
+                    .testTag("unpack_parts_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Unarchive,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = stringResource(R.string.step_unpack),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        Button(
+            onClick = onRepack,
+            enabled = hasOriginal && !isBusy,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = MaterialTheme.colorScheme.tertiary,
+                contentColor = MaterialTheme.colorScheme.onTertiary
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .testTag("repack_bin_button")
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Build,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(stringResource(R.string.step_repack))
+        }
+    }
+}

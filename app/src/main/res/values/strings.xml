@@ -1,0 +1,53 @@
+<resources>
+    <string name="app_name">Firmware Bin Tool</string>
+    <string name="subtitle_engine">Анализ, распаковка и сборка .bin</string>
+
+    <string name="step_open_bin">1. Открыть .bin</string>
+    <string name="step_unpack">2. Распаковать</string>
+    <string name="step_repack">3. Собрать (.bin)</string>
+
+    <string name="nav_overview">Обзор</string>
+    <string name="nav_parts">Разделы</string>
+    <string name="nav_manifest">Manifest</string>
+    <string name="nav_log">Лог</string>
+
+    <string name="empty_title">Выберите образ прошивки (.bin)</string>
+    <string name="empty_description">Откройте исходный бинарный файл для расчёта CRC32 и SHA-256, просмотра HEX-заголовка, поиска сигнатур (SquashFS, U-Boot, ELF, GZIP и др.), распаковки разделов и обратной сборки.</string>
+    <string name="empty_open_cta">Открыть .bin файл</string>
+
+    <string name="label_file_info">Сводка файла</string>
+    <string name="label_size">Размер</string>
+    <string name="label_crc32">CRC32</string>
+    <string name="label_sha256">SHA-256</string>
+    <string name="label_header_hex">HEX-дамп</string>
+    <string name="label_header_reset">К заголовку (0x0000)</string>
+    <string name="label_signatures">Найденные сигнатуры</string>
+    <string name="label_no_signatures">Известные сигнатуры не найдены</string>
+    <string name="label_tap_to_inspect">Нажмите на сигнатуру, чтобы перейти к смещению в HEX</string>
+
+    <string name="parts_title">Разделы из manifest.json</string>
+    <string name="parts_empty">Разделы не описаны в manifest.json</string>
+    <string name="parts_export">Экспорт</string>
+    <string name="parts_replace">Заменить</string>
+    <string name="parts_status_extracted">Извлечён</string>
+    <string name="parts_status_modified">Изменён</string>
+    <string name="parts_status_pending">Не извлечён</string>
+
+    <string name="manifest_title">Редактор manifest.json</string>
+    <string name="manifest_save">Сохранить</string>
+    <string name="manifest_auto">По сигнатурам</string>
+    <string name="manifest_hint">Задайте разделы: name, offset, size, pad_byte</string>
+
+    <string name="log_title">Журнал операций</string>
+    <string name="log_initial">Выберите .bin файл прошивки для анализа.</string>
+
+    <string name="cd_copy">Копировать</string>
+    <string name="cd_clear_workspace">Очистить рабочую область</string>
+    <string name="cd_app_icon">Иконка Firmware Bin Tool</string>
+    <string name="cd_theme_toggle">Переключить тему</string>
+
+    <string name="msg_copied">Скопировано в буфер обмена</string>
+    <string name="msg_workspace_cleared">Рабочая область очищена</string>
+    <string name="msg_manifest_saved">manifest.json сохранён</string>
+    <string name="msg_manifest_generated">manifest.json обновлён по сигнатурам</string>
+</resources>

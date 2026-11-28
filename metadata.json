@@ -1,0 +1,6 @@
+{
+  "name": "Firmware Bin Tool",
+  "description": "Инструмент для анализа, распаковки разделов и обратной сборки .bin образов прошивок с расчётом CRC32, SHA-256, HEX-дампом и поиском сигнатур.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
