@@ -1,0 +1,79 @@
+package com.example.ui
+
+import androidx.compose.ui.graphics.ImageBitmap
+import com.example.fwtool.ArscStringItem
+import com.example.fwtool.ArscTranslateSettings
+import com.example.fwtool.BootImgHeaderInfo
+import com.example.fwtool.DebloatAppItem
+import com.example.fwtool.DebloatRisk
+import com.example.fwtool.Ext4Entry
+import com.example.fwtool.Ext4Superblock
+import com.example.fwtool.RamdiskCpioEntry
+import com.example.fwtool.ZipSectionEntry
+import java.io.File
+
+data class ImgTextPreviewState(
+    val title: String,
+    val text: String,
+    val isTruncated: Boolean = false
+)
+
+data class ImgImagePreviewState(
+    val title: String,
+    val width: Int,
+    val height: Int,
+    val bitmap: ImageBitmap?,
+    val ext4Entry: Ext4Entry? = null
+)
+
+data class ImgBootAnimationPreviewState(
+    val entry: Ext4Entry,
+    val descText: String,
+    val entries: List<ZipSectionEntry>
+)
+
+data class ImgViewerState(
+    val imgFile: File,
+    val title: String,
+    val isLoading: Boolean = false,
+    val isActionBusy: Boolean = false,
+    val busyMessage: String? = null,
+    val ext4Superblock: Ext4Superblock? = null,
+    val ext4CurrentPath: String = "/",
+    val ext4QuickPaths: List<String> = emptyList(),
+    val ext4Entries: List<Ext4Entry> = emptyList(),
+    val showingAllApks: Boolean = false,
+    val allFoundApks: List<Ext4Entry> = emptyList(),
+    val bootHeader: BootImgHeaderInfo? = null,
+    val ramdiskLoaded: Boolean = false,
+    val ramdiskEntries: List<RamdiskCpioEntry> = emptyList(),
+    val textPreview: ImgTextPreviewState? = null,
+    val imagePreview: ImgImagePreviewState? = null,
+    val bootAnimPreview: ImgBootAnimationPreviewState? = null,
+    val error: String? = null
+)
+
+data class DebloaterState(
+    val imgFile: File,
+    val imgTitle: String,
+    val superblock: Ext4Superblock,
+    val isScanning: Boolean = false,
+    val progress: Float? = null,
+    val progressMessage: String? = null,
+    val apps: List<DebloatAppItem> = emptyList(),
+    val selectedFilter: DebloatRisk? = null,
+    val selectedPaths: Set<String> = emptySet(),
+    val unlockedCriticalPaths: Set<String> = emptySet(),
+    val error: String? = null
+)
+
+data class ArscTranslatorState(
+    val items: List<ArscStringItem> = emptyList(),
+    val onlyUntranslated: Boolean = true,
+    val isLoading: Boolean = false,
+    val isTranslating: Boolean = false,
+    val translateProgress: Float? = null,
+    val translateProgressMessage: String? = null,
+    val settings: ArscTranslateSettings = ArscTranslateSettings(),
+    val error: String? = null
+)

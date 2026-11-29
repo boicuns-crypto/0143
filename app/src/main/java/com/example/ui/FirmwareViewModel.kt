@@ -11,10 +11,21 @@ import com.example.fwtool.ApkResourceEntry
 import com.example.fwtool.ApkSessionData
 import com.example.fwtool.ApkSigner
 import com.example.fwtool.ArchiveContainerType
+import com.example.fwtool.ArscStringItem
+import com.example.fwtool.ArscTranslateSettings
+import com.example.fwtool.ArscTranslatorEngine
+import com.example.fwtool.BootImgEngine
+import com.example.fwtool.DebloatAnalyzer
+import com.example.fwtool.DebloatAppItem
+import com.example.fwtool.DebloatRisk
 import com.example.fwtool.DeepScanHit
 import com.example.fwtool.EntryPreviewData
+import com.example.fwtool.Ext4Engine
+import com.example.fwtool.Ext4Entry
+import com.example.fwtool.Ext4Superblock
 import com.example.fwtool.FirmwareEngine
 import com.example.fwtool.HexRow
+import com.example.fwtool.ImgContainerKind
 import com.example.fwtool.ManifestPart
 import com.example.fwtool.PartCategory
 import com.example.fwtool.PayloadEngine
@@ -22,6 +33,7 @@ import com.example.fwtool.PayloadExtractionResult
 import com.example.fwtool.PayloadManifestInfo
 import com.example.fwtool.PayloadPartition
 import com.example.fwtool.PreBuildSummary
+import com.example.fwtool.RamdiskCpioEntry
 import com.example.fwtool.WrongZipPasswordException
 import com.example.fwtool.ZipArchiveHelper
 import com.example.fwtool.ZipEntryInfo
@@ -36,6 +48,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.nio.charset.StandardCharsets
 import java.util.Locale
 
 enum class ToolTab {
@@ -138,7 +151,8 @@ data class PayloadViewerState(
 enum class ApkEditorTab {
     INFO,
     RESOURCES,
-    FILES
+    FILES,
+    TRANSLATE
 }
 
 data class ApkImagePreviewState(
@@ -170,6 +184,7 @@ data class ApkEditorState(
     val busyMessage: String? = null,
     val imagePreview: ApkImagePreviewState? = null,
     val filePreview: ApkFilePreviewState? = null,
+    val arscTranslator: ArscTranslatorState = ArscTranslatorState(),
     val error: String? = null
 )
 
@@ -195,6 +210,8 @@ data class FirmwareUiState(
     val deepScanHexDialog: DeepScanHexDialogState? = null,
     val preBuildSummary: PreBuildSummary? = null,
     val payloadViewer: PayloadViewerState? = null,
+    val imgViewer: ImgViewerState? = null,
+    val debloater: DebloaterState? = null,
     val apkEditor: ApkEditorState? = null,
     val payloadExtractPartitionName: String? = null,
     val payloadExtractProgress: Float? = null,
@@ -565,12 +582,16 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                     payloadExtractProgress = null,
                     payloadLastResult = null,
                     logText = logHeader + formatAnalysisLog(analysis, parts, restored = false),
-                    snackbarMessage = if (analysis.payloadInfo != null) {
-                        "CrAU payload.bin: разделов ${analysis.payloadInfo.partitions.size}"
-                    } else {
-                        "Анализ завершён: ${analysis.fileName}"
+                    snackbarMessage = when {
+                        analysis.payloadInfo != null -> "CrAU payload.bin: разделов ${analysis.payloadInfo.partitions.size}"
+                        analysis.imgKind == ImgContainerKind.EXT4 -> "Открыт образ EXT4: ${analysis.fileName}"
+                        analysis.imgKind == ImgContainerKind.ANDROID_BOOT -> "Открыт образ Android Boot: ${analysis.fileName}"
+                        else -> "Анализ завершён: ${analysis.fileName}"
                     }
                 )
+            }
+            if (analysis.imgKind == ImgContainerKind.EXT4 || analysis.imgKind == ImgContainerKind.ANDROID_BOOT) {
+                openWorkspaceImgViewer()
             }
         }.onFailure { err ->
             val message = "Ошибка: ${err.message ?: "не удалось открыть файл"}"
@@ -974,8 +995,11 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
 
     fun clearWorkspace() {
         viewModelScope.launch {
+            val app = getApplication<Application>()
             withContext(Dispatchers.IO) {
-                FirmwareEngine.clearWorkspace(getApplication())
+                FirmwareEngine.clearWorkspace(app)
+                runCatching { File(app.cacheDir, "img_viewer").deleteRecursively() }
+                runCatching { File(app.cacheDir, "debloat_probe").deleteRecursively() }
             }
             _uiState.update {
                 FirmwareUiState(
@@ -2132,6 +2156,12 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
             val editor = state.apkEditor ?: return@update state
             state.copy(apkEditor = editor.copy(selectedTab = tab))
         }
+        if (tab == ApkEditorTab.TRANSLATE) {
+            val arsc = _uiState.value.apkEditor?.arscTranslator
+            if (arsc != null && arsc.items.isEmpty() && !arsc.isLoading && arsc.error == null) {
+                loadArscStrings()
+            }
+        }
     }
 
     fun openApkResourceImage(resource: ApkResourceEntry) {
@@ -2756,6 +2786,1390 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch(Dispatchers.IO) {
             ApkEngine.clearApkEditorCache(getApplication())
         }
+    }
+
+    // ==================== Перевод APK (resources.arsc -> RU) ====================
+
+    fun loadArscStrings() {
+        val editor = _uiState.value.apkEditor ?: return
+        val session = editor.session ?: return
+        if (editor.arscTranslator.isLoading) return
+
+        _uiState.update { state ->
+            val cur = state.apkEditor ?: return@update state
+            state.copy(
+                apkEditor = cur.copy(
+                    arscTranslator = cur.arscTranslator.copy(isLoading = true, error = null)
+                )
+            )
+        }
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    ArscTranslatorEngine.loadStringsFromApk(session.workingApkFile)
+                }
+            }
+            result.onSuccess { parsed ->
+                _uiState.update { state ->
+                    val cur = state.apkEditor ?: return@update state
+                    state.copy(
+                        apkEditor = cur.copy(
+                            arscTranslator = cur.arscTranslator.copy(
+                                items = parsed.entries,
+                                isLoading = false,
+                                error = null
+                            )
+                        )
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update { state ->
+                    val cur = state.apkEditor ?: return@update state
+                    state.copy(
+                        apkEditor = cur.copy(
+                            arscTranslator = cur.arscTranslator.copy(
+                                isLoading = false,
+                                error = err.message ?: "Не удалось прочитать resources.arsc"
+                            )
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun toggleArscOnlyUntranslated(onlyUntranslated: Boolean) {
+        _uiState.update { state ->
+            val cur = state.apkEditor ?: return@update state
+            state.copy(
+                apkEditor = cur.copy(
+                    arscTranslator = cur.arscTranslator.copy(onlyUntranslated = onlyUntranslated)
+                )
+            )
+        }
+    }
+
+    fun updateArscTranslation(index: Int, newTranslation: String) {
+        _uiState.update { state ->
+            val cur = state.apkEditor ?: return@update state
+            val updatedItems = cur.arscTranslator.items.map { item ->
+                if (item.index == index) item.copy(translation = newTranslation) else item
+            }
+            state.copy(
+                apkEditor = cur.copy(
+                    arscTranslator = cur.arscTranslator.copy(items = updatedItems)
+                )
+            )
+        }
+    }
+
+    fun updateArscSettings(settings: ArscTranslateSettings) {
+        _uiState.update { state ->
+            val cur = state.apkEditor ?: return@update state
+            state.copy(
+                apkEditor = cur.copy(
+                    arscTranslator = cur.arscTranslator.copy(settings = settings)
+                ),
+                snackbarMessage = "Настройки перевода сохранены"
+            )
+        }
+    }
+
+    fun autoTranslateArscStrings(visibleItems: List<ArscStringItem>) {
+        val editor = _uiState.value.apkEditor ?: return
+        val arsc = editor.arscTranslator
+        if (arsc.isTranslating || editor.isMutating || editor.isSigning) return
+
+        val targets = visibleItems
+            .filter { !it.isTechnical && it.original.isNotBlank() && it.translation.isBlank() }
+            .take(150)
+
+        if (targets.isEmpty()) {
+            showMessage("Нет непереведённых строк в текущем списке")
+            return
+        }
+
+        _uiState.update { state ->
+            val cur = state.apkEditor ?: return@update state
+            state.copy(
+                apkEditor = cur.copy(
+                    arscTranslator = cur.arscTranslator.copy(
+                        isTranslating = true,
+                        translateProgress = 0f,
+                        translateProgressMessage = "Автоперевод (0/${targets.size})…",
+                        error = null
+                    )
+                )
+            )
+        }
+        viewModelScope.launch {
+            val settings = arsc.settings
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    ArscTranslatorEngine.autoTranslateBatch(
+                        items = targets,
+                        settings = settings
+                    ) { done, total ->
+                        val frac = if (total > 0) done.toFloat() / total.toFloat() else 1f
+                        _uiState.update { state ->
+                            val cur = state.apkEditor ?: return@update state
+                            state.copy(
+                                apkEditor = cur.copy(
+                                    arscTranslator = cur.arscTranslator.copy(
+                                        translateProgress = frac,
+                                        translateProgressMessage = "Автоперевод ($done/$total)…"
+                                    )
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+            result.onSuccess { translatedMap ->
+                _uiState.update { state ->
+                    val cur = state.apkEditor ?: return@update state
+                    val merged = cur.arscTranslator.items.map { item ->
+                        val tr = translatedMap[item.index]
+                        if (tr != null) item.copy(translation = tr) else item
+                    }
+                    state.copy(
+                        apkEditor = cur.copy(
+                            arscTranslator = cur.arscTranslator.copy(
+                                items = merged,
+                                isTranslating = false,
+                                translateProgress = null,
+                                translateProgressMessage = null,
+                                error = null
+                            )
+                        ),
+                        snackbarMessage = "Переведено строк: ${translatedMap.size}"
+                    )
+                }
+            }.onFailure { err ->
+                val msg = "Ошибка автоперевода: ${err.message}"
+                _uiState.update { state ->
+                    val cur = state.apkEditor ?: return@update state
+                    state.copy(
+                        apkEditor = cur.copy(
+                            arscTranslator = cur.arscTranslator.copy(
+                                isTranslating = false,
+                                translateProgress = null,
+                                translateProgressMessage = null,
+                                error = msg
+                            )
+                        ),
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun exportArscDictionaryToUri(outputUri: Uri) {
+        val editor = _uiState.value.apkEditor ?: return
+        val items = editor.arscTranslator.items
+        if (items.isEmpty()) return
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val json = ArscTranslatorEngine.exportDictionaryJson(items)
+                    app.contentResolver.openOutputStream(outputUri)?.use { out ->
+                        out.write(json.toByteArray(StandardCharsets.UTF_8))
+                    } ?: error("Не удалось записать словарь JSON")
+                    json.length
+                }
+            }
+            result.onSuccess { bytes ->
+                showMessage("Словарь JSON сохранён ($bytes байт)")
+            }.onFailure { err ->
+                showMessage("Ошибка экспорта словаря: ${err.message}")
+            }
+        }
+    }
+
+    fun importArscDictionaryFromUri(inputUri: Uri) {
+        val editor = _uiState.value.apkEditor ?: return
+        val currentItems = editor.arscTranslator.items
+        if (currentItems.isEmpty()) return
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val jsonText = app.contentResolver.openInputStream(inputUri)?.use { input ->
+                        input.bufferedReader(StandardCharsets.UTF_8).readText()
+                    } ?: error("Не удалось прочитать словарь JSON")
+                    ArscTranslatorEngine.importDictionaryJson(jsonText, currentItems)
+                }
+            }
+            result.onSuccess { imported ->
+                _uiState.update { state ->
+                    val cur = state.apkEditor ?: return@update state
+                    val merged = cur.arscTranslator.items.map { item ->
+                        val tr = imported[item.index]
+                        if (!tr.isNullOrBlank()) item.copy(translation = tr) else item
+                    }
+                    state.copy(
+                        apkEditor = cur.copy(
+                            arscTranslator = cur.arscTranslator.copy(items = merged, error = null)
+                        ),
+                        snackbarMessage = "Импортировано переводов: ${imported.size}"
+                    )
+                }
+            }.onFailure { err ->
+                showMessage("Ошибка импорта словаря: ${err.message}")
+            }
+        }
+    }
+
+    fun applyArscTranslationsAndSign() {
+        val editor = _uiState.value.apkEditor ?: return
+        val session = editor.session ?: return
+        val arsc = editor.arscTranslator
+        if (editor.isMutating || editor.isSigning || arsc.isTranslating) return
+
+        val translationsMap = arsc.items
+            .filter { it.translation.isNotBlank() }
+            .associate { it.index to it.translation }
+        if (translationsMap.isEmpty()) {
+            showMessage("Нет заполненных переводов для применения")
+            return
+        }
+
+        _uiState.update { state ->
+            val cur = state.apkEditor ?: return@update state
+            state.copy(
+                apkEditor = cur.copy(
+                    isSigning = true,
+                    busyMessage = "Сборка resources.arsc (STORE) и переподпись APK…"
+                )
+            )
+        }
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val signResult = ArscTranslatorEngine.applyTranslationsToApkAndResign(
+                        context = app,
+                        workingApkFile = session.workingApkFile,
+                        translationsByIndex = translationsMap,
+                        minSdk = session.passport.minSdk ?: 14
+                    )
+                    val refreshed = ApkEngine.refreshSession(app, session, signResult = signResult)
+                    val reloadedArsc = ArscTranslatorEngine.loadStringsFromApk(refreshed.workingApkFile)
+                    Triple(refreshed, signResult, reloadedArsc)
+                }
+            }
+            result.onSuccess { (refreshed, signResult, reloadedArsc) ->
+                val msg = "Перевод применён (${translationsMap.size} строк), APK переподписан (v1+v2)"
+                _uiState.update { state ->
+                    val cur = state.apkEditor ?: return@update state
+                    state.copy(
+                        apkEditor = cur.copy(
+                            session = refreshed,
+                            isSigning = false,
+                            busyMessage = null,
+                            isModifiedSinceSign = false,
+                            arscTranslator = cur.arscTranslator.copy(
+                                items = reloadedArsc.entries,
+                                error = null
+                            )
+                        ),
+                        logText = "$msg\n${signResult.statusMessage}\nSHA-256: ${signResult.sha256}",
+                        snackbarMessage = msg
+                    )
+                }
+            }.onFailure { err ->
+                val msg = "Ошибка применения перевода: ${err.message}"
+                _uiState.update { state ->
+                    val cur = state.apkEditor ?: return@update state
+                    state.copy(
+                        apkEditor = cur.copy(isSigning = false, busyMessage = null),
+                        logText = msg,
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    // ==================== Просмотрщик .img (EXT4 + Android Boot) ====================
+
+    fun openPayloadPartitionImg(partition: PayloadPartition) {
+        val activeViewer = _uiState.value.payloadViewer
+        val app = getApplication<Application>()
+        val payloadFile = activeViewer?.payloadFile ?: FirmwareEngine.originalBinaryFile(app)
+        val manifestInfo = activeViewer?.manifestInfo ?: _uiState.value.analysis?.payloadInfo ?: return
+        if (activeViewer?.extractingPartitionName != null || _uiState.value.isBusy) return
+
+        val safePartName = partition.name.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "part" }
+        val payloadKey = "${payloadFile.nameWithoutExtension.take(16)}_${payloadFile.length()}"
+        val imgCacheDir = File(app.cacheDir, "img_viewer").apply { mkdirs() }
+        val cachedImg = File(imgCacheDir, "${payloadKey}_${safePartName}.img")
+
+        if (cachedImg.exists() && cachedImg.length() > 0L &&
+            (partition.sizeBytes <= 0L || cachedImg.length() == partition.sizeBytes)
+        ) {
+            loadImgFileIntoViewer(cachedImg, partition.imgFileName)
+            return
+        }
+
+        if (activeViewer != null) {
+            _uiState.update {
+                it.copy(
+                    payloadViewer = activeViewer.copy(
+                        extractingPartitionName = partition.name,
+                        extractProgress = 0f,
+                        error = null
+                    )
+                )
+            }
+        } else {
+            _uiState.update {
+                it.copy(
+                    isBusy = true,
+                    progress = 0f,
+                    progressMessage = "Распаковка ${partition.imgFileName} во временный кеш…",
+                    payloadExtractPartitionName = partition.name,
+                    payloadExtractProgress = 0f,
+                    errorMessage = null
+                )
+            }
+        }
+
+        viewModelScope.launch {
+            val extractResult = withContext(Dispatchers.IO) {
+                runCatching {
+                    PayloadEngine.extractPartitionToFile(
+                        payloadFile = payloadFile,
+                        dataOffset = manifestInfo.dataOffset,
+                        partition = partition,
+                        blockSize = manifestInfo.blockSize,
+                        outImgFile = cachedImg
+                    ) { fraction ->
+                        _uiState.update { state ->
+                            if (state.payloadViewer != null) {
+                                state.copy(
+                                    payloadViewer = state.payloadViewer.copy(extractProgress = fraction)
+                                )
+                            } else {
+                                state.copy(
+                                    progress = fraction,
+                                    progressMessage = "Распаковка ${partition.imgFileName} (${(fraction * 100).toInt()}%)…",
+                                    payloadExtractProgress = fraction
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            extractResult.onSuccess {
+                _uiState.update { state ->
+                    if (state.payloadViewer != null) {
+                        state.copy(
+                            payloadViewer = state.payloadViewer.copy(
+                                extractingPartitionName = null,
+                                extractProgress = null,
+                                error = null
+                            )
+                        )
+                    } else {
+                        state.copy(
+                            isBusy = false,
+                            progress = null,
+                            progressMessage = null,
+                            payloadExtractPartitionName = null,
+                            payloadExtractProgress = null
+                        )
+                    }
+                }
+                loadImgFileIntoViewer(cachedImg, partition.imgFileName)
+            }.onFailure { err ->
+                runCatching { if (cachedImg.exists()) cachedImg.delete() }
+                val msg = "Ошибка распаковки ${partition.imgFileName}: ${err.message}"
+                _uiState.update { state ->
+                    if (state.payloadViewer != null) {
+                        state.copy(
+                            payloadViewer = state.payloadViewer.copy(
+                                extractingPartitionName = null,
+                                extractProgress = null,
+                                error = msg
+                            ),
+                            snackbarMessage = msg
+                        )
+                    } else {
+                        state.copy(
+                            isBusy = false,
+                            progress = null,
+                            progressMessage = null,
+                            payloadExtractPartitionName = null,
+                            payloadExtractProgress = null,
+                            errorMessage = msg
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun openStandaloneImgFromUri(uri: Uri) {
+        if (_uiState.value.isBusy) return
+        val app = getApplication<Application>()
+        _uiState.update {
+            it.copy(
+                isBusy = true,
+                progress = null,
+                progressMessage = "Потоковое чтение .img во временный кеш…",
+                errorMessage = null
+            )
+        }
+        viewModelScope.launch {
+            val copyResult = withContext(Dispatchers.IO) {
+                runCatching {
+                    val displayName = FirmwareEngine.resolveDisplayName(app, uri)
+                    val safeName = displayName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                        .ifBlank { "standalone.img" }
+                    val imgDir = File(app.cacheDir, "img_viewer").apply { mkdirs() }
+                    val destFile = File(imgDir, "standalone_$safeName")
+                    if (destFile.exists()) destFile.delete()
+
+                    val buffer = ByteArray(FirmwareEngine.STREAM_BUFFER_SIZE)
+                    val totalSize = runCatching {
+                        app.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
+                    }.getOrDefault(-1L)
+
+                    var copied = 0L
+                    app.contentResolver.openInputStream(uri)?.use { input ->
+                        destFile.outputStream().use { out ->
+                            while (true) {
+                                val r = input.read(buffer)
+                                if (r <= 0) break
+                                out.write(buffer, 0, r)
+                                copied += r.toLong()
+                                if (totalSize > 0L) {
+                                    updateProgress(
+                                        (copied.toFloat() / totalSize.toFloat()).coerceIn(0f, 1f),
+                                        "Чтение $displayName (${(copied * 100 / totalSize)}%)…"
+                                    )
+                                }
+                            }
+                        }
+                    } ?: error("Не удалось открыть выбранный .img файл")
+                    destFile to displayName
+                }
+            }
+            copyResult.onSuccess { (destFile, displayName) ->
+                _uiState.update {
+                    it.copy(isBusy = false, progress = null, progressMessage = null)
+                }
+                loadImgFileIntoViewer(destFile, displayName)
+            }.onFailure { err ->
+                val msg = "Ошибка открытия .img: ${err.message}"
+                _uiState.update {
+                    it.copy(
+                        isBusy = false,
+                        progress = null,
+                        progressMessage = null,
+                        errorMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun openWorkspaceImgViewer() {
+        val app = getApplication<Application>()
+        val orig = FirmwareEngine.originalBinaryFile(app)
+        if (!orig.exists()) {
+            showMessage("Файл образа не найден в рабочей области")
+            return
+        }
+        val title = _uiState.value.analysis?.fileName ?: orig.name
+        loadImgFileIntoViewer(orig, title)
+    }
+
+    fun loadImgFileIntoViewer(imgFile: File, title: String) {
+        _uiState.update {
+            it.copy(
+                imgViewer = ImgViewerState(
+                    imgFile = imgFile,
+                    title = title,
+                    isLoading = true,
+                    busyMessage = "Анализ формата образа (.img)…"
+                )
+            )
+        }
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    when {
+                        Ext4Engine.isExt4Image(imgFile) -> {
+                            val sb = Ext4Engine.parseSuperblock(imgFile)
+                            val rootEntries = Ext4Engine.listDirectory(imgFile, sb, "/")
+                            val quickPaths = Ext4Engine.findExistingQuickPaths(imgFile, sb)
+                            Triple(sb, rootEntries to quickPaths, null)
+                        }
+                        BootImgEngine.isBootImage(imgFile) -> {
+                            val bootHeader = BootImgEngine.parseHeader(imgFile)
+                            Triple(null, emptyList<Ext4Entry>() to emptyList<String>(), bootHeader)
+                        }
+                        Ext4Engine.isSparseImage(imgFile) -> {
+                            error(
+                                "Файл является Android Sparse Image (0xED26FF3A). " +
+                                    "Для просмотра EXT4 конвертируйте его через simg2img или откройте raw EXT4/.img из CrAU payload.bin."
+                            )
+                        }
+                        else -> {
+                            error("Неизвестный формат .img: не найдены сигнатуры EXT4 (0xEF53) или Android Boot (ANDROID!)")
+                        }
+                    }
+                }
+            }
+            result.onSuccess { (sb, entriesAndQuick, bootHeader) ->
+                _uiState.update { state ->
+                    val cur = state.imgViewer ?: return@update state
+                    state.copy(
+                        imgViewer = cur.copy(
+                            isLoading = false,
+                            busyMessage = null,
+                            ext4Superblock = sb,
+                            ext4CurrentPath = "/",
+                            ext4Entries = entriesAndQuick.first,
+                            ext4QuickPaths = entriesAndQuick.second,
+                            showingAllApks = false,
+                            allFoundApks = emptyList(),
+                            bootHeader = bootHeader,
+                            ramdiskLoaded = false,
+                            ramdiskEntries = emptyList(),
+                            error = null
+                        ),
+                        logText = when {
+                            sb != null -> "Открыт EXT4-образ $title: блок ${sb.blockSize} Б, разделов/записей в / = ${entriesAndQuick.first.size}"
+                            bootHeader != null -> "Открыт Android Boot Image $title (v${bootHeader.headerVersion}): kernel ${bootHeader.kernelSize} Б, ramdisk ${bootHeader.ramdiskSize} Б"
+                            else -> state.logText
+                        }
+                    )
+                }
+            }.onFailure { err ->
+                val msg = err.message ?: "Не удалось открыть .img"
+                _uiState.update { state ->
+                    val cur = state.imgViewer ?: return@update state
+                    state.copy(
+                        imgViewer = cur.copy(
+                            isLoading = false,
+                            busyMessage = null,
+                            error = msg
+                        ),
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun navigateExt4Path(path: String) {
+        val viewer = _uiState.value.imgViewer ?: return
+        val sb = viewer.ext4Superblock ?: return
+        if (viewer.isActionBusy) return
+        val norm = Ext4Engine.normalizePath(path)
+
+        _uiState.update { state ->
+            val cur = state.imgViewer ?: return@update state
+            state.copy(
+                imgViewer = cur.copy(
+                    isActionBusy = true,
+                    busyMessage = "Чтение $norm…",
+                    error = null
+                )
+            )
+        }
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    Ext4Engine.listDirectory(viewer.imgFile, sb, norm)
+                }
+            }
+            result.onSuccess { entries ->
+                _uiState.update { state ->
+                    val cur = state.imgViewer ?: return@update state
+                    state.copy(
+                        imgViewer = cur.copy(
+                            isActionBusy = false,
+                            busyMessage = null,
+                            ext4CurrentPath = norm,
+                            ext4Entries = entries,
+                            showingAllApks = false,
+                            error = null
+                        )
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update { state ->
+                    val cur = state.imgViewer ?: return@update state
+                    state.copy(
+                        imgViewer = cur.copy(
+                            isActionBusy = false,
+                            busyMessage = null,
+                            error = "Ошибка перехода в $norm: ${err.message}"
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun navigateExt4Up() {
+        val viewer = _uiState.value.imgViewer ?: return
+        val cur = viewer.ext4CurrentPath
+        if (cur == "/") return
+        val parent = cur.substringBeforeLast('/').ifEmpty { "/" }
+        navigateExt4Path(parent)
+    }
+
+    fun toggleExt4FindAllApks() {
+        val viewer = _uiState.value.imgViewer ?: return
+        val sb = viewer.ext4Superblock ?: return
+        if (viewer.isActionBusy) return
+
+        if (viewer.showingAllApks) {
+            _uiState.update { state ->
+                val cur = state.imgViewer ?: return@update state
+                state.copy(imgViewer = cur.copy(showingAllApks = false, error = null))
+            }
+            return
+        }
+
+        if (viewer.allFoundApks.isNotEmpty()) {
+            _uiState.update { state ->
+                val cur = state.imgViewer ?: return@update state
+                state.copy(imgViewer = cur.copy(showingAllApks = true, error = null))
+            }
+            return
+        }
+
+        _uiState.update { state ->
+            val cur = state.imgViewer ?: return@update state
+            state.copy(
+                imgViewer = cur.copy(
+                    isActionBusy = true,
+                    busyMessage = "Поиск всех APK внутри EXT4…",
+                    error = null
+                )
+            )
+        }
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    Ext4Engine.findAllApks(viewer.imgFile, sb) { dir, found ->
+                        _uiState.update { state ->
+                            val cur = state.imgViewer ?: return@update state
+                            state.copy(
+                                imgViewer = cur.copy(
+                                    busyMessage = "Поиск APK в $dir (найдено: $found)…"
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+            result.onSuccess { apks ->
+                _uiState.update { state ->
+                    val cur = state.imgViewer ?: return@update state
+                    state.copy(
+                        imgViewer = cur.copy(
+                            isActionBusy = false,
+                            busyMessage = null,
+                            showingAllApks = true,
+                            allFoundApks = apks,
+                            error = null
+                        ),
+                        snackbarMessage = "Найдено APK в образе: ${apks.size}"
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update { state ->
+                    val cur = state.imgViewer ?: return@update state
+                    state.copy(
+                        imgViewer = cur.copy(
+                            isActionBusy = false,
+                            busyMessage = null,
+                            error = "Ошибка поиска APK: ${err.message}"
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun openExt4Entry(entry: Ext4Entry) {
+        val viewer = _uiState.value.imgViewer ?: return
+        val sb = viewer.ext4Superblock ?: return
+        if (viewer.isActionBusy) return
+
+        when {
+            entry.isDir -> navigateExt4Path(entry.fullPath)
+            entry.isApk -> openApkFromExt4Entry(entry)
+            entry.isBootAnimationZip -> {
+                _uiState.update { state ->
+                    val cur = state.imgViewer ?: return@update state
+                    state.copy(
+                        imgViewer = cur.copy(
+                            isActionBusy = true,
+                            busyMessage = "Чтение ${entry.name}…"
+                        )
+                    )
+                }
+                viewModelScope.launch {
+                    val app = getApplication<Application>()
+                    val result = withContext(Dispatchers.IO) {
+                        val tmpZip = File(File(app.cacheDir, "img_viewer").apply { mkdirs() }, "tmp_bootanim.zip")
+                        try {
+                            runCatching {
+                                Ext4Engine.extractEntryToTempFile(viewer.imgFile, sb, entry, tmpZip)
+                                val entries = ZipSectionReader.listEntriesFromPartFile(tmpZip)
+                                val descEntry = entries.firstOrNull {
+                                    it.fileName.equals("desc.txt", ignoreCase = true)
+                                }
+                                val descText = if (descEntry != null) {
+                                    ZipSectionReader.readEntryPreview(
+                                        sourceFile = tmpZip,
+                                        baseOffset = 0L,
+                                        sectionSize = tmpZip.length(),
+                                        entry = descEntry
+                                    ).textContent
+                                } else {
+                                    ""
+                                }
+                                ImgBootAnimationPreviewState(
+                                    entry = entry,
+                                    descText = descText,
+                                    entries = entries
+                                )
+                            }
+                        } finally {
+                            runCatching { if (tmpZip.exists()) tmpZip.delete() }
+                        }
+                    }
+                    result.onSuccess { animPrev ->
+                        _uiState.update { state ->
+                            val cur = state.imgViewer ?: return@update state
+                            state.copy(
+                                imgViewer = cur.copy(
+                                    isActionBusy = false,
+                                    busyMessage = null,
+                                    bootAnimPreview = animPrev
+                                )
+                            )
+                        }
+                    }.onFailure { err ->
+                        _uiState.update { state ->
+                            val cur = state.imgViewer ?: return@update state
+                            state.copy(
+                                imgViewer = cur.copy(
+                                    isActionBusy = false,
+                                    busyMessage = null,
+                                    error = "Ошибка чтения bootanimation.zip: ${err.message}"
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+            entry.isImageCandidate -> {
+                _uiState.update { state ->
+                    val cur = state.imgViewer ?: return@update state
+                    state.copy(
+                        imgViewer = cur.copy(
+                            isActionBusy = true,
+                            busyMessage = "Декодирование ${entry.name}…"
+                        )
+                    )
+                }
+                viewModelScope.launch {
+                    val result = withContext(Dispatchers.IO) {
+                        runCatching {
+                            Ext4Engine.decodeImagePreview(viewer.imgFile, sb, entry)
+                        }
+                    }
+                    result.onSuccess { (w, h, bmp) ->
+                        _uiState.update { state ->
+                            val cur = state.imgViewer ?: return@update state
+                            state.copy(
+                                imgViewer = cur.copy(
+                                    isActionBusy = false,
+                                    busyMessage = null,
+                                    imagePreview = ImgImagePreviewState(
+                                        title = entry.name,
+                                        width = w,
+                                        height = h,
+                                        bitmap = bmp,
+                                        ext4Entry = entry
+                                    )
+                                )
+                            )
+                        }
+                    }.onFailure { err ->
+                        _uiState.update { state ->
+                            val cur = state.imgViewer ?: return@update state
+                            state.copy(
+                                imgViewer = cur.copy(
+                                    isActionBusy = false,
+                                    busyMessage = null,
+                                    error = "Не удалось открыть изображение: ${err.message}"
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+            else -> {
+                _uiState.update { state ->
+                    val cur = state.imgViewer ?: return@update state
+                    state.copy(
+                        imgViewer = cur.copy(
+                            isActionBusy = true,
+                            busyMessage = "Чтение ${entry.name}…"
+                        )
+                    )
+                }
+                viewModelScope.launch {
+                    val result = withContext(Dispatchers.IO) {
+                        runCatching {
+                            Ext4Engine.readTextLimited(viewer.imgFile, sb, entry)
+                        }
+                    }
+                    result.onSuccess { (text, truncated) ->
+                        _uiState.update { state ->
+                            val cur = state.imgViewer ?: return@update state
+                            state.copy(
+                                imgViewer = cur.copy(
+                                    isActionBusy = false,
+                                    busyMessage = null,
+                                    textPreview = ImgTextPreviewState(
+                                        title = entry.fullPath,
+                                        text = text,
+                                        isTruncated = truncated
+                                    )
+                                )
+                            )
+                        }
+                    }.onFailure { err ->
+                        _uiState.update { state ->
+                            val cur = state.imgViewer ?: return@update state
+                            state.copy(
+                                imgViewer = cur.copy(
+                                    isActionBusy = false,
+                                    busyMessage = null,
+                                    error = "Ошибка чтения ${entry.name}: ${err.message}"
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun openApkFromExt4Entry(entry: Ext4Entry) {
+        val viewer = _uiState.value.imgViewer
+        val deb = _uiState.value.debloater
+        val imgFile = viewer?.imgFile ?: deb?.imgFile ?: return
+        val sb = viewer?.ext4Superblock ?: deb?.superblock ?: return
+
+        _uiState.update {
+            it.copy(
+                apkEditor = ApkEditorState(
+                    isLoading = true,
+                    busyMessage = "Потоковое извлечение ${entry.name} из EXT4…"
+                )
+            )
+        }
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    ApkEngine.openApkFromExt4Entry(app, imgFile, sb, entry)
+                }
+            }
+            result.onSuccess { session ->
+                _uiState.update {
+                    it.copy(
+                        apkEditor = ApkEditorState(session = session, isLoading = false),
+                        logText = "Открыт APK из EXT4 (${entry.fullPath}): ${session.passport.appName} (${session.passport.packageName})"
+                    )
+                }
+            }.onFailure { err ->
+                val msg = "Не удалось открыть APK из EXT4: ${err.message}"
+                _uiState.update {
+                    it.copy(
+                        apkEditor = ApkEditorState(isLoading = false, error = msg),
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun exportExt4EntryToUri(entry: Ext4Entry, outputUri: Uri) {
+        val viewer = _uiState.value.imgViewer ?: return
+        val sb = viewer.ext4Superblock ?: return
+        _uiState.update { state ->
+            val cur = state.imgViewer ?: return@update state
+            state.copy(
+                imgViewer = cur.copy(
+                    isActionBusy = true,
+                    busyMessage = "Экспорт ${entry.name}…"
+                )
+            )
+        }
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    Ext4Engine.exportEntryToUri(app, viewer.imgFile, sb, entry, outputUri)
+                }
+            }
+            result.onSuccess { bytes ->
+                val msg = "Экспортирован ${entry.name} ($bytes байт)"
+                _uiState.update { state ->
+                    val cur = state.imgViewer ?: return@update state
+                    state.copy(
+                        imgViewer = cur.copy(isActionBusy = false, busyMessage = null),
+                        logText = msg,
+                        snackbarMessage = msg
+                    )
+                }
+            }.onFailure { err ->
+                val msg = "Ошибка экспорта ${entry.name}: ${err.message}"
+                _uiState.update { state ->
+                    val cur = state.imgViewer ?: return@update state
+                    state.copy(
+                        imgViewer = cur.copy(isActionBusy = false, busyMessage = null),
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun closeImgTextPreview() {
+        _uiState.update { state ->
+            val cur = state.imgViewer ?: return@update state
+            state.copy(imgViewer = cur.copy(textPreview = null))
+        }
+    }
+
+    fun closeImgImagePreview() {
+        _uiState.update { state ->
+            val cur = state.imgViewer ?: return@update state
+            state.copy(imgViewer = cur.copy(imagePreview = null))
+        }
+    }
+
+    fun closeImgBootAnimPreview() {
+        _uiState.update { state ->
+            val cur = state.imgViewer ?: return@update state
+            state.copy(imgViewer = cur.copy(bootAnimPreview = null))
+        }
+    }
+
+    fun exportBootKernelToUri(outputUri: Uri) {
+        val viewer = _uiState.value.imgViewer ?: return
+        val header = viewer.bootHeader ?: return
+        _uiState.update { state ->
+            val cur = state.imgViewer ?: return@update state
+            state.copy(
+                imgViewer = cur.copy(isActionBusy = true, busyMessage = "Экспорт kernel.img…")
+            )
+        }
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    BootImgEngine.exportRangeToUri(
+                        context = app,
+                        bootImgFile = viewer.imgFile,
+                        offset = header.kernelOffset,
+                        size = header.kernelSize,
+                        outputUri = outputUri,
+                        label = "kernel"
+                    )
+                }
+            }
+            result.onSuccess { bytes ->
+                val msg = "Kernel экспортирован ($bytes байт)"
+                _uiState.update { state ->
+                    val cur = state.imgViewer ?: return@update state
+                    state.copy(
+                        imgViewer = cur.copy(isActionBusy = false, busyMessage = null),
+                        snackbarMessage = msg
+                    )
+                }
+            }.onFailure { err ->
+                val msg = "Ошибка экспорта kernel: ${err.message}"
+                _uiState.update { state ->
+                    val cur = state.imgViewer ?: return@update state
+                    state.copy(
+                        imgViewer = cur.copy(isActionBusy = false, busyMessage = null),
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun exportBootRamdiskToUri(outputUri: Uri) {
+        val viewer = _uiState.value.imgViewer ?: return
+        val header = viewer.bootHeader ?: return
+        _uiState.update { state ->
+            val cur = state.imgViewer ?: return@update state
+            state.copy(
+                imgViewer = cur.copy(isActionBusy = true, busyMessage = "Экспорт ramdisk.cpio.gz…")
+            )
+        }
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    BootImgEngine.exportRangeToUri(
+                        context = app,
+                        bootImgFile = viewer.imgFile,
+                        offset = header.ramdiskOffset,
+                        size = header.ramdiskSize,
+                        outputUri = outputUri,
+                        label = "ramdisk"
+                    )
+                }
+            }
+            result.onSuccess { bytes ->
+                val msg = "Ramdisk экспортирован ($bytes байт)"
+                _uiState.update { state ->
+                    val cur = state.imgViewer ?: return@update state
+                    state.copy(
+                        imgViewer = cur.copy(isActionBusy = false, busyMessage = null),
+                        snackbarMessage = msg
+                    )
+                }
+            }.onFailure { err ->
+                val msg = "Ошибка экспорта ramdisk: ${err.message}"
+                _uiState.update { state ->
+                    val cur = state.imgViewer ?: return@update state
+                    state.copy(
+                        imgViewer = cur.copy(isActionBusy = false, busyMessage = null),
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun loadBootRamdiskEntries() {
+        val viewer = _uiState.value.imgViewer ?: return
+        val header = viewer.bootHeader ?: return
+        if (viewer.isActionBusy) return
+        _uiState.update { state ->
+            val cur = state.imgViewer ?: return@update state
+            state.copy(
+                imgViewer = cur.copy(
+                    isActionBusy = true,
+                    busyMessage = "Распаковка заголовков ramdisk (CPIO)…",
+                    error = null
+                )
+            )
+        }
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    BootImgEngine.listRamdiskCpioEntries(viewer.imgFile, header)
+                }
+            }
+            result.onSuccess { entries ->
+                _uiState.update { state ->
+                    val cur = state.imgViewer ?: return@update state
+                    state.copy(
+                        imgViewer = cur.copy(
+                            isActionBusy = false,
+                            busyMessage = null,
+                            ramdiskLoaded = true,
+                            ramdiskEntries = entries,
+                            error = null
+                        ),
+                        snackbarMessage = "Файлов в ramdisk: ${entries.size}"
+                    )
+                }
+            }.onFailure { err ->
+                val msg = "Ошибка чтения ramdisk: ${err.message}"
+                _uiState.update { state ->
+                    val cur = state.imgViewer ?: return@update state
+                    state.copy(
+                        imgViewer = cur.copy(
+                            isActionBusy = false,
+                            busyMessage = null,
+                            error = msg
+                        ),
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun openRamdiskEntry(entry: RamdiskCpioEntry) {
+        val viewer = _uiState.value.imgViewer ?: return
+        val header = viewer.bootHeader ?: return
+        if (viewer.isActionBusy) return
+        _uiState.update { state ->
+            val cur = state.imgViewer ?: return@update state
+            state.copy(
+                imgViewer = cur.copy(isActionBusy = true, busyMessage = "Чтение ${entry.path}…")
+            )
+        }
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    BootImgEngine.readRamdiskTextEntry(viewer.imgFile, header, entry.path)
+                }
+            }
+            result.onSuccess { (text, truncated) ->
+                _uiState.update { state ->
+                    val cur = state.imgViewer ?: return@update state
+                    state.copy(
+                        imgViewer = cur.copy(
+                            isActionBusy = false,
+                            busyMessage = null,
+                            textPreview = ImgTextPreviewState(
+                                title = entry.path,
+                                text = text,
+                                isTruncated = truncated
+                            )
+                        )
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update { state ->
+                    val cur = state.imgViewer ?: return@update state
+                    state.copy(
+                        imgViewer = cur.copy(
+                            isActionBusy = false,
+                            busyMessage = null,
+                            error = "Ошибка чтения из ramdisk: ${err.message}"
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun exportRamdiskEntryToUri(entry: RamdiskCpioEntry, outputUri: Uri) {
+        val viewer = _uiState.value.imgViewer ?: return
+        val header = viewer.bootHeader ?: return
+        _uiState.update { state ->
+            val cur = state.imgViewer ?: return@update state
+            state.copy(
+                imgViewer = cur.copy(isActionBusy = true, busyMessage = "Экспорт ${entry.displayName}…")
+            )
+        }
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    BootImgEngine.exportRamdiskEntryToUri(app, viewer.imgFile, header, entry.path, outputUri)
+                }
+            }
+            result.onSuccess { bytes ->
+                val msg = "Экспортирован ${entry.displayName} ($bytes байт)"
+                _uiState.update { state ->
+                    val cur = state.imgViewer ?: return@update state
+                    state.copy(
+                        imgViewer = cur.copy(isActionBusy = false, busyMessage = null),
+                        snackbarMessage = msg
+                    )
+                }
+            }.onFailure { err ->
+                val msg = "Ошибка экспорта из ramdisk: ${err.message}"
+                _uiState.update { state ->
+                    val cur = state.imgViewer ?: return@update state
+                    state.copy(
+                        imgViewer = cur.copy(isActionBusy = false, busyMessage = null),
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun closeImgViewer() {
+        _uiState.update { it.copy(imgViewer = null) }
+    }
+
+    // ==================== Анализатор и очистка ПО (Debloater) ====================
+
+    fun openDebloaterFromExt4() {
+        val viewer = _uiState.value.imgViewer ?: return
+        val sb = viewer.ext4Superblock ?: return
+        if (viewer.isActionBusy) return
+
+        _uiState.update {
+            it.copy(
+                debloater = DebloaterState(
+                    imgFile = viewer.imgFile,
+                    imgTitle = viewer.title,
+                    superblock = sb,
+                    isScanning = true,
+                    progress = null,
+                    progressMessage = "Поиск APK в системных разделах…"
+                )
+            )
+        }
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    DebloatAnalyzer.scanExt4ImageForDebloat(
+                        context = app,
+                        imgFile = viewer.imgFile,
+                        superblock = sb
+                    ) { frac, msg ->
+                        _uiState.update { state ->
+                            val cur = state.debloater ?: return@update state
+                            state.copy(
+                                debloater = cur.copy(progress = frac, progressMessage = msg)
+                            )
+                        }
+                    }
+                }
+            }
+            result.onSuccess { apps ->
+                _uiState.update { state ->
+                    val cur = state.debloater ?: return@update state
+                    state.copy(
+                        debloater = cur.copy(
+                            isScanning = false,
+                            progress = null,
+                            progressMessage = null,
+                            apps = apps,
+                            error = null
+                        ),
+                        logText = "Debloat-сканирование ${viewer.title}: найдено APK = ${apps.size} " +
+                            "(🟢 ${apps.count { it.risk == DebloatRisk.SAFE }}, " +
+                            "🟡 ${apps.count { it.risk == DebloatRisk.CAUTION }}, " +
+                            "🔴 ${apps.count { it.risk == DebloatRisk.CRITICAL }})"
+                    )
+                }
+            }.onFailure { err ->
+                val msg = "Ошибка анализа ПО: ${err.message}"
+                _uiState.update { state ->
+                    val cur = state.debloater ?: return@update state
+                    state.copy(
+                        debloater = cur.copy(
+                            isScanning = false,
+                            progress = null,
+                            progressMessage = null,
+                            error = msg
+                        ),
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun selectDebloatFilter(filter: DebloatRisk?) {
+        _uiState.update { state ->
+            val cur = state.debloater ?: return@update state
+            state.copy(debloater = cur.copy(selectedFilter = filter))
+        }
+    }
+
+    fun toggleDebloatAppSelected(app: DebloatAppItem) {
+        _uiState.update { state ->
+            val cur = state.debloater ?: return@update state
+            val path = app.ext4Entry.fullPath
+            if (app.risk == DebloatRisk.CRITICAL && path !in cur.unlockedCriticalPaths) {
+                return@update state
+            }
+            val next = if (path in cur.selectedPaths) cur.selectedPaths - path else cur.selectedPaths + path
+            state.copy(debloater = cur.copy(selectedPaths = next))
+        }
+    }
+
+    fun unlockAndSelectCriticalDebloatApp(app: DebloatAppItem) {
+        _uiState.update { state ->
+            val cur = state.debloater ?: return@update state
+            val path = app.ext4Entry.fullPath
+            state.copy(
+                debloater = cur.copy(
+                    unlockedCriticalPaths = cur.unlockedCriticalPaths + path,
+                    selectedPaths = cur.selectedPaths + path
+                )
+            )
+        }
+    }
+
+    fun selectAllSafeDebloatApps() {
+        _uiState.update { state ->
+            val cur = state.debloater ?: return@update state
+            val safePaths = cur.apps.filter { it.risk == DebloatRisk.SAFE }.map { it.ext4Entry.fullPath }.toSet()
+            state.copy(debloater = cur.copy(selectedPaths = safePaths))
+        }
+    }
+
+    fun clearDebloatSelection() {
+        _uiState.update { state ->
+            val cur = state.debloater ?: return@update state
+            state.copy(debloater = cur.copy(selectedPaths = emptySet()))
+        }
+    }
+
+    fun openDebloatAppInApkEditor(item: DebloatAppItem) {
+        openApkFromExt4Entry(item.ext4Entry)
+    }
+
+    fun exportDebloatTerminalScript(outputUri: Uri) {
+        val deb = _uiState.value.debloater ?: return
+        val selectedApps = deb.apps.filter { it.ext4Entry.fullPath in deb.selectedPaths }
+        if (selectedApps.isEmpty()) return
+        val text = DebloatAnalyzer.buildHeadUnitTerminalScript(selectedApps)
+        writeUtf8TextToUri(outputUri, text, "Скрипт для терминала ГУ (.sh) сохранён")
+    }
+
+    fun exportDebloatManualGuide(outputUri: Uri) {
+        val deb = _uiState.value.debloater ?: return
+        val selectedApps = deb.apps.filter { it.ext4Entry.fullPath in deb.selectedPaths }
+        if (selectedApps.isEmpty()) return
+        val text = DebloatAnalyzer.buildManualDisableGuide(selectedApps)
+        writeUtf8TextToUri(outputUri, text, "Список для ручного отключения (.txt) сохранён")
+    }
+
+    fun exportDebloatRemovalPaths(outputUri: Uri) {
+        val deb = _uiState.value.debloater ?: return
+        val selectedApps = deb.apps.filter { it.ext4Entry.fullPath in deb.selectedPaths }
+        if (selectedApps.isEmpty()) return
+        val text = DebloatAnalyzer.buildSystemImgRemovalPaths(selectedApps)
+        writeUtf8TextToUri(outputUri, text, "Список путей для удаления из .img сохранён")
+    }
+
+    private fun writeUtf8TextToUri(outputUri: Uri, content: String, successMessage: String) {
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    app.contentResolver.openOutputStream(outputUri)?.use { out ->
+                        out.write(content.toByteArray(StandardCharsets.UTF_8))
+                    } ?: error("Не удалось открыть файл для записи")
+                }
+            }
+            result.onSuccess {
+                _uiState.update { it.copy(logText = content, snackbarMessage = successMessage) }
+            }.onFailure { err ->
+                showMessage("Ошибка сохранения файла: ${err.message}")
+            }
+        }
+    }
+
+    fun closeDebloater() {
+        _uiState.update { it.copy(debloater = null) }
     }
 
     fun showMessage(msg: String) {

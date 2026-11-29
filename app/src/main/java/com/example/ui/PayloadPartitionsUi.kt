@@ -28,6 +28,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Card
@@ -74,6 +75,7 @@ fun PayloadViewerDialog(
     isDarkTheme: Boolean,
     onSelectCategoryFilter: (PartCategory?) -> Unit,
     onExtractPartition: (PayloadPartition) -> Unit,
+    onOpenPartition: (PayloadPartition) -> Unit = {},
     onDismiss: () -> Unit
 ) {
     BackHandler { onDismiss() }
@@ -135,6 +137,7 @@ fun PayloadViewerDialog(
                 errorText = state.error,
                 onSelectCategoryFilter = onSelectCategoryFilter,
                 onExtractPartition = onExtractPartition,
+                onOpenPartition = onOpenPartition,
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding)
@@ -155,6 +158,7 @@ fun PayloadPartitionsContent(
     errorText: String? = null,
     onSelectCategoryFilter: (PartCategory?) -> Unit,
     onExtractPartition: (PayloadPartition) -> Unit,
+    onOpenPartition: (PayloadPartition) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val countsByCategory = remember(manifestInfo.partitions) {
@@ -311,6 +315,7 @@ fun PayloadPartitionsContent(
                     isBusy = isBusy,
                     isThisExtracting = extractingPartitionName == partition.name,
                     extractProgress = if (extractingPartitionName == partition.name) extractProgress else null,
+                    onOpenClick = { onOpenPartition(partition) },
                     onExtractClick = { onExtractPartition(partition) }
                 )
             }
@@ -383,6 +388,7 @@ private fun PayloadPartitionCard(
     isBusy: Boolean,
     isThisExtracting: Boolean,
     extractProgress: Float?,
+    onOpenClick: () -> Unit,
     onExtractClick: () -> Unit
 ) {
     val catStyle = categoryStyle(partition.category, isDarkTheme)
@@ -532,22 +538,53 @@ private fun PayloadPartitionCard(
                 }
             }
 
-            FilledTonalButton(
-                onClick = onExtractClick,
-                enabled = !isBusy,
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp)
-                    .testTag("payload_extract_button_$index")
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Download,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(stringResource(R.string.payload_extract_img))
+                FilledTonalButton(
+                    onClick = onOpenClick,
+                    enabled = !isBusy,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("payload_open_button_$index")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.FolderOpen,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = stringResource(R.string.payload_open_img),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                FilledTonalButton(
+                    onClick = onExtractClick,
+                    enabled = !isBusy,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                    modifier = Modifier
+                        .weight(1.2f)
+                        .heightIn(min = 48.dp)
+                        .testTag("payload_extract_button_$index")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Download,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = stringResource(R.string.payload_extract_img),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
         }
     }

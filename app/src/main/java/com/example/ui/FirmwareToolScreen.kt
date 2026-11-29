@@ -79,9 +79,11 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.fwtool.DeepScanHit
+import com.example.fwtool.Ext4Entry
 import com.example.fwtool.ManifestPart
 import com.example.fwtool.PartRisk
 import com.example.fwtool.PayloadPartition
+import com.example.fwtool.RamdiskCpioEntry
 import com.example.fwtool.ZipSectionEntry
 
 private data class NavDestination(
@@ -119,6 +121,8 @@ fun FirmwareToolScreen(
     var pendingApkAddUri by remember { mutableStateOf<Uri?>(null) }
     var pendingApkAddSuggestedPath by remember { mutableStateOf("") }
     var pendingExportApkEntry by remember { mutableStateOf<ZipSectionEntry?>(null) }
+    var pendingExportExt4Entry by remember { mutableStateOf<Ext4Entry?>(null) }
+    var pendingExportRamdiskEntry by remember { mutableStateOf<RamdiskCpioEntry?>(null) }
     var criticalWarningPart by remember { mutableStateOf<ManifestPart?>(null) }
 
     BackHandler(enabled = state.selectedTab != ToolTab.OVERVIEW) {
@@ -266,6 +270,79 @@ fun FirmwareToolScreen(
         if (uri != null && hit != null) {
             viewModel.exportDeepScanHit(hit, uri)
         }
+    }
+
+    // Отдельный .img (EXT4 / Android Boot)
+    val openImgLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) viewModel.openStandaloneImgFromUri(uri)
+    }
+
+    // Экспорт файла из EXT4-образа
+    val exportExt4EntryLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        val entry = pendingExportExt4Entry
+        pendingExportExt4Entry = null
+        if (uri != null && entry != null) {
+            viewModel.exportExt4EntryToUri(entry, uri)
+        }
+    }
+
+    // Экспорт kernel / ramdisk / файла из ramdisk
+    val exportBootKernelLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        if (uri != null) viewModel.exportBootKernelToUri(uri)
+    }
+
+    val exportBootRamdiskLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        if (uri != null) viewModel.exportBootRamdiskToUri(uri)
+    }
+
+    val exportRamdiskEntryLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        val entry = pendingExportRamdiskEntry
+        pendingExportRamdiskEntry = null
+        if (uri != null && entry != null) {
+            viewModel.exportRamdiskEntryToUri(entry, uri)
+        }
+    }
+
+    // Экспорт / импорт JSON-словаря перевода resources.arsc
+    val exportArscDictLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) viewModel.exportArscDictionaryToUri(uri)
+    }
+
+    val importArscDictLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) viewModel.importArscDictionaryFromUri(uri)
+    }
+
+    // Экспорт отчётов и скрипта Debloater (без ADB)
+    val exportDebloatShLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/x-shellscript")
+    ) { uri ->
+        if (uri != null) viewModel.exportDebloatTerminalScript(uri)
+    }
+
+    val exportDebloatManualLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri ->
+        if (uri != null) viewModel.exportDebloatManualGuide(uri)
+    }
+
+    val exportDebloatPathsLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri ->
+        if (uri != null) viewModel.exportDebloatRemovalPaths(uri)
     }
 
     val copyToClipboard: (String) -> Unit = { text ->
@@ -476,7 +553,8 @@ fun FirmwareToolScreen(
                                 onOpenClick = { openFileLauncher.launch(arrayOf("*/*")) },
                                 onCopyText = copyToClipboard,
                                 onInspectOffset = viewModel::inspectHexAt,
-                                onOpenPartsTab = { viewModel.selectTab(ToolTab.PARTS) }
+                                onOpenPartsTab = { viewModel.selectTab(ToolTab.PARTS) },
+                                onOpenImgViewer = viewModel::openWorkspaceImgViewer
                             )
                             ToolTab.PARTS -> PartsTab(
                                 state = state,
@@ -486,6 +564,8 @@ fun FirmwareToolScreen(
                                         arrayOf("application/vnd.android.package-archive", "*/*")
                                     )
                                 },
+                                onOpenImgClick = { openImgLauncher.launch(arrayOf("*/*")) },
+                                onOpenWorkspaceImg = viewModel::openWorkspaceImgViewer,
                                 onSelectCategoryFilter = viewModel::selectCategoryFilter,
                                 onInspectZipSection = viewModel::openZipSectionContents,
                                 onDeepScanSection = viewModel::startDeepScanSection,
@@ -505,7 +585,8 @@ fun FirmwareToolScreen(
                                 onExtractPayloadPartition = { partition ->
                                     pendingPayloadPartition = partition
                                     extractPayloadImgLauncher.launch(partition.imgFileName)
-                                }
+                                },
+                                onOpenPayloadPartition = viewModel::openPayloadPartitionImg
                             )
                             ToolTab.MANIFEST -> ManifestTab(
                                 state = state,
@@ -577,17 +658,20 @@ fun FirmwareToolScreen(
             )
         }
 
-        state.payloadViewer?.let { payloadViewerState ->
-            PayloadViewerDialog(
-                state = payloadViewerState,
-                isDarkTheme = state.isDarkTheme,
-                onSelectCategoryFilter = viewModel::selectPayloadViewerFilter,
-                onExtractPartition = { partition ->
-                    pendingPayloadPartition = partition
-                    extractPayloadImgLauncher.launch(partition.imgFileName)
-                },
-                onDismiss = viewModel::closePayloadViewer
-            )
+        if (state.imgViewer == null && state.debloater == null && state.apkEditor == null) {
+            state.payloadViewer?.let { payloadViewerState ->
+                PayloadViewerDialog(
+                    state = payloadViewerState,
+                    isDarkTheme = state.isDarkTheme,
+                    onSelectCategoryFilter = viewModel::selectPayloadViewerFilter,
+                    onExtractPartition = { partition ->
+                        pendingPayloadPartition = partition
+                        extractPayloadImgLauncher.launch(partition.imgFileName)
+                    },
+                    onOpenPartition = viewModel::openPayloadPartitionImg,
+                    onDismiss = viewModel::closePayloadViewer
+                )
+            }
         }
 
         state.deepScanHexDialog?.let { hexState ->
@@ -619,6 +703,57 @@ fun FirmwareToolScreen(
                     },
                     onInspectHitHex = viewModel::inspectHexFromDeepScan,
                     onDismiss = viewModel::closeDeepScanDialog
+                )
+            }
+        }
+
+        if (state.debloater == null && state.apkEditor == null) {
+            state.imgViewer?.let { imgViewerState ->
+                ImgViewerDialog(
+                    state = imgViewerState,
+                    onNavigateExt4Path = viewModel::navigateExt4Path,
+                    onNavigateExt4Up = viewModel::navigateExt4Up,
+                    onToggleFindAllApks = viewModel::toggleExt4FindAllApks,
+                    onOpenDebloater = viewModel::openDebloaterFromExt4,
+                    onOpenExt4Entry = viewModel::openExt4Entry,
+                    onEditExt4Apk = viewModel::openApkFromExt4Entry,
+                    onExportExt4Entry = { entry ->
+                        pendingExportExt4Entry = entry
+                        exportExt4EntryLauncher.launch(entry.name.ifBlank { "exported_file.bin" })
+                    },
+                    onExportBootKernel = { exportBootKernelLauncher.launch("kernel.img") },
+                    onExportBootRamdisk = { exportBootRamdiskLauncher.launch("ramdisk.cpio.gz") },
+                    onLoadBootRamdiskEntries = viewModel::loadBootRamdiskEntries,
+                    onOpenRamdiskEntry = viewModel::openRamdiskEntry,
+                    onExportRamdiskEntry = { entry ->
+                        pendingExportRamdiskEntry = entry
+                        exportRamdiskEntryLauncher.launch(entry.displayName.ifBlank { "ramdisk_file" })
+                    },
+                    onCopyText = copyToClipboard,
+                    onCloseTextPreview = viewModel::closeImgTextPreview,
+                    onCloseImagePreview = viewModel::closeImgImagePreview,
+                    onCloseBootAnimPreview = viewModel::closeImgBootAnimPreview,
+                    onDismiss = viewModel::closeImgViewer
+                )
+            }
+        }
+
+        if (state.apkEditor == null) {
+            state.debloater?.let { debloaterState ->
+                DebloaterDialog(
+                    state = debloaterState,
+                    isDarkTheme = state.isDarkTheme,
+                    onSelectFilter = viewModel::selectDebloatFilter,
+                    onToggleAppSelected = viewModel::toggleDebloatAppSelected,
+                    onUnlockCriticalApp = viewModel::unlockAndSelectCriticalDebloatApp,
+                    onSelectAllSafe = viewModel::selectAllSafeDebloatApps,
+                    onClearSelection = viewModel::clearDebloatSelection,
+                    onCopyPackageName = copyToClipboard,
+                    onOpenInApkEditor = viewModel::openDebloatAppInApkEditor,
+                    onExportTerminalSh = { exportDebloatShLauncher.launch("debloat_terminal_gu.sh") },
+                    onExportManualGuideTxt = { exportDebloatManualLauncher.launch("debloat_manual_list.txt") },
+                    onExportRemovalPathsTxt = { exportDebloatPathsLauncher.launch("debloat_system_img_paths.txt") },
+                    onDismiss = viewModel::closeDebloater
                 )
             }
         }
@@ -662,6 +797,19 @@ fun FirmwareToolScreen(
                 onSaveFileText = viewModel::saveApkFileText,
                 onCancelEditFileText = viewModel::cancelEditingApkFileText,
                 onCloseFilePreview = viewModel::closeApkFilePreview,
+                onLoadArscStrings = viewModel::loadArscStrings,
+                onToggleArscOnlyUntranslated = viewModel::toggleArscOnlyUntranslated,
+                onUpdateArscTranslation = viewModel::updateArscTranslation,
+                onAutoTranslateArsc = viewModel::autoTranslateArscStrings,
+                onUpdateArscSettings = viewModel::updateArscSettings,
+                onExportArscDictionary = {
+                    val pkg = apkEditorState.session?.passport?.packageName?.ifBlank { "app" } ?: "app"
+                    exportArscDictLauncher.launch("${pkg}_ru_dict.json")
+                },
+                onImportArscDictionary = {
+                    importArscDictLauncher.launch(arrayOf("application/json", "text/*", "*/*"))
+                },
+                onApplyArscTranslations = viewModel::applyArscTranslationsAndSign,
                 onDismiss = viewModel::closeApkEditor
             )
         }

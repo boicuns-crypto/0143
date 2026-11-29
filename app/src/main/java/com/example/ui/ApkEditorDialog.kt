@@ -39,6 +39,7 @@ import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SwapHoriz
+import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
@@ -83,6 +84,8 @@ import androidx.compose.ui.window.DialogProperties
 import com.example.R
 import com.example.fwtool.ApkResourceEntry
 import com.example.fwtool.ApkSessionData
+import com.example.fwtool.ArscStringItem
+import com.example.fwtool.ArscTranslateSettings
 import com.example.fwtool.ZipSectionEntry
 import com.example.fwtool.ZipSectionReader
 import com.example.ui.theme.JetBrainsMonoFontFamily
@@ -110,6 +113,14 @@ fun ApkEditorDialog(
     onSaveFileText: () -> Unit,
     onCancelEditFileText: () -> Unit,
     onCloseFilePreview: () -> Unit,
+    onLoadArscStrings: () -> Unit = {},
+    onToggleArscOnlyUntranslated: (Boolean) -> Unit = {},
+    onUpdateArscTranslation: (Int, String) -> Unit = { _, _ -> },
+    onAutoTranslateArsc: (List<ArscStringItem>) -> Unit = {},
+    onUpdateArscSettings: (ArscTranslateSettings) -> Unit = {},
+    onExportArscDictionary: () -> Unit = {},
+    onImportArscDictionary: () -> Unit = {},
+    onApplyArscTranslations: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val session = state.session
@@ -319,7 +330,8 @@ fun ApkEditorDialog(
                         val tabs = listOf(
                             ApkEditorTab.INFO to R.string.apk_tab_info,
                             ApkEditorTab.RESOURCES to R.string.apk_tab_resources,
-                            ApkEditorTab.FILES to R.string.apk_tab_files
+                            ApkEditorTab.FILES to R.string.apk_tab_files,
+                            ApkEditorTab.TRANSLATE to R.string.apk_tab_translate
                         )
                         TabRow(selectedTabIndex = tabs.indexOfFirst { it.first == state.selectedTab }.coerceAtLeast(0)) {
                             tabs.forEach { (tab, titleRes) ->
@@ -331,9 +343,14 @@ fun ApkEditorDialog(
                                             ApkEditorTab.INFO -> ""
                                             ApkEditorTab.RESOURCES -> " (${session.resourceEntries.size})"
                                             ApkEditorTab.FILES -> " (${session.allEntries.size})"
+                                            ApkEditorTab.TRANSLATE -> {
+                                                val trCount = state.arscTranslator.items.count { it.translation.isNotBlank() }
+                                                if (trCount > 0) " ($trCount)" else ""
+                                            }
                                         }
                                         Text(
                                             text = stringResource(titleRes) + suffix,
+                                            fontSize = 12.sp,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                         )
@@ -368,6 +385,19 @@ fun ApkEditorDialog(
                                     onReplace = { entry -> onReplaceEntry(entry, false) },
                                     onDelete = { entry -> pendingDeleteEntry = entry },
                                     onAddFile = onAddFile
+                                )
+                                ApkEditorTab.TRANSLATE -> ApkTranslateTabContent(
+                                    state = state.arscTranslator,
+                                    isBusy = actionBusy,
+                                    onLoadStrings = onLoadArscStrings,
+                                    onToggleOnlyUntranslated = onToggleArscOnlyUntranslated,
+                                    onUpdateStringTranslation = onUpdateArscTranslation,
+                                    onAutoTranslateVisible = onAutoTranslateArsc,
+                                    onUpdateTranslateSettings = onUpdateArscSettings,
+                                    onExportDictionaryJson = onExportArscDictionary,
+                                    onImportDictionaryJson = onImportArscDictionary,
+                                    onApplyTranslations = onApplyArscTranslations,
+                                    onCopyText = onCopyText
                                 )
                             }
                         }

@@ -51,6 +51,7 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.fwtool.AnalysisResult
 import com.example.fwtool.HexRow
+import com.example.fwtool.ImgContainerKind
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import java.util.Locale
 
@@ -61,6 +62,7 @@ fun OverviewTab(
     onCopyText: (String) -> Unit,
     onInspectOffset: (Long, String) -> Unit,
     onOpenPartsTab: () -> Unit = {},
+    onOpenImgViewer: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val analysis = state.analysis
@@ -84,7 +86,8 @@ fun OverviewTab(
             analysis = analysis,
             onCopyText = onCopyText,
             onInspectOffset = onInspectOffset,
-            onOpenPartsTab = onOpenPartsTab
+            onOpenPartsTab = onOpenPartsTab,
+            onOpenImgViewer = onOpenImgViewer
         )
 
         HexDumpCard(
@@ -250,7 +253,8 @@ private fun FileTelemetryCard(
     analysis: AnalysisResult,
     onCopyText: (String) -> Unit,
     onInspectOffset: (Long, String) -> Unit,
-    onOpenPartsTab: () -> Unit
+    onOpenPartsTab: () -> Unit,
+    onOpenImgViewer: () -> Unit
 ) {
     Card(
         modifier = Modifier
@@ -359,6 +363,42 @@ private fun FileTelemetryCard(
                         fontFamily = JetBrainsMonoFontFamily,
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onPrimaryContainer
+                    )
+                }
+            }
+
+            analysis.imgKind?.let { kind ->
+                val titleText = when (kind) {
+                    ImgContainerKind.EXT4 -> "Формат: Образ ФС EXT4 (.img)"
+                    ImgContainerKind.ANDROID_BOOT -> "Формат: Android Boot Image (.img)"
+                    ImgContainerKind.SPARSE -> "Формат: Android Sparse Image (.img)"
+                }
+                val subText = when (kind) {
+                    ImgContainerKind.EXT4 -> "Нажмите, чтобы открыть проводник файлов, APK и Debloater"
+                    ImgContainerKind.ANDROID_BOOT -> "Нажмите, чтобы просмотреть kernel, cmdline и ramdisk"
+                    ImgContainerKind.SPARSE -> "Упакованный sparse-образ (для просмотра используйте сырой образ из CrAU или raw EXT4)"
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(MaterialTheme.shapes.small)
+                        .background(MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.7f))
+                        .clickable(enabled = kind != ImgContainerKind.SPARSE) { onOpenImgViewer() }
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                        .testTag("img_container_banner"),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = titleText,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onTertiaryContainer
+                    )
+                    Text(
+                        text = subText,
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onTertiaryContainer
                     )
                 }
             }

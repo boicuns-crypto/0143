@@ -1,0 +1,571 @@
+package com.example
+
+import com.example.fwtool.ArscStringItem
+import com.example.fwtool.ArscTranslatorEngine
+import com.example.fwtool.BootImgEngine
+import com.example.fwtool.DebloatAnalyzer
+import com.example.fwtool.DebloatAppItem
+import com.example.fwtool.DebloatRisk
+import com.example.fwtool.Ext4Engine
+import com.example.fwtool.Ext4Entry
+import com.example.fwtool.ZipSectionReader
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.nio.charset.StandardCharsets
+import java.util.zip.GZIPOutputStream
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
+
+class ImgArscDebloatUnitTest {
+
+    @get:Rule
+    val tmpDir = TemporaryFolder()
+
+    // ==================== EXT4 Engine Tests ====================
+
+    @Test
+    fun ext4Engine_parsesSuperblock_navigatesExtentTrees_findsAndExtractsApks() {
+        val imgFile = tmpDir.newFile("system_test.img")
+        val buildPropText = "ro.build.display.id=TestGU_v1.0\nro.product.locale=ru-RU\n"
+        val apkFakePayload = byteArrayOf(0x50, 0x4B, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00) +
+            "META-INF/TEST".toByteArray(StandardCharsets.US_ASCII)
+
+        buildSyntheticExt4Image(
+            outFile = imgFile,
+            volumeName = "system",
+            buildPropBytes = buildPropText.toByteArray(StandardCharsets.UTF_8),
+            apkBytes = apkFakePayload
+        )
+
+        assertTrue(Ext4Engine.isExt4Image(imgFile))
+        assertFalse(Ext4Engine.isSparseImage(imgFile))
+
+        val sb = Ext4Engine.parseSuperblock(imgFile)
+        assertEquals(4096L, sb.blockSize)
+        assertTrue(sb.is64Bit)
+        assertEquals("system", sb.volumeName)
+
+        val quick = Ext4Engine.findExistingQuickPaths(imgFile, sb)
+        assertTrue(quick.contains("/system/app"))
+        assertTrue(quick.contains("/system/build.prop"))
+
+        val rootEntries = Ext4Engine.listDirectory(imgFile, sb, "/")
+        assertTrue(rootEntries.any { it.name == "system" && it.isDir })
+
+        val sysEntries = Ext4Engine.listDirectory(imgFile, sb, "/system")
+        val propEntry = sysEntries.firstOrNull { it.name == "build.prop" }
+        assertNotNull(propEntry)
+
+        val (propRead, truncated) = Ext4Engine.readTextLimited(imgFile, sb, propEntry!!)
+        assertFalse(truncated)
+        assertEquals(buildPropText, propRead)
+
+        val allApks = Ext4Engine.findAllApks(imgFile, sb)
+        assertEquals(1, allApks.size)
+        assertEquals("/system/app/AmapAuto/AmapAuto.apk", allApks[0].fullPath)
+
+        val debloatCandidates = Ext4Engine.findDebloatCandidateApks(imgFile, sb)
+        assertEquals(1, debloatCandidates.size)
+        assertEquals("/system/app/AmapAuto", debloatCandidates[0].parentDirPath)
+
+        val extracted = tmpDir.newFile("extracted.apk")
+        val written = Ext4Engine.extractEntryToTempFile(imgFile, sb, allApks[0], extracted)
+        assertEquals(apkFakePayload.size.toLong(), written)
+        assertTrue(extracted.readBytes().contentEquals(apkFakePayload))
+    }
+
+    // ==================== Android Boot + Ramdisk CPIO Tests ====================
+
+    @Test
+    fun bootImgEngine_parsesHeader_andReadsGzipCpioRamdisk() {
+        val bootImg = tmpDir.newFile("boot_test.img")
+        val pageSize = 2048
+        val kernelBytes = "ANDROID_KERNEL_TEST_BYTES".toByteArray(StandardCharsets.US_ASCII)
+        val initRcContent = "on early-init\n    start ueventd\n"
+        val propContent = "ro.debuggable=0\n"
+
+        val cpioBytes = buildCpioNewcArchive(
+            listOf(
+                Triple("sbin", 0x41ED, ByteArray(0)),
+                Triple("init.rc", 0x81A4, initRcContent.toByteArray(StandardCharsets.UTF_8)),
+                Triple("default.prop", 0x81A4, propContent.toByteArray(StandardCharsets.UTF_8))
+            )
+        )
+        val ramdiskGz = ByteArrayOutputStream().use { baos ->
+            GZIPOutputStream(baos).use { gz -> gz.write(cpioBytes) }
+            baos.toByteArray()
+        }
+
+        val totalSize = pageSize * 4
+        val image = ByteArray(totalSize)
+        System.arraycopy("ANDROID!".toByteArray(StandardCharsets.US_ASCII), 0, image, 0, 8)
+        putU32LE(image, 8, kernelBytes.size.toLong())
+        putU32LE(image, 16, ramdiskGz.size.toLong())
+        putU32LE(image, 36, pageSize.toLong())
+        putU32LE(image, 40, 2L) // header version v2
+        // os_version: Android 13.0 (13 << 14), patch 2024-06 ((24 << 4) | 6 = 390)
+        val packedOs = (((13 shl 14) or (0 shl 7)) shl 11).toLong() or 390L
+        putU32LE(image, 44, packedOs)
+        val nameBytes = "car_hu_boot".toByteArray(StandardCharsets.US_ASCII)
+        System.arraycopy(nameBytes, 0, image, 48, nameBytes.size)
+        val cmdlineBytes = "androidboot.hardware=mt8678 console=ttyS0".toByteArray(StandardCharsets.US_ASCII)
+        System.arraycopy(cmdlineBytes, 0, image, 64, cmdlineBytes.size)
+
+        System.arraycopy(kernelBytes, 0, image, pageSize, kernelBytes.size)
+        val ramdiskOffset = pageSize + alignUp(kernelBytes.size, pageSize)
+        System.arraycopy(ramdiskGz, 0, image, ramdiskOffset, ramdiskGz.size)
+        bootImg.writeBytes(image)
+
+        assertTrue(BootImgEngine.isBootImage(bootImg))
+        val info = BootImgEngine.parseHeader(bootImg)
+        assertEquals(2, info.headerVersion)
+        assertEquals(pageSize, info.pageSize)
+        assertEquals(kernelBytes.size.toLong(), info.kernelSize)
+        assertEquals(ramdiskGz.size.toLong(), info.ramdiskSize)
+        assertTrue(info.osVersionLabel.contains("13"))
+        assertTrue(info.cmdline.contains("mt8678"))
+
+        val entries = BootImgEngine.listRamdiskCpioEntries(bootImg, info)
+        assertEquals(3, entries.size)
+        assertTrue(entries.any { it.path == "init.rc" && !it.isDir })
+        assertTrue(entries.any { it.path == "default.prop" && !it.isDir })
+
+        val (readInit, trunc) = BootImgEngine.readRamdiskTextEntry(bootImg, info, "init.rc")
+        assertFalse(trunc)
+        assertEquals(initRcContent, readInit)
+    }
+
+    // ==================== ARSC Translator Tests ====================
+
+    @Test
+    fun arscTranslator_parsesAndRebuildsUtf8AndUtf16_masksPlaceholders_andStoresUncompressed() {
+        // 1. Technical filter & placeholder masking checks
+        assertTrue(ArscTranslatorEngine.isTechnicalString("res/drawable/ic_car.png"))
+        assertTrue(ArscTranslatorEngine.isTechnicalString("com.android.systemui"))
+        assertTrue(ArscTranslatorEngine.isTechnicalString("ic_settings_icon"))
+        assertFalse(ArscTranslatorEngine.isTechnicalString("Connect Bluetooth device %1\$s"))
+
+        val (masked, tokens) = ArscTranslatorEngine.maskPlaceholders("Speed: %1\$d km/h\\nDevice: %s")
+        assertTrue(masked.contains("[[PH0]]"))
+        assertTrue(masked.contains("[[PH1]]"))
+        assertTrue(masked.contains("[[PH2]]"))
+        val restored = ArscTranslatorEngine.restorePlaceholders(
+            "Скорость: [[PH0]] км/ч[[PH1]]Устройство: [[PH2]]",
+            tokens
+        )
+        assertEquals("Скорость: %1\$d км/ч\\nУстройство: %s", restored)
+
+        // 2. UTF-8 resources.arsc roundtrip with style span clamping & trailing package chunk
+        val origStrings = listOf("Settings", "res/drawable/bg.png", "Bluetooth Audio %s")
+        val tailBytes = byteArrayOf(0x00, 0x02, 0x20, 0x01, 0x10, 0x00, 0x00, 0x00) // mock trailing ResTable_package
+        val utf8Arsc = buildSyntheticArsc(origStrings, isUtf8 = true, includeStyleOnFirst = true, tailBytes = tailBytes)
+        val parsedUtf8 = ArscTranslatorEngine.parseResourcesArsc(utf8Arsc)
+        assertTrue(parsedUtf8.isUtf8)
+        assertEquals(3, parsedUtf8.entries.size)
+        assertEquals("Settings", parsedUtf8.entries[0].original)
+        assertTrue(parsedUtf8.entries[1].isTechnical)
+        assertFalse(parsedUtf8.entries[2].isTechnical)
+
+        val rebuiltUtf8 = ArscTranslatorEngine.rebuildResourcesArsc(
+            utf8Arsc,
+            mapOf(0 to "Настройки", 2 to "Bluetooth аудио %s")
+        )
+        val reparsedUtf8 = ArscTranslatorEngine.parseResourcesArsc(rebuiltUtf8)
+        assertEquals("Настройки", reparsedUtf8.entries[0].original)
+        assertEquals("res/drawable/bg.png", reparsedUtf8.entries[1].original)
+        assertEquals("Bluetooth аудио %s", reparsedUtf8.entries[2].original)
+        assertTrue(rebuiltUtf8.takeLast(tailBytes.size).toByteArray().contentEquals(tailBytes))
+
+        // 3. UTF-16LE resources.arsc roundtrip
+        val utf16Arsc = buildSyntheticArsc(origStrings, isUtf8 = false, includeStyleOnFirst = false, tailBytes = ByteArray(0))
+        val parsedUtf16 = ArscTranslatorEngine.parseResourcesArsc(utf16Arsc)
+        assertFalse(parsedUtf16.isUtf8)
+        val rebuiltUtf16 = ArscTranslatorEngine.rebuildResourcesArsc(
+            utf16Arsc,
+            mapOf(0 to "Параметры")
+        )
+        val reparsedUtf16 = ArscTranslatorEngine.parseResourcesArsc(rebuiltUtf16)
+        assertEquals("Параметры", reparsedUtf16.entries[0].original)
+
+        // 4. Dictionary JSON export / import roundtrip
+        val itemsWithTrans = listOf(
+            ArscStringItem(0, "Settings", "Настройки", isTechnical = false),
+            ArscStringItem(1, "res/drawable/bg.png", "", isTechnical = true),
+            ArscStringItem(2, "Radio", "Радио", isTechnical = false)
+        )
+        val json = ArscTranslatorEngine.exportDictionaryJson(itemsWithTrans)
+        val imported = ArscTranslatorEngine.importDictionaryJson(
+            json,
+            listOf(
+                ArscStringItem(0, "Settings"),
+                ArscStringItem(1, "res/drawable/bg.png", isTechnical = true),
+                ArscStringItem(2, "Radio")
+            )
+        )
+        assertEquals("Настройки", imported[0])
+        assertEquals("Радио", imported[2])
+
+        // 5. Replacing resources.arsc inside APK/ZIP MUST store uncompressed (method == 0)
+        val apkZip = tmpDir.newFile("sample_translate.apk")
+        ZipOutputStream(apkZip.outputStream()).use { zos ->
+            zos.putNextEntry(ZipEntry("AndroidManifest.xml"))
+            zos.write("manifest".toByteArray())
+            zos.closeEntry()
+            zos.putNextEntry(ZipEntry("resources.arsc"))
+            zos.write(utf8Arsc)
+            zos.closeEntry()
+        }
+        rebuiltUtf8.inputStream().use { input ->
+            ZipSectionReader.replaceOrAddEntryFromStream(
+                zipFile = apkZip,
+                entryPath = "resources.arsc",
+                input = input,
+                compressionMethodCode = 0
+            )
+        }
+        ZipFile(apkZip).use { zf ->
+            val entry = zf.getEntry("resources.arsc")
+            assertNotNull(entry)
+            assertEquals(ZipEntry.STORED, entry!!.method)
+        }
+    }
+
+    // ==================== DebloatAnalyzer Tests ====================
+
+    @Test
+    fun debloatAnalyzer_classifiesRisksCorrectly_andGeneratesNoAdbOutputs() {
+        val (safeRisk, _) = DebloatAnalyzer.classifyApp(
+            packageName = "com.autonavi.amapauto",
+            fileName = "AmapAuto.apk",
+            fullPath = "/system/app/AmapAuto/AmapAuto.apk",
+            sharedUserId = null
+        )
+        assertEquals(DebloatRisk.SAFE, safeRisk)
+
+        val (txzRisk, _) = DebloatAnalyzer.classifyApp(
+            packageName = "com.txznet.adapter.voice",
+            fileName = "TXZVoice.apk",
+            fullPath = "/system/app/TXZVoice/TXZVoice.apk",
+            sharedUserId = null
+        )
+        assertEquals(DebloatRisk.SAFE, txzRisk)
+
+        val (cautionRisk, _) = DebloatAnalyzer.classifyApp(
+            packageName = "com.xyauto.radio",
+            fileName = "XyRadio.apk",
+            fullPath = "/system/priv-app/XyRadio/XyRadio.apk",
+            sharedUserId = null
+        )
+        assertEquals(DebloatRisk.CAUTION, cautionRisk)
+
+        val (critByUid, _) = DebloatAnalyzer.classifyApp(
+            packageName = "com.vendor.customhelper",
+            fileName = "Helper.apk",
+            fullPath = "/vendor/app/Helper/Helper.apk",
+            sharedUserId = "android.uid.system"
+        )
+        assertEquals(DebloatRisk.CRITICAL, critByUid)
+
+        val (critCanbus, _) = DebloatAnalyzer.classifyApp(
+            packageName = "com.raise.canbus.service",
+            fileName = "CanbusService.apk",
+            fullPath = "/system/priv-app/CanbusService/CanbusService.apk",
+            sharedUserId = null
+        )
+        assertEquals(DebloatRisk.CRITICAL, critCanbus)
+
+        val selected = listOf(
+            DebloatAppItem(
+                ext4Entry = Ext4Entry(
+                    inodeNumber = 15L,
+                    name = "AmapAuto.apk",
+                    fullPath = "/system/app/AmapAuto/AmapAuto.apk",
+                    parentDirPath = "/system/app/AmapAuto",
+                    size = 15 * 1024 * 1024L,
+                    mode = 0x81A4,
+                    isDir = false,
+                    isSymlink = false
+                ),
+                appName = "AutoNavi Map",
+                packageName = "com.autonavi.amapauto",
+                sharedUserId = null,
+                sizeBytes = 15 * 1024 * 1024L,
+                risk = DebloatRisk.SAFE,
+                explanation = "Safe"
+            )
+        )
+
+        val sh = DebloatAnalyzer.buildHeadUnitTerminalScript(selected)
+        assertTrue(sh.contains("pm disable-user --user 0 com.autonavi.amapauto"))
+        assertTrue(sh.contains("pm uninstall -k --user 0 com.autonavi.amapauto"))
+        assertTrue(sh.contains("pm enable com.autonavi.amapauto"))
+        assertFalse(sh.contains("adb shell"))
+
+        val manual = DebloatAnalyzer.buildManualDisableGuide(selected)
+        assertTrue(manual.contains("AutoNavi Map | com.autonavi.amapauto | 15.00 МБ |"))
+
+        val paths = DebloatAnalyzer.buildSystemImgRemovalPaths(selected)
+        assertTrue(paths.contains("/system/app/AmapAuto"))
+    }
+
+    // ==================== Synthetic Test Builders ====================
+
+    private fun buildSyntheticExt4Image(
+        outFile: File,
+        volumeName: String,
+        buildPropBytes: ByteArray,
+        apkBytes: ByteArray
+    ) {
+        val blockSize = 4096
+        val totalBlocks = 32
+        val image = ByteArray(totalBlocks * blockSize)
+
+        // Superblock at offset 0x400 (block 0)
+        val sbOff = 0x400
+        putU32LE(image, sbOff + 0x00, 32L) // inodesCount
+        putU32LE(image, sbOff + 0x04, totalBlocks.toLong()) // blocksCountLo
+        putU32LE(image, sbOff + 0x18, 2L) // logBlockSize -> 4096
+        putU32LE(image, sbOff + 0x20, 8192L) // blocksPerGroup
+        putU32LE(image, sbOff + 0x28, 32L) // inodesPerGroup
+        putU16LE(image, sbOff + 0x38, 0xEF53) // EXT4 magic
+        putU32LE(image, sbOff + 0x4C, 1L) // revLevel
+        putU16LE(image, sbOff + 0x58, 256) // inodeSize
+        putU32LE(image, sbOff + 0x60, 0x80L) // featureIncompat = 64bit
+        val volBytes = volumeName.toByteArray(StandardCharsets.US_ASCII)
+        System.arraycopy(volBytes, 0, image, sbOff + 0x78, volBytes.size.coerceAtMost(16))
+        putU16LE(image, sbOff + 0xFE, 64) // descSize = 64
+
+        // BGDT at block 1 (offset 4096) -> inode table starts at block 2
+        val bgdtOff = blockSize
+        putU32LE(image, bgdtOff + 0x08, 2L) // bg_inode_table_lo = block 2
+
+        val inodeTableOff = 2 * blockSize
+        val inodeSize = 256
+
+        fun writeInode(
+            inodeNum: Int,
+            mode: Int,
+            size: Long,
+            extentDataBlock: Int
+        ) {
+            val off = inodeTableOff + (inodeNum - 1) * inodeSize
+            putU16LE(image, off + 0x00, mode)
+            putU32LE(image, off + 0x04, size and 0xFFFFFFFFL)
+            putU32LE(image, off + 0x20, 0x80000L) // EXT4_EXTENTS_FL
+            putU32LE(image, off + 0x6C, size ushr 32)
+            // Extent header inside i_block (off + 0x28)
+            val eb = off + 0x28
+            putU16LE(image, eb + 0, 0xF30A) // magic
+            putU16LE(image, eb + 2, 1) // entries = 1
+            putU16LE(image, eb + 4, 4) // max
+            putU16LE(image, eb + 6, 0) // depth = 0 (leaf)
+            // Extent leaf
+            putU32LE(image, eb + 12, 0L) // ee_block = 0
+            putU16LE(image, eb + 16, 1) // ee_len = 1
+            putU16LE(image, eb + 18, 0) // ee_start_hi = 0
+            putU32LE(image, eb + 20, extentDataBlock.toLong()) // ee_start_lo
+        }
+
+        fun writeDirBlock(blockNum: Int, entries: List<Triple<Int, Int, String>>) {
+            var pos = blockNum * blockSize
+            entries.forEachIndexed { idx, (inode, fileType, name) ->
+                val nameBytes = name.toByteArray(StandardCharsets.UTF_8)
+                val rawRecLen = ((8 + nameBytes.size + 3) / 4) * 4
+                val recLen = if (idx == entries.lastIndex) {
+                    (blockNum + 1) * blockSize - pos
+                } else {
+                    rawRecLen
+                }
+                putU32LE(image, pos + 0, inode.toLong())
+                putU16LE(image, pos + 4, recLen)
+                image[pos + 6] = nameBytes.size.toByte()
+                image[pos + 7] = fileType.toByte()
+                System.arraycopy(nameBytes, 0, image, pos + 8, nameBytes.size)
+                pos += recLen
+            }
+        }
+
+        // Inodes: 2 = "/", 11 = "/system", 12 = "/system/app", 13 = "/system/app/AmapAuto",
+        // 14 = "/system/build.prop", 15 = "/system/app/AmapAuto/AmapAuto.apk"
+        // Data blocks: 5="/", 6="/system", 7="/system/app", 8="/system/app/AmapAuto", 9=build.prop, 10=AmapAuto.apk
+        writeInode(2, 0x41ED, blockSize.toLong(), 5)
+        writeDirBlock(5, listOf(Triple(2, 2, "."), Triple(2, 2, ".."), Triple(11, 2, "system")))
+
+        writeInode(11, 0x41ED, blockSize.toLong(), 6)
+        writeDirBlock(
+            6,
+            listOf(
+                Triple(11, 2, "."),
+                Triple(2, 2, ".."),
+                Triple(12, 2, "app"),
+                Triple(14, 1, "build.prop")
+            )
+        )
+
+        writeInode(12, 0x41ED, blockSize.toLong(), 7)
+        writeDirBlock(7, listOf(Triple(12, 2, "."), Triple(11, 2, ".."), Triple(13, 2, "AmapAuto")))
+
+        writeInode(13, 0x41ED, blockSize.toLong(), 8)
+        writeDirBlock(8, listOf(Triple(13, 2, "."), Triple(12, 2, ".."), Triple(15, 1, "AmapAuto.apk")))
+
+        writeInode(14, 0x81A4, buildPropBytes.size.toLong(), 9)
+        System.arraycopy(buildPropBytes, 0, image, 9 * blockSize, buildPropBytes.size)
+
+        // Test extent depth=1 index block on inode 15 (root extent index -> block 11 -> data block 10)
+        val ino15Off = inodeTableOff + (15 - 1) * inodeSize
+        putU16LE(image, ino15Off + 0x00, 0x81A4)
+        putU32LE(image, ino15Off + 0x04, apkBytes.size.toLong())
+        putU32LE(image, ino15Off + 0x20, 0x80000L)
+        val eb15 = ino15Off + 0x28
+        putU16LE(image, eb15 + 0, 0xF30A)
+        putU16LE(image, eb15 + 2, 1)
+        putU16LE(image, eb15 + 4, 4)
+        putU16LE(image, eb15 + 6, 1) // depth = 1 index node
+        putU32LE(image, eb15 + 12, 0L) // ei_block
+        putU32LE(image, eb15 + 16, 11L) // ei_leaf_lo = block 11
+        putU16LE(image, eb15 + 20, 0) // ei_leaf_hi
+
+        // Child extent leaf block at block 11
+        val b11 = 11 * blockSize
+        putU16LE(image, b11 + 0, 0xF30A)
+        putU16LE(image, b11 + 2, 1)
+        putU16LE(image, b11 + 4, 340)
+        putU16LE(image, b11 + 6, 0) // depth = 0 leaf
+        putU32LE(image, b11 + 12, 0L)
+        putU16LE(image, b11 + 16, 1)
+        putU16LE(image, b11 + 18, 0)
+        putU32LE(image, b11 + 20, 10L) // physical block 10
+
+        System.arraycopy(apkBytes, 0, image, 10 * blockSize, apkBytes.size)
+        outFile.writeBytes(image)
+    }
+
+    private fun buildCpioNewcArchive(entries: List<Triple<String, Int, ByteArray>>): ByteArray {
+        val out = ByteArrayOutputStream()
+        fun writeEntry(name: String, mode: Int, data: ByteArray) {
+            val nameWithNul = (name + "\u0000").toByteArray(StandardCharsets.UTF_8)
+            val hdr = String.format(
+                java.util.Locale.US,
+                "070701%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X",
+                1, mode, 0, 0, 1, 0, data.size, 0, 0, 0, 0, nameWithNul.size, 0
+            )
+            out.write(hdr.toByteArray(StandardCharsets.US_ASCII))
+            out.write(nameWithNul)
+            val namePad = (4 - ((110 + nameWithNul.size) % 4)) % 4
+            repeat(namePad) { out.write(0) }
+            out.write(data)
+            val dataPad = (4 - (data.size % 4)) % 4
+            repeat(dataPad) { out.write(0) }
+        }
+        entries.forEach { (name, mode, data) -> writeEntry(name, mode, data) }
+        writeEntry("TRAILER!!!", 0, ByteArray(0))
+        return out.toByteArray()
+    }
+
+    private fun buildSyntheticArsc(
+        strings: List<String>,
+        isUtf8: Boolean,
+        includeStyleOnFirst: Boolean,
+        tailBytes: ByteArray
+    ): ByteArray {
+        val stringsData = ByteArrayOutputStream()
+        val offsets = IntArray(strings.size)
+        strings.forEachIndexed { idx, text ->
+            offsets[idx] = stringsData.size()
+            if (isUtf8) {
+                val utf8 = text.toByteArray(StandardCharsets.UTF_8)
+                stringsData.write(text.length and 0x7F)
+                stringsData.write(utf8.size and 0x7F)
+                stringsData.write(utf8)
+                stringsData.write(0)
+            } else {
+                writeU16(stringsData, text.length)
+                stringsData.write(text.toByteArray(StandardCharsets.UTF_16LE))
+                stringsData.write(0)
+                stringsData.write(0)
+            }
+        }
+        while (stringsData.size() % 4 != 0) stringsData.write(0)
+
+        val styleCount = if (includeStyleOnFirst) 1 else 0
+        val stylesBlock = ByteArrayOutputStream()
+        if (includeStyleOnFirst) {
+            // ResStringPool_span(name=0, first=0, last=6) + sentinel 0xFFFFFFFF
+            writeU32(stylesBlock, 0L)
+            writeU32(stylesBlock, 0L)
+            writeU32(stylesBlock, 6L)
+            writeU32(stylesBlock, 0xFFFFFFFFL)
+        }
+
+        val poolHeaderSize = 28
+        val offsetsSize = (strings.size + styleCount) * 4
+        val stringsStart = poolHeaderSize + offsetsSize
+        val stylesStart = if (styleCount > 0) stringsStart + stringsData.size() else 0
+        val rawPoolSize = stringsStart + stringsData.size() + stylesBlock.size()
+        val pad = (4 - (rawPoolSize % 4)) % 4
+        val poolSize = rawPoolSize + pad
+
+        val poolOut = ByteArrayOutputStream()
+        writeU16(poolOut, 0x0001) // RES_STRING_POOL_TYPE
+        writeU16(poolOut, poolHeaderSize)
+        writeU32(poolOut, poolSize.toLong())
+        writeU32(poolOut, strings.size.toLong())
+        writeU32(poolOut, styleCount.toLong())
+        writeU32(poolOut, if (isUtf8) 0x0100L else 0L)
+        writeU32(poolOut, stringsStart.toLong())
+        writeU32(poolOut, stylesStart.toLong())
+        offsets.forEach { writeU32(poolOut, it.toLong()) }
+        if (styleCount > 0) writeU32(poolOut, 0L)
+        stringsData.writeTo(poolOut)
+        stylesBlock.writeTo(poolOut)
+        repeat(pad) { poolOut.write(0) }
+
+        val tableHeaderSize = 12
+        val totalSize = tableHeaderSize + poolOut.size() + tailBytes.size
+        val fullOut = ByteArrayOutputStream()
+        writeU16(fullOut, 0x0002) // RES_TABLE_TYPE
+        writeU16(fullOut, tableHeaderSize)
+        writeU32(fullOut, totalSize.toLong())
+        writeU32(fullOut, 1L) // packageCount
+        poolOut.writeTo(fullOut)
+        fullOut.write(tailBytes)
+        return fullOut.toByteArray()
+    }
+
+    private fun alignUp(value: Int, align: Int): Int {
+        val rem = value % align
+        return if (rem == 0) value else value + (align - rem)
+    }
+
+    private fun writeU16(out: ByteArrayOutputStream, v: Int) {
+        out.write(v and 0xFF)
+        out.write((v ushr 8) and 0xFF)
+    }
+
+    private fun writeU32(out: ByteArrayOutputStream, v: Long) {
+        out.write((v and 0xFFL).toInt())
+        out.write(((v ushr 8) and 0xFFL).toInt())
+        out.write(((v ushr 16) and 0xFFL).toInt())
+        out.write(((v ushr 24) and 0xFFL).toInt())
+    }
+
+    private fun putU16LE(buf: ByteArray, off: Int, v: Int) {
+        buf[off] = (v and 0xFF).toByte()
+        buf[off + 1] = ((v ushr 8) and 0xFF).toByte()
+    }
+
+    private fun putU32LE(buf: ByteArray, off: Int, v: Long) {
+        buf[off] = (v and 0xFFL).toByte()
+        buf[off + 1] = ((v ushr 8) and 0xFFL).toByte()
+        buf[off + 2] = ((v ushr 16) and 0xFFL).toByte()
+        buf[off + 3] = ((v ushr 24) and 0xFFL).toByte()
+    }
+}

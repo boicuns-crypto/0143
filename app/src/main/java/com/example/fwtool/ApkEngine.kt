@@ -21,7 +21,8 @@ import java.util.Locale
 enum class ApkSourceKind {
     STANDALONE_FILE,
     WORKSPACE_ZIP_SECTION_ENTRY,
-    DEEP_SCAN_FRAGMENT
+    DEEP_SCAN_FRAGMENT,
+    EXT4_IMAGE_ENTRY
 }
 
 data class ApkPassportInfo(
@@ -102,6 +103,23 @@ object ApkEngine {
             workingFile = workingFile,
             displayName = displayName,
             sourceKind = ApkSourceKind.STANDALONE_FILE
+        )
+    }
+
+    fun openApkFromExt4Entry(
+        context: Context,
+        imgFile: File,
+        superblock: Ext4Superblock,
+        entry: Ext4Entry
+    ): ApkSessionData {
+        clearApkEditorCache(context)
+        val workingFile = File(editorCacheDir(context), "working_apk.apk")
+        Ext4Engine.extractEntryToTempFile(imgFile, superblock, entry, workingFile)
+        return buildSessionFromWorkingFile(
+            context = context,
+            workingFile = workingFile,
+            displayName = entry.name,
+            sourceKind = ApkSourceKind.EXT4_IMAGE_ENTRY
         )
     }
 

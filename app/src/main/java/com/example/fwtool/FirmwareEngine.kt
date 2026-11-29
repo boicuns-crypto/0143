@@ -34,6 +34,12 @@ data class DesaInfo(
     val entries: List<DesaEntry>
 )
 
+enum class ImgContainerKind {
+    EXT4,
+    ANDROID_BOOT,
+    SPARSE
+}
+
 data class AnalysisResult(
     val fileName: String,
     val size: Long,
@@ -42,7 +48,8 @@ data class AnalysisResult(
     val headerHex: String,
     val signatures: List<Pair<Long, String>>,
     val desaInfo: DesaInfo? = null,
-    val payloadInfo: PayloadManifestInfo? = null
+    val payloadInfo: PayloadManifestInfo? = null,
+    val imgKind: ImgContainerKind? = null
 )
 
 data class HexRow(
@@ -228,7 +235,8 @@ object FirmwareEngine {
 
         val desaInfo = parseDesaInfoIfPresent(origFile)
         val payloadInfo = if (desaInfo == null) PayloadEngine.parseManifestIfPresent(origFile) else null
-        val analysis = rawAnalysis.copy(desaInfo = desaInfo, payloadInfo = payloadInfo)
+        val imgKind = if (desaInfo == null && payloadInfo == null) detectImgKind(origFile) else null
+        val analysis = rawAnalysis.copy(desaInfo = desaInfo, payloadInfo = payloadInfo, imgKind = imgKind)
 
         buildAndWriteClassifiedManifest(origFile, File(dir, "manifest.json"), analysis)
         return analysis
@@ -286,10 +294,18 @@ object FirmwareEngine {
 
         val desaInfo = parseDesaInfoIfPresent(origFile)
         val payloadInfo = if (desaInfo == null) PayloadEngine.parseManifestIfPresent(origFile) else null
-        val analysis = rawAnalysis.copy(desaInfo = desaInfo, payloadInfo = payloadInfo)
+        val imgKind = if (desaInfo == null && payloadInfo == null) detectImgKind(origFile) else null
+        val analysis = rawAnalysis.copy(desaInfo = desaInfo, payloadInfo = payloadInfo, imgKind = imgKind)
 
         buildAndWriteClassifiedManifest(origFile, File(dir, "manifest.json"), analysis)
         return analysis
+    }
+
+    fun detectImgKind(file: File): ImgContainerKind? = when {
+        Ext4Engine.isExt4Image(file) -> ImgContainerKind.EXT4
+        BootImgEngine.isBootImage(file) -> ImgContainerKind.ANDROID_BOOT
+        Ext4Engine.isSparseImage(file) -> ImgContainerKind.SPARSE
+        else -> null
     }
 
     fun loadExistingWorkspace(context: Context): WorkspaceSnapshot? {
@@ -310,7 +326,8 @@ object FirmwareEngine {
         }
         val desaInfo = parseDesaInfoIfPresent(origFile)
         val payloadInfo = if (desaInfo == null) PayloadEngine.parseManifestIfPresent(origFile) else null
-        val analysis = rawAnalysis.copy(desaInfo = desaInfo, payloadInfo = payloadInfo)
+        val imgKind = if (desaInfo == null && payloadInfo == null) detectImgKind(origFile) else null
+        val analysis = rawAnalysis.copy(desaInfo = desaInfo, payloadInfo = payloadInfo, imgKind = imgKind)
         val parts = readManifestParts(context, origFile.length())
         return WorkspaceSnapshot(
             analysis = analysis,

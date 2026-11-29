@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -68,6 +69,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
+import com.example.fwtool.ImgContainerKind
 import com.example.fwtool.ManifestPart
 import com.example.fwtool.PartCategory
 import com.example.fwtool.PartRisk
@@ -172,6 +174,8 @@ fun PartsTab(
     state: FirmwareUiState,
     onUnpackClick: () -> Unit,
     onOpenApkClick: () -> Unit = {},
+    onOpenImgClick: () -> Unit = {},
+    onOpenWorkspaceImg: () -> Unit = {},
     onSelectCategoryFilter: (PartCategory?) -> Unit,
     onInspectZipSection: (ManifestPart) -> Unit,
     onDeepScanSection: (ManifestPart) -> Unit,
@@ -179,6 +183,7 @@ fun PartsTab(
     onReplacePart: (ManifestPart) -> Unit,
     onRevertPart: (ManifestPart) -> Unit = {},
     onExtractPayloadPartition: (PayloadPartition) -> Unit = {},
+    onOpenPayloadPartition: (PayloadPartition) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     if (!state.hasOriginal) {
@@ -204,22 +209,46 @@ fun PartsTab(
                     color = MaterialTheme.colorScheme.onSurface
                 )
                 Text(
-                    text = "Сначала выполните шаг 1 — откройте .bin/.zip прошивки, либо откройте отдельный .apk в редакторе.",
+                    text = "Откройте .bin/.zip/.img на шаге 1, либо откройте отдельный .img или .apk напрямую.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                FilledTonalButton(
-                    onClick = onOpenApkClick,
-                    enabled = !state.isBusy,
-                    modifier = Modifier.testTag("parts_empty_open_apk_button")
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Android,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(stringResource(R.string.open_apk_button))
+                    FilledTonalButton(
+                        onClick = onOpenImgClick,
+                        enabled = !state.isBusy,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("parts_empty_open_img_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Storage,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(stringResource(R.string.open_img_button), maxLines = 1)
+                    }
+                    FilledTonalButton(
+                        onClick = onOpenApkClick,
+                        enabled = !state.isBusy,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("parts_empty_open_apk_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Android,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(stringResource(R.string.open_apk_button), maxLines = 1)
+                    }
                 }
             }
         }
@@ -238,6 +267,7 @@ fun PartsTab(
             lastExtractionResult = state.payloadLastResult,
             onSelectCategoryFilter = onSelectCategoryFilter,
             onExtractPartition = onExtractPayloadPartition,
+            onOpenPartition = onOpenPayloadPartition,
             modifier = modifier
         )
         return
@@ -281,10 +311,32 @@ fun PartsTab(
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(
+                            onClick = onOpenImgClick,
+                            enabled = !state.isBusy,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("parts_tab_open_img_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Storage,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = ".img",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        OutlinedButton(
                             onClick = onOpenApkClick,
                             enabled = !state.isBusy,
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                            modifier = Modifier.testTag("parts_tab_open_apk_button")
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("parts_tab_open_apk_button")
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Android,
@@ -293,7 +345,7 @@ fun PartsTab(
                             )
                             Spacer(modifier = Modifier.width(4.dp))
                             Text(
-                                text = stringResource(R.string.open_apk_button),
+                                text = ".apk",
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -302,10 +354,38 @@ fun PartsTab(
                             onClick = onUnpackClick,
                             enabled = !state.isBusy,
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                            modifier = Modifier.testTag("parts_tab_unpack_button")
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("parts_tab_unpack_button")
                         ) {
-                            Text("Распаковать все")
+                            Text("Распаковать")
                         }
+                    }
+                }
+
+                val imgKind = state.analysis?.imgKind
+                if (imgKind == ImgContainerKind.EXT4 || imgKind == ImgContainerKind.ANDROID_BOOT) {
+                    Button(
+                        onClick = onOpenWorkspaceImg,
+                        enabled = !state.isBusy,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("parts_open_workspace_img_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.FolderOpen,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            if (imgKind == ImgContainerKind.EXT4) {
+                                "Открыть проводник EXT4 и Debloater"
+                            } else {
+                                "Открыть Android Boot (.img)"
+                            }
+                        )
                     }
                 }
             }
