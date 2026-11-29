@@ -117,7 +117,11 @@ object PartClassifier {
     fun classifyZipEntries(entries: List<ZipSectionEntry>): PartClassification {
         val names = entries.map { it.fileName.lowercase(Locale.US) }
 
-        val hasSignatureOrCertFiles = names.any { fullPath ->
+        val isAndroidApk = names.any { n ->
+            n == "androidmanifest.xml" || n == "classes.dex"
+        }
+
+        val hasSignatureOrCertFiles = !isAndroidApk && names.any { fullPath ->
             val base = fullPath.substringAfterLast('/')
             val ext = base.substringAfterLast('.', "")
             base == "cert" ||
@@ -133,7 +137,7 @@ object PartClassifier {
         val hasScriptOrMcu = names.any { n ->
             n.endsWith(".sh") || n.contains("updater-script") || n.contains("mcu") || n.contains("can")
         }
-        val hasBootloaderMarkers = names.any { n ->
+        val hasBootloaderMarkers = !isAndroidApk && names.any { n ->
             n.contains("u-boot") || n.contains("uboot") || n.contains("bootloader") ||
                 n.contains("gpt") || n.contains("spl")
         }
@@ -145,13 +149,19 @@ object PartClassifier {
             n.endsWith(".ko") || n.endsWith(".dtb") || n.contains("vendor") ||
                 n.contains("wifi") || n.contains("bt_fw")
         }
-        val hasAppOrMediaMarkers = names.any { n ->
+        val hasAppOrMediaMarkers = isAndroidApk || names.any { n ->
             n.endsWith(".apk") || n.contains("bootanimation") || n.contains("/app/") ||
                 n.endsWith(".png") || n.endsWith(".jpg") || n.endsWith(".bmp") || n.contains("logo") ||
-                n == "androidmanifest.xml" || n.endsWith("/androidmanifest.xml") || n.endsWith("classes.dex")
+                n.endsWith("/androidmanifest.xml") || n.endsWith("classes.dex")
         }
 
         return when {
+            isAndroidApk -> PartClassification(
+                category = PartCategory.APPS,
+                friendlyTitle = "Android-приложение (APK)",
+                summary = "Установочный пакет Android (.apk): содержит AndroidManifest.xml / classes.dex (${entries.size} файл.).",
+                risk = PartRisk.SAFE
+            )
             hasSignatureOrCertFiles -> PartClassification(
                 category = PartCategory.BOOTLOADER,
                 friendlyTitle = "Цифровая подпись и сертификат",
@@ -396,6 +406,15 @@ object PartClassifier {
                 friendlyTitle = "Графика и заставка",
                 summary = "Логотип загрузки, картинки и элементы оформления интерфейса.",
                 risk = PartRisk.SAFE
+            )
+        }
+
+        if (length >= 3 && sample[0] == 0x1F.toByte() && sample[1] == 0x8B.toByte() && sample[2] == 0x08.toByte()) {
+            return PartClassification(
+                category = PartCategory.DATA_UNKNOWN,
+                friendlyTitle = "Сжатый архив (GZIP)",
+                summary = "Сжатый поток GZIP / TAR.GZ. Откройте «Содержимое» или экспортируйте для просмотра файлов.",
+                risk = PartRisk.CAUTION
             )
         }
 

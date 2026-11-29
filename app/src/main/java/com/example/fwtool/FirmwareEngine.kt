@@ -77,8 +77,47 @@ data class DeepScanHit(
     val absoluteOffset: Long,
     val estimatedSize: Long,
     val signatureType: String,
-    val classification: PartClassification
-)
+    val classification: PartClassification,
+    val packageName: String? = null,
+    val appLabel: String? = null,
+    val isExactSize: Boolean = false
+) {
+    val isApk: Boolean
+        get() = signatureType == "APK" || signatureType == "APK / ZIP" || packageName != null
+
+    val isGzip: Boolean
+        get() = signatureType == "GZIP"
+
+    val supportsContentsInspection: Boolean
+        get() = isApk || isGzip || signatureType.contains("ZIP") || signatureType.contains("TAR")
+
+    val suggestedExtension: String
+        get() = when {
+            isApk -> ".apk"
+            signatureType.contains("ZIP") -> ".zip"
+            signatureType == "GZIP" -> ".gz"
+            signatureType == "TAR" -> ".tar"
+            signatureType.contains("DTB") -> ".dtb"
+            signatureType in setOf(
+                "Android Boot", "EXT4", "SquashFS (LE)",
+                "SquashFS (BE)", "Sparse Image", "UBIFS/UBI"
+            ) -> ".img"
+            else -> ".bin"
+        }
+
+    val suggestedExportFileName: String
+        get() {
+            if (!packageName.isNullOrBlank()) {
+                val cleanPkg = packageName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                return "$cleanPkg.apk"
+            }
+            val cleanType = signatureType.lowercase(Locale.US)
+                .replace(Regex("[^a-z0-9]+"), "_")
+                .trim('_')
+                .ifBlank { "object" }
+            return "%s_0x%08X%s".format(Locale.US, cleanType, absoluteOffset, suggestedExtension)
+        }
+}
 
 object FirmwareEngine {
 
@@ -87,9 +126,12 @@ object FirmwareEngine {
     private const val DESA_HEADER_SIZE = 12L // 0x00..0x0B
     private const val DESA_ENTRY_SIZE = 16L  // id(4) + flags(4) + offset(4) + size(4)
     private const val MAX_DESA_PARTS = 4096L
+    private const val ZIP_EOCD_MAX_WINDOW = 50L * 1024L * 1024L // 50 МБ
 
     private val DESA_MAGIC = byteArrayOf(0x44, 0x45, 0x53, 0x41) // "DESA"
     private val ZIP_MAGIC = byteArrayOf(0x50, 0x4B, 0x03, 0x04)
+    private val ZIP_EOCD_MAGIC = byteArrayOf(0x50, 0x4B, 0x05, 0x06)
+    private val ZIP_CD_MAGIC = byteArrayOf(0x50, 0x4B, 0x01, 0x02)
 
     private val SIGNATURES = linkedMapOf(
         "GPT (EFI PART)" to "EFI PART".toByteArray(),
@@ -1078,7 +1120,8 @@ object FirmwareEngine {
             "Sparse Image" to byteArrayOf(0x3A, 0xFF.toByte(), 0x26, 0xED.toByte()),
             "UBIFS/UBI" to "UBI#".toByteArray(),
             "ELF Binary" to byteArrayOf(0x7F, 'E'.code.toByte(), 'L'.code.toByte(), 'F'.code.toByte()),
-            "ZIP / APK" to ZIP_MAGIC
+            "ZIP / APK" to ZIP_MAGIC,
+            "GZIP" to byteArrayOf(0x1F, 0x8B.toByte(), 0x08)
         )
         val ext4Magic = byteArrayOf(0x53, 0xEF.toByte())
 
@@ -1090,10 +1133,11 @@ object FirmwareEngine {
         val boundaryBuf = ByteArray(overlap * 2)
 
         val rawHits = mutableListOf<Pair<Long, String>>()
+        val exactZipSizes = HashMap<Long, Long>()
         val sigCounts = HashMap<String, Int>(scanSignatures.size + 1)
         val lastSigEnd = HashMap<String, Long>(scanSignatures.size + 1)
         val seenImageOffsets = HashSet<Long>()
-        val maxPerSig = 16
+        val maxPerSig = 32
         val maxRawHits = 128
 
         onProgress?.invoke(0f, "Потоковое сканирование секции…")
@@ -1102,6 +1146,26 @@ object FirmwareEngine {
             RandomAccessFile(file, "r").use { verifyRaf ->
                 raf.seek(scanStart)
                 var scanned = 0L
+
+                fun acceptSignatureMatch(relPos: Long, sigName: String): Long {
+                    if (sigName == "GZIP") {
+                        if (!ZipSectionReader.isValidGzipStreamAt(verifyRaf, scanStart + relPos, actualLen - relPos)) {
+                            return relPos + 3L
+                        }
+                    }
+                    if (!seenImageOffsets.add(relPos)) {
+                        return relPos + 512L
+                    }
+                    rawHits.add(relPos to sigName)
+                    if (sigName == "ZIP / APK") {
+                        val exactZip = findZipArchiveEndSize(verifyRaf, scanStart + relPos, actualLen - relPos)
+                        if (exactZip != null && exactZip > 0L) {
+                            exactZipSizes[relPos] = exactZip
+                            return relPos + exactZip
+                        }
+                    }
+                    return relPos + 512L
+                }
 
                 while (scanned < actualLen && rawHits.size < maxRawHits) {
                     val toRead = minOf(buffer.size.toLong(), actualLen - scanned).toInt()
@@ -1127,10 +1191,10 @@ object FirmwareEngine {
                                     val idx = indexOfInRange(boundaryBuf, combinedLen, pattern, pos)
                                     if (idx == -1 || idx >= tailLen) break
                                     val relPos = tailRelStart + idx.toLong()
-                                    if (relPos >= nextAllowed && seenImageOffsets.add(relPos)) {
-                                        rawHits.add(relPos to sigName)
-                                        count++
-                                        nextAllowed = relPos + 512L
+                                    if (relPos >= nextAllowed) {
+                                        val beforeSize = rawHits.size
+                                        nextAllowed = acceptSignatureMatch(relPos, sigName)
+                                        if (rawHits.size > beforeSize) count++
                                     }
                                     pos = idx + pattern.size
                                 }
@@ -1146,12 +1210,19 @@ object FirmwareEngine {
                             val idx = indexOfInRange(buffer, bytesRead, pattern, pos)
                             if (idx == -1) break
                             val relPos = scanned + idx.toLong()
-                            if (seenImageOffsets.add(relPos)) {
-                                rawHits.add(relPos to sigName)
-                                count++
-                                nextAllowed = relPos + 512L
+                            if (relPos >= nextAllowed) {
+                                val beforeSize = rawHits.size
+                                nextAllowed = acceptSignatureMatch(relPos, sigName)
+                                if (rawHits.size > beforeSize) count++
+                                val jumpInBuf = nextAllowed - scanned
+                                pos = if (jumpInBuf > pos + pattern.size) {
+                                    if (jumpInBuf >= bytesRead) bytesRead else jumpInBuf.toInt()
+                                } else {
+                                    idx + pattern.size
+                                }
+                            } else {
+                                pos = idx + pattern.size
                             }
-                            pos = idx + pattern.size
                         }
 
                         sigCounts[sigName] = count
@@ -1225,29 +1296,275 @@ object FirmwareEngine {
                 for (i in sorted.indices) {
                     val (relOffset, sigName) = sorted[i]
                     val nextRel = if (i + 1 < sorted.size) sorted[i + 1].first else actualLen
-                    val estSize = (nextRel - relOffset).coerceAtLeast(1L)
                     val isZip = sigName == "ZIP / APK"
-                    val cls = PartClassifier.classifyFromFile(
-                        raf = verifyRaf,
-                        offset = scanStart + relOffset,
-                        partSize = estSize,
-                        partName = sigName,
-                        isZipHint = isZip
-                    )
-                    val displaySig = if (isZip && cls.category == PartCategory.APPS) "APK / ZIP" else sigName
+                    val exactSize = if (isZip) exactZipSizes[relOffset] else null
+                    val estSize = exactSize ?: (nextRel - relOffset).coerceAtLeast(1L)
+                    val isExact = exactSize != null
+
+                    var displaySig = sigName
+                    var packageName: String? = null
+                    var appLabel: String? = null
+                    val cls: PartClassification
+
+                    if (isZip) {
+                        val entries = runCatching {
+                            ZipSectionReader.listEntries(verifyRaf, scanStart + relOffset, estSize)
+                        }.getOrDefault(emptyList())
+
+                        val manifestEntry = entries.firstOrNull {
+                            it.fileName.equals("AndroidManifest.xml", ignoreCase = true)
+                        }
+                        val hasDex = entries.any {
+                            it.fileName.equals("classes.dex", ignoreCase = true)
+                        }
+
+                        if (manifestEntry != null || hasDex) {
+                            displaySig = "APK"
+                            val apkInfo = if (manifestEntry != null && !manifestEntry.isEncrypted) {
+                                runCatching {
+                                    val xmlBytes = ZipSectionReader.readEntryBytesLimitedFromRaf(
+                                        raf = verifyRaf,
+                                        baseOffset = scanStart + relOffset,
+                                        sectionSize = estSize,
+                                        entry = manifestEntry,
+                                        maxBytes = 512 * 1024
+                                    )
+                                    ApkManifestParser.parse(xmlBytes)
+                                }.getOrNull()
+                            } else {
+                                null
+                            }
+                            packageName = apkInfo?.packageName
+                            appLabel = apkInfo?.appLabel
+                            val title = when {
+                                appLabel != null && packageName != null -> "$appLabel ($packageName)"
+                                packageName != null -> "APK: $packageName"
+                                appLabel != null -> "APK: $appLabel"
+                                else -> "Android-приложение (APK)"
+                            }
+                            val verSuffix = apkInfo?.versionName?.let { " • v$it" }.orEmpty()
+                            val pkgSuffix = packageName?.let { "Пакет: $it$verSuffix. " }.orEmpty()
+                            cls = PartClassification(
+                                category = PartCategory.APPS,
+                                friendlyTitle = title,
+                                summary = "${pkgSuffix}Установочный пакет Android (.apk), файлов внутри: ${entries.size}.",
+                                risk = PartRisk.SAFE
+                            )
+                        } else if (entries.isNotEmpty()) {
+                            displaySig = "ZIP"
+                            cls = PartClassifier.classifyZipEntries(entries)
+                        } else {
+                            displaySig = "ZIP"
+                            cls = PartClassifier.classifyFromFile(
+                                raf = verifyRaf,
+                                offset = scanStart + relOffset,
+                                partSize = estSize,
+                                partName = sigName,
+                                isZipHint = true
+                            )
+                        }
+                    } else {
+                        cls = PartClassifier.classifyFromFile(
+                            raf = verifyRaf,
+                            offset = scanStart + relOffset,
+                            partSize = estSize,
+                            partName = sigName,
+                            isZipHint = false
+                        )
+                    }
+
                     hits.add(
                         DeepScanHit(
                             relativeOffset = relOffset,
                             absoluteOffset = baseAbsoluteOffset + relOffset,
                             estimatedSize = estSize,
                             signatureType = displaySig,
-                            classification = cls
+                            classification = cls,
+                            packageName = packageName,
+                            appLabel = appLabel,
+                            isExactSize = isExact
                         )
                     )
                 }
                 return hits
             }
         }
+    }
+
+    fun openDeepScanHitArchive(
+        context: Context,
+        part: ManifestPart,
+        hit: DeepScanHit
+    ): Triple<File, ArchiveContainerType, List<ZipSectionEntry>> {
+        val (sourceFile, baseOff, _) = resolveZipSectionSource(
+            context = context,
+            sourceFile = null,
+            part = part,
+            baseOffset = part.offset,
+            sectionSize = part.size
+        )
+        val cacheDir = File(context.cacheDir, "deep_scan_cache").apply {
+            if (exists()) deleteRecursively()
+            mkdirs()
+        }
+        val destFile = File(cacheDir, "frag_%08X%s".format(Locale.US, hit.absoluteOffset, hit.suggestedExtension))
+        val buffer = ByteArray(STREAM_BUFFER_SIZE)
+        val startPos = baseOff + hit.relativeOffset
+        val copyLen = minOf(hit.estimatedSize, (sourceFile.length() - startPos).coerceAtLeast(0L))
+        require(copyLen > 0L) { ZipSectionReader.BROKEN_ZIP_FRAGMENT_ERROR }
+
+        RandomAccessFile(sourceFile, "r").use { raf ->
+            destFile.outputStream().use { out ->
+                copyRangeFromRaf(raf, startPos, copyLen, out, buffer)
+            }
+        }
+
+        return try {
+            val (containerType, entries) = ZipSectionReader.inspectFragmentArchiveStrict(
+                file = destFile,
+                isGzip = hit.isGzip,
+                suggestedName = hit.suggestedExportFileName
+            )
+            Triple(destFile, containerType, entries)
+        } catch (t: Throwable) {
+            if (destFile.exists()) destFile.delete()
+            throw t
+        }
+    }
+
+    fun exportDeepScanHitToUri(
+        context: Context,
+        part: ManifestPart,
+        hit: DeepScanHit,
+        outputUri: Uri
+    ): Long {
+        val (sourceFile, baseOff, _) = resolveZipSectionSource(
+            context = context,
+            sourceFile = null,
+            part = part,
+            baseOffset = part.offset,
+            sectionSize = part.size
+        )
+        val startPos = baseOff + hit.relativeOffset
+        val copyLen = minOf(hit.estimatedSize, (sourceFile.length() - startPos).coerceAtLeast(0L))
+        require(copyLen > 0L) { "Фрагмент пуст или выходит за границы файла" }
+
+        val buffer = ByteArray(STREAM_BUFFER_SIZE)
+        RandomAccessFile(sourceFile, "r").use { raf ->
+            context.contentResolver.openOutputStream(outputUri)?.use { out ->
+                copyRangeFromRaf(raf, startPos, copyLen, out, buffer)
+            } ?: error("Не удалось открыть выходной файл для экспорта")
+        }
+        return copyLen
+    }
+
+    fun clearDeepScanCache(context: Context) {
+        runCatching { File(context.cacheDir, "deep_scan_cache").deleteRecursively() }
+    }
+
+    private fun findZipArchiveEndSize(
+        raf: RandomAccessFile,
+        zipStart: Long,
+        maxAvail: Long
+    ): Long? {
+        val windowLen = minOf(maxAvail, ZIP_EOCD_MAX_WINDOW, raf.length() - zipStart)
+        if (windowLen < 22L || zipStart < 0L) return null
+
+        val chunkSize = 256 * 1024
+        val buf = ByteArray(chunkSize)
+        val overlap = 3
+        val tail = ByteArray(overlap)
+        var tailLen = 0
+        val boundaryBuf = ByteArray(overlap * 2)
+        val eocdBuf = ByteArray(22)
+        val cdMagicBuf = ByteArray(4)
+
+        val savedPos = raf.filePointer
+        try {
+            var scanned = 0L
+            while (scanned < windowLen) {
+                raf.seek(zipStart + scanned)
+                val toRead = minOf(buf.size.toLong(), windowLen - scanned).toInt()
+                val read = readFullyUpTo(raf, buf, toRead)
+                if (read <= 0) break
+
+                if (tailLen > 0) {
+                    val headTake = minOf(read, overlap)
+                    val combinedLen = tailLen + headTake
+                    if (combinedLen >= 4) {
+                        System.arraycopy(tail, 0, boundaryBuf, 0, tailLen)
+                        if (headTake > 0) System.arraycopy(buf, 0, boundaryBuf, tailLen, headTake)
+                        val tailRelStart = scanned - tailLen.toLong()
+                        var p = 0
+                        while (p < tailLen && p <= combinedLen - 4) {
+                            val idx = indexOfInRange(boundaryBuf, combinedLen, ZIP_EOCD_MAGIC, p)
+                            if (idx == -1 || idx >= tailLen) break
+                            val eocdRel = tailRelStart + idx.toLong()
+                            val exact = validateEocdCandidate(raf, zipStart, eocdRel, windowLen, eocdBuf, cdMagicBuf)
+                            if (exact != null) return exact
+                            p = idx + 4
+                        }
+                    }
+                }
+
+                var p = 0
+                while (p <= read - 4) {
+                    val idx = indexOfInRange(buf, read, ZIP_EOCD_MAGIC, p)
+                    if (idx == -1) break
+                    val eocdRel = scanned + idx.toLong()
+                    val exact = validateEocdCandidate(raf, zipStart, eocdRel, windowLen, eocdBuf, cdMagicBuf)
+                    if (exact != null) return exact
+                    p = idx + 4
+                }
+
+                if (read >= overlap) {
+                    System.arraycopy(buf, read - overlap, tail, 0, overlap)
+                    tailLen = overlap
+                } else {
+                    val keep = minOf(tailLen, overlap - read)
+                    if (keep > 0) System.arraycopy(tail, tailLen - keep, tail, 0, keep)
+                    System.arraycopy(buf, 0, tail, keep, read)
+                    tailLen = keep + read
+                }
+                scanned += read.toLong()
+            }
+            return null
+        } finally {
+            raf.seek(savedPos)
+        }
+    }
+
+    private fun validateEocdCandidate(
+        raf: RandomAccessFile,
+        zipStart: Long,
+        eocdRel: Long,
+        windowLen: Long,
+        eocdBuf: ByteArray,
+        cdMagicBuf: ByteArray
+    ): Long? {
+        if (eocdRel < 0L || eocdRel + 22L > windowLen) return null
+        raf.seek(zipStart + eocdRel)
+        if (readFullyUpTo(raf, eocdBuf, 22) < 22) return null
+        val diskNum = readUInt16LE(eocdBuf, 4)
+        val cdDisk = readUInt16LE(eocdBuf, 6)
+        val diskEntries = readUInt16LE(eocdBuf, 8)
+        val totalEntries = readUInt16LE(eocdBuf, 10)
+        val cdSize = readUInt32LE(eocdBuf, 12)
+        val cdOffset = readUInt32LE(eocdBuf, 16)
+        val commentLen = readUInt16LE(eocdBuf, 20)
+
+        if (diskNum != 0 || cdDisk != 0 || totalEntries <= 0 || diskEntries <= 0) return null
+        if (cdSize <= 0L || cdOffset < 0L || cdOffset == 0xFFFFFFFFL) return null
+        if (cdOffset + cdSize > eocdRel) return null
+
+        val archiveEnd = eocdRel + 22L + commentLen.toLong()
+        if (archiveEnd > windowLen) return null
+
+        raf.seek(zipStart + cdOffset)
+        if (readFullyUpTo(raf, cdMagicBuf, 4) < 4) return null
+        if (!cdMagicBuf.contentEquals(ZIP_CD_MAGIC)) return null
+
+        return archiveEnd
     }
 
     private fun isValidExt4At(raf: RandomAccessFile, imageStart: Long, availLen: Long): Boolean {
@@ -1266,6 +1583,7 @@ object FirmwareEngine {
 
     fun clearWorkspace(context: Context) {
         clearNestedArchiveCache(context)
+        clearDeepScanCache(context)
         clearPayloadCache(context)
         val dir = workDir(context)
         if (dir.exists()) {
@@ -1551,6 +1869,9 @@ object FirmwareEngine {
             signatures = found
         )
     }
+
+    private fun readUInt16LE(buf: ByteArray, offset: Int): Int =
+        (buf[offset].toInt() and 0xFF) or ((buf[offset + 1].toInt() and 0xFF) shl 8)
 
     private fun readUInt32LE(buf: ByteArray, offset: Int): Long {
         val b0 = buf[offset].toLong() and 0xFFL

@@ -48,6 +48,8 @@ object ZipSectionReader {
 
     const val MAX_TEXT_PREVIEW_BYTES = 64 * 1024 // 64 КБ
     const val MAX_HEX_PREVIEW_BYTES = 16 * 1024  // 16 КБ
+    const val BROKEN_ZIP_FRAGMENT_ERROR =
+        "Фрагмент повреждён или является частью сжатого потока (не самостоятельный ZIP)"
 
     private const val EOCD_SIGNATURE = 0x06054B50L
     private const val CD_SIGNATURE = 0x02014B50L
@@ -351,6 +353,125 @@ object ZipSectionReader {
         )
     }
 
+    fun inspectFragmentArchiveStrict(
+        file: File,
+        isGzip: Boolean,
+        suggestedName: String
+    ): Pair<ArchiveContainerType, List<ZipSectionEntry>> {
+        if (!file.exists() || file.length() < 18L) {
+            throw IllegalStateException(BROKEN_ZIP_FRAGMENT_ERROR)
+        }
+        if (isGzip) {
+            val validGz = runCatching {
+                RandomAccessFile(file, "r").use { raf ->
+                    isValidGzipStreamAt(raf, 0L, file.length())
+                }
+            }.getOrDefault(false)
+            if (!validGz) {
+                throw IllegalStateException(BROKEN_ZIP_FRAGMENT_ERROR)
+            }
+            val (cType, entries) = inspectArchiveFile(file, suggestedName)
+            if (entries.isEmpty()) {
+                throw IllegalStateException(BROKEN_ZIP_FRAGMENT_ERROR)
+            }
+            return cType to entries
+        }
+
+        // Проверяем целостность ZIP через zip4j и собственный парсер Central Directory
+        val zip4jObj = ZipFile(file)
+        val entriesFromZip4j = runCatching {
+            if (!zip4jObj.isValidZipFile) {
+                emptyList()
+            } else {
+                zip4jObj.fileHeaders
+                    .filter { !it.isDirectory }
+                    .map { h ->
+                        ZipSectionEntry(
+                            fileName = h.fileName,
+                            compressedSize = h.compressedSize.coerceAtLeast(0L),
+                            uncompressedSize = h.uncompressedSize.coerceAtLeast(0L),
+                            compressionMethod = h.compressionMethod.code,
+                            localHeaderOffset = h.offsetLocalHeader,
+                            isEncrypted = h.isEncrypted,
+                            roleHint = describeFileRole(h.fileName),
+                            isTextPreviewable = isTextFileCandidate(h.fileName, h.uncompressedSize),
+                            containerType = ArchiveContainerType.ZIP,
+                            isNestedArchive = isArchiveFileName(h.fileName)
+                        )
+                    }
+            }
+        }.getOrDefault(emptyList())
+
+        if (entriesFromZip4j.isNotEmpty()) {
+            return ArchiveContainerType.ZIP to entriesFromZip4j
+        }
+
+        val entriesFromRaf = runCatching {
+            RandomAccessFile(file, "r").use { raf ->
+                val list = listEntries(raf, 0L, file.length())
+                if (list.isNotEmpty()) {
+                    val first = list.first()
+                    if (first.localHeaderOffset + 4L <= file.length()) {
+                        val hdr = ByteArray(4)
+                        raf.seek(first.localHeaderOffset)
+                        readFully(raf, hdr, 4)
+                        if (readU32LE(hdr, 0) == LOCAL_SIGNATURE) list else emptyList()
+                    } else {
+                        emptyList()
+                    }
+                } else {
+                    emptyList()
+                }
+            }
+        }.getOrDefault(emptyList())
+
+        if (entriesFromRaf.isEmpty()) {
+            throw IllegalStateException(BROKEN_ZIP_FRAGMENT_ERROR)
+        }
+        return ArchiveContainerType.ZIP to entriesFromRaf
+    }
+
+    fun isValidGzipStreamAt(
+        raf: RandomAccessFile,
+        gzipStart: Long,
+        availLen: Long
+    ): Boolean {
+        if (gzipStart < 0L || availLen < 18L || gzipStart + 18L > raf.length()) return false
+        return runCatching {
+            val hdr = ByteArray(10)
+            raf.seek(gzipStart)
+            if (readUpTo(raf, hdr, 10) < 10) return@runCatching false
+            if (hdr[0] != GZIP_MAGIC[0] || hdr[1] != GZIP_MAGIC[1] || hdr[2] != GZIP_MAGIC[2]) {
+                return@runCatching false
+            }
+            val flags = hdr[3].toInt() and 0xFF
+            if ((flags and 0xE0) != 0) return@runCatching false
+            val osByte = hdr[9].toInt() and 0xFF
+            if (osByte > 13 && osByte != 255) return@runCatching false
+
+            raf.seek(gzipStart)
+            val probeLimit = minOf(availLen, 64L * 1024L)
+            val bounded = BoundedRafInputStream(raf, probeLimit)
+            val gz = GZIPInputStream(bounded, 4096)
+            val tmp = ByteArray(256)
+            val n = gz.read(tmp)
+            n >= 0
+        }.getOrDefault(false)
+    }
+
+    fun readEntryBytesLimitedFromRaf(
+        raf: RandomAccessFile,
+        baseOffset: Long,
+        sectionSize: Long,
+        entry: ZipSectionEntry,
+        maxBytes: Int
+    ): ByteArray {
+        require(!entry.isEncrypted)
+        return openEntryInputStreamFromRaf(raf, baseOffset, sectionSize, entry) { input ->
+            readLimited(input, maxBytes)
+        }
+    }
+
     fun exportEntryToUri(
         context: Context,
         sourceFile: File,
@@ -396,57 +517,67 @@ object ZipSectionReader {
         block: (InputStream) -> T
     ): T {
         RandomAccessFile(sourceFile, "r").use { raf ->
-            val fileLen = raf.length()
-            val clampedEnd = minOf(baseOffset + sectionSize, fileLen)
+            return openEntryInputStreamFromRaf(raf, baseOffset, sectionSize, entry, block)
+        }
+    }
 
-            when (entry.containerType) {
-                ArchiveContainerType.TAR -> {
-                    val dataPos = baseOffset + entry.localHeaderOffset
-                    val maxAvail = (clampedEnd - dataPos).coerceAtLeast(0L)
-                    val limit = minOf(entry.uncompressedSize, maxAvail)
-                    raf.seek(dataPos)
-                    val bounded = BoundedRafInputStream(raf, limit)
-                    return block(bounded)
+    private fun <T> openEntryInputStreamFromRaf(
+        raf: RandomAccessFile,
+        baseOffset: Long,
+        sectionSize: Long,
+        entry: ZipSectionEntry,
+        block: (InputStream) -> T
+    ): T {
+        val fileLen = raf.length()
+        val clampedEnd = minOf(baseOffset + sectionSize, fileLen)
+
+        when (entry.containerType) {
+            ArchiveContainerType.TAR -> {
+                val dataPos = baseOffset + entry.localHeaderOffset
+                val maxAvail = (clampedEnd - dataPos).coerceAtLeast(0L)
+                val limit = minOf(entry.uncompressedSize, maxAvail)
+                raf.seek(dataPos)
+                val bounded = BoundedRafInputStream(raf, limit)
+                return block(bounded)
+            }
+
+            ArchiveContainerType.GZIP -> {
+                val maxAvail = (clampedEnd - baseOffset).coerceAtLeast(0L)
+                raf.seek(baseOffset)
+                val bounded = BoundedRafInputStream(raf, maxAvail)
+                return GZIPInputStream(bounded, 64 * 1024).use(block)
+            }
+
+            ArchiveContainerType.ZIP -> {
+                val localPos = baseOffset + entry.localHeaderOffset
+                require(localPos + 30L <= clampedEnd) { "Некорректное смещение заголовка файла в ZIP" }
+
+                val localHdr = ByteArray(30)
+                raf.seek(localPos)
+                readFully(raf, localHdr, 30)
+                require(readU32LE(localHdr, 0) == LOCAL_SIGNATURE) {
+                    "Повреждённый локальный заголовок ZIP"
                 }
 
-                ArchiveContainerType.GZIP -> {
-                    val maxAvail = (clampedEnd - baseOffset).coerceAtLeast(0L)
-                    raf.seek(baseOffset)
-                    val bounded = BoundedRafInputStream(raf, maxAvail)
-                    return GZIPInputStream(bounded, 64 * 1024).use(block)
-                }
+                val nameLen = readU16LE(localHdr, 26)
+                val extraLen = readU16LE(localHdr, 28)
+                val dataOffset = localPos + 30L + nameLen.toLong() + extraLen.toLong()
+                val maxAvail = (clampedEnd - dataOffset).coerceAtLeast(0L)
+                val readLimit = minOf(entry.compressedSize, maxAvail)
+                raf.seek(dataOffset)
 
-                ArchiveContainerType.ZIP -> {
-                    val localPos = baseOffset + entry.localHeaderOffset
-                    require(localPos + 30L <= clampedEnd) { "Некорректное смещение заголовка файла в ZIP" }
-
-                    val localHdr = ByteArray(30)
-                    raf.seek(localPos)
-                    readFully(raf, localHdr, 30)
-                    require(readU32LE(localHdr, 0) == LOCAL_SIGNATURE) {
-                        "Повреждённый локальный заголовок ZIP"
-                    }
-
-                    val nameLen = readU16LE(localHdr, 26)
-                    val extraLen = readU16LE(localHdr, 28)
-                    val dataOffset = localPos + 30L + nameLen.toLong() + extraLen.toLong()
-                    val maxAvail = (clampedEnd - dataOffset).coerceAtLeast(0L)
-                    val readLimit = minOf(entry.compressedSize, maxAvail)
-                    raf.seek(dataOffset)
-
-                    val bounded = BoundedRafInputStream(raf, readLimit)
-                    return when (entry.compressionMethod) {
-                        0 -> block(bounded)
-                        8 -> {
-                            val inflater = Inflater(true)
-                            try {
-                                InflaterInputStream(bounded, inflater, 64 * 1024).use(block)
-                            } finally {
-                                inflater.end()
-                            }
+                val bounded = BoundedRafInputStream(raf, readLimit)
+                return when (entry.compressionMethod) {
+                    0 -> block(bounded)
+                    8 -> {
+                        val inflater = Inflater(true)
+                        try {
+                            InflaterInputStream(bounded, inflater, 64 * 1024).use(block)
+                        } finally {
+                            inflater.end()
                         }
-                        else -> error("Метод сжатия ZIP (${entry.compressionMethod}) не поддерживается")
                     }
+                    else -> error("Метод сжатия ZIP (${entry.compressionMethod}) не поддерживается")
                 }
             }
         }

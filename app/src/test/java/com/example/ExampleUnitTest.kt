@@ -499,4 +499,269 @@ class ExampleUnitTest {
         buf[offset + 2] = ((value ushr 16) and 0xFF).toByte()
         buf[offset + 3] = ((value ushr 24) and 0xFF).toByte()
     }
+
+    @Test
+    fun `deepScanFileRange finds exact ZIP size including EOCD comment and skips internal local headers`() {
+        val tmpDir = kotlin.io.path.createTempDirectory("deep_zip_eocd_test").toFile()
+        try {
+            val zipBytes = java.io.ByteArrayOutputStream().use { baos ->
+                java.util.zip.ZipOutputStream(baos).use { zos ->
+                    zos.setComment("DESA!")
+                    zos.putNextEntry(java.util.zip.ZipEntry("META-INF/config.ini"))
+                    zos.write("baud=115200\n".toByteArray())
+                    zos.closeEntry()
+                    zos.putNextEntry(java.util.zip.ZipEntry("update.sh"))
+                    zos.write("echo test\n".toByteArray())
+                    zos.closeEntry()
+                }
+                baos.toByteArray()
+            }
+
+            val prefixLen = 128
+            val trailingOffset = prefixLen + zipBytes.size + 64
+            val container = ByteArray(trailingOffset + 256)
+            zipBytes.copyInto(container, prefixLen)
+            byteArrayOf(0xD0.toByte(), 0x0D, 0xFE.toByte(), 0xED.toByte()).copyInto(container, trailingOffset)
+
+            val binFile = java.io.File(tmpDir, "fw_with_zip.bin").apply { writeBytes(container) }
+            val hits = com.example.fwtool.FirmwareEngine.deepScanFileRange(
+                file = binFile,
+                scanStart = 0L,
+                scanLength = container.size.toLong(),
+                baseAbsoluteOffset = 0x2000L
+            )
+
+            val zipHits = hits.filter { it.signatureType == "ZIP" || it.signatureType == "APK" }
+            assertEquals(1, zipHits.size)
+            val hit = zipHits[0]
+            assertEquals("ZIP", hit.signatureType)
+            assertEquals(true, hit.isExactSize)
+            assertEquals(zipBytes.size.toLong(), hit.estimatedSize)
+            assertEquals(0x2000L + prefixLen.toLong(), hit.absoluteOffset)
+
+            // Вырезаем фрагмент по exactSize и проверяем строгим инспектором
+            val sliced = java.io.File(tmpDir, "sliced.zip").apply {
+                writeBytes(container.copyOfRange(prefixLen, prefixLen + zipBytes.size))
+            }
+            val (cType, entries) = com.example.fwtool.ZipSectionReader.inspectFragmentArchiveStrict(
+                file = sliced,
+                isGzip = false,
+                suggestedName = hit.suggestedExportFileName
+            )
+            assertEquals(com.example.fwtool.ArchiveContainerType.ZIP, cType)
+            assertEquals(2, entries.size)
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `deepScanFileRange detects APK, parses binary AXML packageName and appLabel, and classifies as APPS`() {
+        val tmpDir = kotlin.io.path.createTempDirectory("deep_apk_test").toFile()
+        try {
+            val axmlBytes = buildSyntheticBinaryAxml(
+                packageName = "com.syu.carlauncher",
+                appLabel = "CarLauncher",
+                versionName = "2.4.1"
+            )
+            val apkBytes = java.io.ByteArrayOutputStream().use { baos ->
+                java.util.zip.ZipOutputStream(baos).use { zos ->
+                    zos.putNextEntry(java.util.zip.ZipEntry("AndroidManifest.xml"))
+                    zos.write(axmlBytes)
+                    zos.closeEntry()
+                    zos.putNextEntry(java.util.zip.ZipEntry("classes.dex"))
+                    zos.write("dex\n035\u0000".toByteArray())
+                    zos.closeEntry()
+                    zos.putNextEntry(java.util.zip.ZipEntry("META-INF/CERT.RSA"))
+                    zos.write(byteArrayOf(0x30, 0x82.toByte(), 0x01, 0x00))
+                    zos.closeEntry()
+                }
+                baos.toByteArray()
+            }
+
+            val container = ByteArray(256 + apkBytes.size + 128)
+            apkBytes.copyInto(container, 256)
+            val binFile = java.io.File(tmpDir, "system_part.bin").apply { writeBytes(container) }
+
+            val hits = com.example.fwtool.FirmwareEngine.deepScanFileRange(
+                file = binFile,
+                scanStart = 0L,
+                scanLength = container.size.toLong(),
+                baseAbsoluteOffset = 0L
+            )
+
+            assertEquals(1, hits.size)
+            val apkHit = hits[0]
+            assertEquals("APK", apkHit.signatureType)
+            assertEquals(true, apkHit.isApk)
+            assertEquals(true, apkHit.isExactSize)
+            assertEquals(apkBytes.size.toLong(), apkHit.estimatedSize)
+            assertEquals("com.syu.carlauncher", apkHit.packageName)
+            assertEquals("CarLauncher", apkHit.appLabel)
+            assertEquals(PartCategory.APPS, apkHit.classification.category)
+            assertEquals(com.example.fwtool.PartRisk.SAFE, apkHit.classification.risk)
+            assertEquals("com.syu.carlauncher.apk", apkHit.suggestedExportFileName)
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `deepScanFileRange validates GZIP and strict inspector rejects truncated ZIP fragment`() {
+        val tmpDir = kotlin.io.path.createTempDirectory("deep_broken_zip_gz_test").toFile()
+        try {
+            val validGzBytes = java.io.ByteArrayOutputStream().use { baos ->
+                java.util.zip.GZIPOutputStream(baos).use { gz ->
+                    gz.write("init_script=true\n".toByteArray())
+                }
+                baos.toByteArray()
+            }
+            val bin = ByteArray(2048)
+            // Ложная сигнатура GZIP в 0x0040 (невалидный deflate)
+            bin[0x40] = 0x1F
+            bin[0x41] = 0x8B.toByte()
+            bin[0x42] = 0x08
+            bin[0x43] = 0xFF.toByte()
+            // Обрезанный ZIP в 0x0200 (PK\x03\x04 без EOCD)
+            bin[0x200] = 0x50
+            bin[0x201] = 0x4B
+            bin[0x202] = 0x03
+            bin[0x203] = 0x04
+            // Валидный GZIP в 0x0400
+            validGzBytes.copyInto(bin, 0x400)
+
+            val binFile = java.io.File(tmpDir, "mixed.bin").apply { writeBytes(bin) }
+            val hits = com.example.fwtool.FirmwareEngine.deepScanFileRange(
+                file = binFile,
+                scanStart = 0L,
+                scanLength = bin.size.toLong(),
+                baseAbsoluteOffset = 0L
+            )
+
+            assertEquals(2, hits.size)
+            assertEquals("ZIP", hits[0].signatureType)
+            assertEquals(0x200L, hits[0].absoluteOffset)
+            assertEquals(false, hits[0].isExactSize)
+            assertEquals("GZIP", hits[1].signatureType)
+            assertEquals(0x400L, hits[1].absoluteOffset)
+
+            // Строгий инспектор должен отклонить обрезанный ZIP нужным сообщением
+            val brokenSlice = java.io.File(tmpDir, "broken.zip").apply {
+                writeBytes(bin.copyOfRange(0x200, 0x400))
+            }
+            val ex = org.junit.Assert.assertThrows(IllegalStateException::class.java) {
+                com.example.fwtool.ZipSectionReader.inspectFragmentArchiveStrict(
+                    file = brokenSlice,
+                    isGzip = false,
+                    suggestedName = "broken.zip"
+                )
+            }
+            assertEquals(com.example.fwtool.ZipSectionReader.BROKEN_ZIP_FRAGMENT_ERROR, ex.message)
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    private fun buildSyntheticBinaryAxml(
+        packageName: String,
+        appLabel: String,
+        versionName: String
+    ): ByteArray {
+        val strings = listOf(
+            "manifest",     // 0
+            "package",      // 1
+            packageName,    // 2
+            "versionName",  // 3
+            versionName,    // 4
+            "application",  // 5
+            "label",        // 6
+            appLabel        // 7
+        )
+        val poolData = java.io.ByteArrayOutputStream()
+        val offsets = IntArray(strings.size)
+        for (i in strings.indices) {
+            offsets[i] = poolData.size()
+            val utf8 = strings[i].toByteArray(java.nio.charset.StandardCharsets.UTF_8)
+            poolData.write(strings[i].length and 0x7F)
+            poolData.write(utf8.size and 0x7F)
+            poolData.write(utf8)
+            poolData.write(0)
+        }
+        while (poolData.size() % 4 != 0) poolData.write(0)
+        val poolBytes = poolData.toByteArray()
+
+        val stringPoolHeaderSize = 28
+        val stringOffsetsSize = strings.size * 4
+        val stringsStartRel = stringPoolHeaderSize + stringOffsetsSize
+        val stringPoolChunkSize = stringsStartRel + poolBytes.size
+        val stringPoolChunk = ByteArray(stringPoolChunkSize)
+        putUInt16LE(stringPoolChunk, 0, 0x0001) // RES_STRING_POOL_TYPE
+        putUInt16LE(stringPoolChunk, 2, stringPoolHeaderSize)
+        putUInt32LE(stringPoolChunk, 4, stringPoolChunkSize.toLong())
+        putUInt32LE(stringPoolChunk, 8, strings.size.toLong())
+        putUInt32LE(stringPoolChunk, 12, 0L)
+        putUInt32LE(stringPoolChunk, 16, 0x0100L) // UTF8_FLAG
+        putUInt32LE(stringPoolChunk, 20, stringsStartRel.toLong())
+        putUInt32LE(stringPoolChunk, 24, 0L)
+        for (i in offsets.indices) {
+            putUInt32LE(stringPoolChunk, stringPoolHeaderSize + i * 4, offsets[i].toLong())
+        }
+        poolBytes.copyInto(stringPoolChunk, stringsStartRel)
+
+        val manifestEl = buildStartElementChunk(
+            tagIdx = 0,
+            attrs = listOf(
+                1 to 2, // package
+                3 to 4  // versionName
+            )
+        )
+        val appEl = buildStartElementChunk(
+            tagIdx = 5,
+            attrs = listOf(
+                6 to 7  // label
+            )
+        )
+
+        val totalSize = 8 + stringPoolChunk.size + manifestEl.size + appEl.size
+        val out = ByteArray(totalSize)
+        putUInt16LE(out, 0, 0x0003) // RES_XML_TYPE
+        putUInt16LE(out, 2, 8)
+        putUInt32LE(out, 4, totalSize.toLong())
+        stringPoolChunk.copyInto(out, 8)
+        manifestEl.copyInto(out, 8 + stringPoolChunk.size)
+        appEl.copyInto(out, 8 + stringPoolChunk.size + manifestEl.size)
+        return out
+    }
+
+    private fun buildStartElementChunk(tagIdx: Int, attrs: List<Pair<Int, Int>>): ByteArray {
+        val chunkSize = 36 + attrs.size * 20
+        val buf = ByteArray(chunkSize)
+        putUInt16LE(buf, 0, 0x0102) // RES_XML_START_ELEMENT_TYPE
+        putUInt16LE(buf, 2, 16)
+        putUInt32LE(buf, 4, chunkSize.toLong())
+        putUInt32LE(buf, 8, 1L)
+        putUInt32LE(buf, 12, 0xFFFFFFFFL)
+        putUInt32LE(buf, 16, 0xFFFFFFFFL)
+        putUInt32LE(buf, 20, tagIdx.toLong())
+        putUInt16LE(buf, 24, 20) // attributeStart
+        putUInt16LE(buf, 26, 20) // attributeSize
+        putUInt16LE(buf, 28, attrs.size)
+        for (i in attrs.indices) {
+            val (nameIdx, valIdx) = attrs[i]
+            val off = 36 + i * 20
+            putUInt32LE(buf, off + 0, 0xFFFFFFFFL)
+            putUInt32LE(buf, off + 4, nameIdx.toLong())
+            putUInt32LE(buf, off + 8, valIdx.toLong())
+            putUInt16LE(buf, off + 12, 8)
+            buf[off + 14] = 0
+            buf[off + 15] = 0x03 // TYPE_STRING
+            putUInt32LE(buf, off + 16, valIdx.toLong())
+        }
+        return buf
+    }
+
+    private fun putUInt16LE(buf: ByteArray, offset: Int, value: Int) {
+        buf[offset] = (value and 0xFF).toByte()
+        buf[offset + 1] = ((value ushr 8) and 0xFF).toByte()
+    }
 }

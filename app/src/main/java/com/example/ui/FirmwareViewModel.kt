@@ -21,6 +21,7 @@ import com.example.fwtool.ZipArchiveHelper
 import com.example.fwtool.ZipEntryInfo
 import com.example.fwtool.ZipInspectionResult
 import com.example.fwtool.ZipSectionEntry
+import com.example.fwtool.ZipSectionReader
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -67,7 +68,8 @@ data class ZipSectionViewerState(
     val part: ManifestPart,
     val stack: List<ArchiveLevel> = emptyList(),
     val isLoading: Boolean = false,
-    val error: String? = null
+    val error: String? = null,
+    val hexFallbackHit: DeepScanHit? = null
 ) {
     val currentLevel: ArchiveLevel? get() = stack.lastOrNull()
     val canGoBack: Boolean get() = stack.size > 1
@@ -91,6 +93,7 @@ data class DeepScanDialogState(
     val hits: List<DeepScanHit> = emptyList(),
     val selectedCategoryFilter: PartCategory? = null,
     val isLoading: Boolean = false,
+    val isActionBusy: Boolean = false,
     val progress: Float? = null,
     val progressMessage: String? = null,
     val error: String? = null
@@ -882,7 +885,9 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
     fun closeZipSectionContents() {
         _uiState.update { it.copy(zipSectionViewer = null, zipEntryViewer = null) }
         viewModelScope.launch(Dispatchers.IO) {
-            FirmwareEngine.clearNestedArchiveCache(getApplication())
+            val app = getApplication<Application>()
+            FirmwareEngine.clearNestedArchiveCache(app)
+            FirmwareEngine.clearDeepScanCache(app)
         }
     }
 
@@ -1132,12 +1137,143 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
 
     fun closeDeepScanDialog() {
         _uiState.update { it.copy(deepScanDialog = null) }
+        viewModelScope.launch(Dispatchers.IO) {
+            FirmwareEngine.clearDeepScanCache(getApplication())
+        }
     }
 
     fun inspectHexFromDeepScan(hit: DeepScanHit) {
         val label = "${hit.signatureType} (0x%08X)".format(Locale.US, hit.absoluteOffset)
-        _uiState.update { it.copy(deepScanDialog = null, selectedTab = ToolTab.OVERVIEW) }
+        _uiState.update {
+            it.copy(
+                zipEntryViewer = null,
+                zipSectionViewer = null,
+                deepScanDialog = null,
+                selectedTab = ToolTab.OVERVIEW
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val app = getApplication<Application>()
+            FirmwareEngine.clearNestedArchiveCache(app)
+            FirmwareEngine.clearDeepScanCache(app)
+        }
         inspectHexAt(hit.absoluteOffset, label)
+    }
+
+    fun openDeepScanHitContents(hit: DeepScanHit) {
+        val dlg = _uiState.value.deepScanDialog ?: return
+        val part = dlg.part
+        _uiState.update {
+            it.copy(
+                zipSectionViewer = ZipSectionViewerState(
+                    part = part,
+                    stack = emptyList(),
+                    isLoading = true,
+                    hexFallbackHit = hit
+                )
+            )
+        }
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    FirmwareEngine.openDeepScanHitArchive(app, part, hit)
+                }
+            }
+            result.onSuccess { (tempFile, containerType, entries) ->
+                val level = ArchiveLevel(
+                    title = hit.classification.friendlyTitle.ifBlank { hit.suggestedExportFileName },
+                    subtitle = "${containerType.name} • 0x%08X (${hit.estimatedSize} Б)".format(
+                        Locale.US,
+                        hit.absoluteOffset
+                    ),
+                    sourceFile = tempFile,
+                    baseOffset = 0L,
+                    sectionSize = tempFile.length(),
+                    containerType = containerType,
+                    entries = entries
+                )
+                _uiState.update { state ->
+                    val current = state.zipSectionViewer ?: return@update state
+                    state.copy(
+                        zipSectionViewer = current.copy(
+                            stack = listOf(level),
+                            isLoading = false,
+                            error = null
+                        )
+                    )
+                }
+            }.onFailure { err ->
+                val brokenMsg = if (err is java.util.zip.ZipException ||
+                    err.message.isNullOrBlank() ||
+                    err.message?.contains("zip", ignoreCase = true) == true
+                ) {
+                    ZipSectionReader.BROKEN_ZIP_FRAGMENT_ERROR
+                } else {
+                    err.message ?: ZipSectionReader.BROKEN_ZIP_FRAGMENT_ERROR
+                }
+                _uiState.update { state ->
+                    val current = state.zipSectionViewer ?: return@update state
+                    state.copy(
+                        zipSectionViewer = current.copy(
+                            stack = emptyList(),
+                            isLoading = false,
+                            error = brokenMsg,
+                            hexFallbackHit = hit
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun exportDeepScanHit(hit: DeepScanHit, outputUri: Uri) {
+        val dlg = _uiState.value.deepScanDialog ?: return
+        val part = dlg.part
+        _uiState.update { state ->
+            state.copy(
+                deepScanDialog = state.deepScanDialog?.copy(
+                    isActionBusy = true,
+                    progress = null,
+                    progressMessage = "Экспорт ${hit.suggestedExportFileName}…"
+                )
+            )
+        }
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    FirmwareEngine.exportDeepScanHitToUri(app, part, hit, outputUri)
+                }
+            }
+            result.onSuccess { bytesWritten ->
+                val msg = "Экспортирован ${hit.suggestedExportFileName} ($bytesWritten байт)"
+                _uiState.update { state ->
+                    state.copy(
+                        deepScanDialog = state.deepScanDialog?.copy(
+                            isActionBusy = false,
+                            progress = null,
+                            progressMessage = null
+                        ),
+                        logText = msg,
+                        snackbarMessage = msg
+                    )
+                }
+            }.onFailure { err ->
+                val msg = "Ошибка экспорта фрагмента: ${err.message}"
+                _uiState.update { state ->
+                    state.copy(
+                        deepScanDialog = state.deepScanDialog?.copy(
+                            isActionBusy = false,
+                            progress = null,
+                            progressMessage = null
+                        ),
+                        logText = msg,
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
     }
 
     fun openPayloadFromZipEntry(entry: ZipSectionEntry) {

@@ -28,6 +28,7 @@ import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lock
@@ -299,6 +300,7 @@ fun ZipSectionContentsDialog(
     state: ZipSectionViewerState,
     onSelectEntry: (ZipSectionEntry) -> Unit,
     onParsePayload: (ZipSectionEntry) -> Unit = {},
+    onOpenFallbackHex: (DeepScanHit) -> Unit = {},
     onNavigateBack: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -345,11 +347,26 @@ fun ZipSectionContentsDialog(
                     }
                 }
                 state.error != null -> {
-                    Text(
-                        text = state.error,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.error
-                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = state.error,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.testTag("zip_section_error_text")
+                        )
+                        state.hexFallbackHit?.let { hit ->
+                            Text(
+                                text = "Смещение: 0x%08X • %s".format(
+                                    Locale.US,
+                                    hit.absoluteOffset,
+                                    formatByteSize(hit.estimatedSize)
+                                ),
+                                fontFamily = JetBrainsMonoFontFamily,
+                                fontSize = 11.5.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
                 }
                 entries.isEmpty() -> {
                     Text(
@@ -480,18 +497,35 @@ fun ZipSectionContentsDialog(
             }
         },
         confirmButton = {
-            if (state.canGoBack) {
-                FilledTonalButton(
-                    onClick = onNavigateBack,
-                    modifier = Modifier.testTag("zip_section_back_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(stringResource(R.string.action_back))
+            val fallbackHit = state.hexFallbackHit
+            when {
+                state.error != null && fallbackHit != null -> {
+                    Button(
+                        onClick = { onOpenFallbackHex(fallbackHit) },
+                        modifier = Modifier.testTag("zip_section_open_hex_fallback_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Code,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(stringResource(R.string.deep_scan_open_in_hex))
+                    }
+                }
+                state.canGoBack -> {
+                    FilledTonalButton(
+                        onClick = onNavigateBack,
+                        modifier = Modifier.testTag("zip_section_back_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(stringResource(R.string.action_back))
+                    }
                 }
             }
         },
@@ -795,6 +829,8 @@ fun DeepScanResultDialog(
     state: DeepScanDialogState,
     isDarkTheme: Boolean,
     onSelectCategoryFilter: (PartCategory?) -> Unit,
+    onInspectHitContents: (DeepScanHit) -> Unit = {},
+    onExportHit: (DeepScanHit) -> Unit = {},
     onInspectHitHex: (DeepScanHit) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -876,6 +912,20 @@ fun DeepScanResultDialog(
                 }
                 else -> {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        if (state.isActionBusy) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = state.progressMessage ?: "Потоковая обработка фрагмента…",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                            }
+                        }
+
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -910,7 +960,7 @@ fun DeepScanResultDialog(
                         LazyColumn(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(max = 320.dp),
+                                .heightIn(max = 360.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             itemsIndexed(
@@ -955,13 +1005,27 @@ fun DeepScanResultDialog(
                                             }
                                         }
 
-                                        Text(
-                                            text = hit.signatureType,
-                                            fontFamily = JetBrainsMonoFontFamily,
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = MaterialTheme.colorScheme.primary
-                                        )
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = if (hit.isApk) {
+                                                MaterialTheme.colorScheme.primaryContainer
+                                            } else {
+                                                MaterialTheme.colorScheme.surfaceContainerHigh
+                                            }
+                                        ) {
+                                            Text(
+                                                text = hit.signatureType,
+                                                fontFamily = JetBrainsMonoFontFamily,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = if (hit.isApk) {
+                                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                                } else {
+                                                    MaterialTheme.colorScheme.primary
+                                                },
+                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                            )
+                                        }
                                     }
 
                                     Text(
@@ -970,6 +1034,23 @@ fun DeepScanResultDialog(
                                         fontWeight = FontWeight.SemiBold,
                                         color = MaterialTheme.colorScheme.onSurface
                                     )
+                                    if (!hit.packageName.isNullOrBlank()) {
+                                        Text(
+                                            text = buildString {
+                                                append(hit.packageName)
+                                                if (!hit.appLabel.isNullOrBlank()) {
+                                                    append(" • ")
+                                                    append(hit.appLabel)
+                                                }
+                                            },
+                                            fontFamily = JetBrainsMonoFontFamily,
+                                            fontSize = 11.sp,
+                                            color = MaterialTheme.colorScheme.secondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.testTag("deep_scan_apk_package_$index")
+                                        )
+                                    }
                                     Text(
                                         text = hit.classification.summary,
                                         style = MaterialTheme.typography.bodySmall,
@@ -980,29 +1061,85 @@ fun DeepScanResultDialog(
 
                                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
+                                    val sizePrefix = if (hit.isExactSize) "" else "~"
+                                    Text(
+                                        text = "+0x%X (abs 0x%08X) • %s%s".format(
+                                            Locale.US,
+                                            hit.relativeOffset,
+                                            hit.absoluteOffset,
+                                            sizePrefix,
+                                            formatByteSize(hit.estimatedSize)
+                                        ),
+                                        fontFamily = JetBrainsMonoFontFamily,
+                                        fontSize = 10.5.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.SpaceBetween
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Text(
-                                            text = "+0x%X (abs 0x%08X) • ~%s".format(
-                                                Locale.US,
-                                                hit.relativeOffset,
-                                                hit.absoluteOffset,
-                                                formatByteSize(hit.estimatedSize)
-                                            ),
-                                            fontFamily = JetBrainsMonoFontFamily,
-                                            fontSize = 10.5.sp,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.weight(1f)
-                                        )
+                                        if (hit.supportsContentsInspection) {
+                                            FilledTonalButton(
+                                                onClick = { onInspectHitContents(hit) },
+                                                enabled = !state.isActionBusy,
+                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                                modifier = Modifier
+                                                    .weight(1.2f)
+                                                    .heightIn(min = 48.dp)
+                                                    .testTag("deep_scan_contents_button_$index")
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.FolderOpen,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(15.dp)
+                                                )
+                                                Spacer(modifier = Modifier.width(4.dp))
+                                                Text(
+                                                    text = stringResource(R.string.deep_scan_contents),
+                                                    fontSize = 11.5.sp,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
+
+                                        OutlinedButton(
+                                            onClick = { onExportHit(hit) },
+                                            enabled = !state.isActionBusy,
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .heightIn(min = 48.dp)
+                                                .testTag("deep_scan_export_button_$index")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Download,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text(
+                                                text = stringResource(R.string.deep_scan_export),
+                                                fontSize = 11.5.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+
                                         TextButton(
                                             onClick = { onInspectHitHex(hit) },
-                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                            modifier = Modifier.testTag("deep_scan_hex_button_$index")
+                                            enabled = !state.isActionBusy,
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                            modifier = Modifier
+                                                .heightIn(min = 48.dp)
+                                                .testTag("deep_scan_hex_button_$index")
                                         ) {
-                                            Text(stringResource(R.string.deep_scan_hex))
+                                            Text(
+                                                text = stringResource(R.string.deep_scan_hex),
+                                                fontSize = 12.sp
+                                            )
                                         }
                                     }
                                 }
@@ -1016,6 +1153,7 @@ fun DeepScanResultDialog(
         dismissButton = {
             TextButton(
                 onClick = onDismiss,
+                enabled = !state.isActionBusy,
                 modifier = Modifier.testTag("deep_scan_close_button")
             ) {
                 Text(stringResource(R.string.action_close))

@@ -72,8 +72,12 @@
     <string name="viewer_export_file">Экспортировать файл</string>
     <string name="viewer_open_nested_archive">Открыть как архив</string>
     <string name="deep_scan_title">Глубокий анализ секции</string>
-    <string name="deep_scan_empty">Встроенные образы (Boot, SquashFS, EXT4, DTB, ELF, ZIP/APK) не обнаружены.</string>
+    <string name="deep_scan_empty">Встроенные образы (Boot, SquashFS, EXT4, DTB, ELF, ZIP/APK, GZIP) не обнаружены.</string>
     <string name="deep_scan_hex">HEX</string>
+    <string name="deep_scan_contents">Содержимое</string>
+    <string name="deep_scan_export">Экспорт</string>
+    <string name="deep_scan_open_in_hex">Открыть в HEX</string>
+    <string name="deep_scan_broken_zip">Фрагмент повреждён или является частью сжатого потока (не самостоятельный ZIP)</string>
     <string name="critical_replace_title">Критичный раздел</string>
     <string name="critical_replace_confirm">Всё равно заменить</string>
 

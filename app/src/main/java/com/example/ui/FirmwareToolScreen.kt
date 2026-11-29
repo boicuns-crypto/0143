@@ -77,6 +77,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.fwtool.DeepScanHit
 import com.example.fwtool.ManifestPart
 import com.example.fwtool.PartRisk
 import com.example.fwtool.PayloadPartition
@@ -108,6 +109,7 @@ fun FirmwareToolScreen(
     var pendingExportPart by remember { mutableStateOf<ManifestPart?>(null) }
     var pendingReplacePart by remember { mutableStateOf<ManifestPart?>(null) }
     var pendingPayloadPartition by remember { mutableStateOf<PayloadPartition?>(null) }
+    var pendingDeepScanExportHit by remember { mutableStateOf<DeepScanHit?>(null) }
     var criticalWarningPart by remember { mutableStateOf<ManifestPart?>(null) }
 
     BackHandler(enabled = state.selectedTab != ToolTab.OVERVIEW) {
@@ -173,6 +175,17 @@ fun FirmwareToolScreen(
         pendingPayloadPartition = null
         if (uri != null && partition != null) {
             viewModel.extractPayloadPartition(partition, uri)
+        }
+    }
+
+    // Экспорт найденного объекта из «Глубокого анализа секции»
+    val exportDeepScanHitLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        val hit = pendingDeepScanExportHit
+        pendingDeepScanExportHit = null
+        if (uri != null && hit != null) {
+            viewModel.exportDeepScanHit(hit, uri)
         }
     }
 
@@ -449,6 +462,7 @@ fun FirmwareToolScreen(
                 state = viewerState,
                 onSelectEntry = viewModel::openZipEntryViewer,
                 onParsePayload = viewModel::openPayloadFromZipEntry,
+                onOpenFallbackHex = viewModel::inspectHexFromDeepScan,
                 onNavigateBack = viewModel::navigateBackInArchive,
                 onDismiss = viewModel::closeZipSectionContents
             )
@@ -482,14 +496,21 @@ fun FirmwareToolScreen(
             )
         }
 
-        state.deepScanDialog?.let { deepScanState ->
-            DeepScanResultDialog(
-                state = deepScanState,
-                isDarkTheme = state.isDarkTheme,
-                onSelectCategoryFilter = viewModel::setDeepScanFilter,
-                onInspectHitHex = viewModel::inspectHexFromDeepScan,
-                onDismiss = viewModel::closeDeepScanDialog
-            )
+        if (state.zipSectionViewer == null && state.zipEntryViewer == null && state.payloadViewer == null) {
+            state.deepScanDialog?.let { deepScanState ->
+                DeepScanResultDialog(
+                    state = deepScanState,
+                    isDarkTheme = state.isDarkTheme,
+                    onSelectCategoryFilter = viewModel::setDeepScanFilter,
+                    onInspectHitContents = viewModel::openDeepScanHitContents,
+                    onExportHit = { hit ->
+                        pendingDeepScanExportHit = hit
+                        exportDeepScanHitLauncher.launch(hit.suggestedExportFileName)
+                    },
+                    onInspectHitHex = viewModel::inspectHexFromDeepScan,
+                    onDismiss = viewModel::closeDeepScanDialog
+                )
+            }
         }
 
         criticalWarningPart?.let { critPart ->
