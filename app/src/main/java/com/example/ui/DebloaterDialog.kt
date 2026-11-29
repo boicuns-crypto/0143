@@ -26,6 +26,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Android
+import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Description
@@ -105,6 +106,9 @@ fun DebloaterDialog(
     onClearSelection: () -> Unit,
     onCopyPackageName: (String) -> Unit,
     onOpenInApkEditor: (DebloatAppItem) -> Unit,
+    disabledAppsCount: Int = 0,
+    onOpenDisabledJournal: () -> Unit = {},
+    onSafeDisableApp: (DebloatAppItem) -> Unit = {},
     onExportTerminalSh: () -> Unit,
     onExportManualGuideTxt: () -> Unit,
     onExportRemovalPathsTxt: () -> Unit,
@@ -181,6 +185,25 @@ fun DebloaterDialog(
                         }
                     },
                     actions = {
+                        TextButton(
+                            onClick = onOpenDisabledJournal,
+                            enabled = !state.isScanning,
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("debloat_disabled_journal_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Block,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "Отключённые ($disabledAppsCount)",
+                                fontSize = 11.5.sp,
+                                maxLines = 1
+                            )
+                        }
                         IconButton(
                             onClick = onDismiss,
                             enabled = !state.isScanning,
@@ -368,7 +391,8 @@ fun DebloaterDialog(
                                             }
                                         },
                                         onCopyPackageName = { onCopyPackageName(app.packageName) },
-                                        onOpenInApkEditor = { onOpenInApkEditor(app) }
+                                        onOpenInApkEditor = { onOpenInApkEditor(app) },
+                                        onSafeDisable = { onSafeDisableApp(app) }
                                     )
                                 }
                                 item { Spacer(modifier = Modifier.size(8.dp)) }
@@ -527,7 +551,8 @@ private fun DebloatAppCard(
     isCriticalLocked: Boolean,
     onToggleCheckbox: () -> Unit,
     onCopyPackageName: () -> Unit,
-    onOpenInApkEditor: () -> Unit
+    onOpenInApkEditor: () -> Unit,
+    onSafeDisable: () -> Unit
 ) {
     val badge = debloatRiskStyle(app.risk, isDarkTheme)
 
@@ -692,6 +717,33 @@ private fun DebloatAppCard(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
+            }
+
+            Button(
+                onClick = onSafeDisable,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                ),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("debloat_safe_disable_$index")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Block,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = stringResource(R.string.safe_disable_button),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
         }
     }

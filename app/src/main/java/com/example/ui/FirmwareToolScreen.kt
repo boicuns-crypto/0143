@@ -345,6 +345,12 @@ fun FirmwareToolScreen(
         if (uri != null) viewModel.exportDebloatRemovalPaths(uri)
     }
 
+    val exportSafeDisableScriptLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/x-shellscript")
+    ) { uri ->
+        if (uri != null) viewModel.exportSafeDisableScriptToUri(uri)
+    }
+
     val copyToClipboard: (String) -> Unit = { text ->
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboard.setPrimaryClip(ClipData.newPlainText("Firmware Bin Tool", text))
@@ -743,6 +749,7 @@ fun FirmwareToolScreen(
                 DebloaterDialog(
                     state = debloaterState,
                     isDarkTheme = state.isDarkTheme,
+                    disabledAppsCount = state.disabledAppRecords.size,
                     onSelectFilter = viewModel::selectDebloatFilter,
                     onToggleAppSelected = viewModel::toggleDebloatAppSelected,
                     onUnlockCriticalApp = viewModel::unlockAndSelectCriticalDebloatApp,
@@ -750,6 +757,8 @@ fun FirmwareToolScreen(
                     onClearSelection = viewModel::clearDebloatSelection,
                     onCopyPackageName = copyToClipboard,
                     onOpenInApkEditor = viewModel::openDebloatAppInApkEditor,
+                    onSafeDisableApp = viewModel::openSafeDisableFromDebloater,
+                    onOpenDisabledJournal = viewModel::openDisabledAppsJournal,
                     onExportTerminalSh = { exportDebloatShLauncher.launch("debloat_terminal_gu.sh") },
                     onExportManualGuideTxt = { exportDebloatManualLauncher.launch("debloat_manual_list.txt") },
                     onExportRemovalPathsTxt = { exportDebloatPathsLauncher.launch("debloat_system_img_paths.txt") },
@@ -812,7 +821,35 @@ fun FirmwareToolScreen(
                     importArscDictLauncher.launch(arrayOf("application/json", "text/*", "*/*"))
                 },
                 onApplyArscTranslations = viewModel::applyArscTranslationsAndSign,
+                onOpenSafeDisable = viewModel::openSafeDisableFromApkEditor,
                 onDismiss = viewModel::closeApkEditor
+            )
+        }
+
+        state.safeDisableDialog?.let { safeDisableState ->
+            SafeDisableDialog(
+                state = safeDisableState,
+                isDarkTheme = state.isDarkTheme,
+                onBackupToWorkspace = viewModel::backupApkInSafeDisableDialog,
+                onOpenSystemDisable = viewModel::openSystemDisableForCurrentApp,
+                onDisableViaShell = viewModel::disableCurrentAppViaShell,
+                onExportScript = {
+                    val pkg = safeDisableState.packageName
+                        .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                        .ifBlank { "app" }
+                    exportSafeDisableScriptLauncher.launch("disable_$pkg.sh")
+                },
+                onDismiss = viewModel::closeSafeDisableDialog
+            )
+        }
+
+        if (state.disabledAppsJournal.isOpen) {
+            DisabledAppsJournalDialog(
+                state = state.disabledAppsJournal,
+                records = state.disabledAppRecords,
+                onReEnableViaShell = viewModel::reEnableDisabledApp,
+                onOpenInAndroidSettings = viewModel::openDisabledAppInAndroid,
+                onDismiss = viewModel::closeDisabledAppsJournal
             )
         }
 

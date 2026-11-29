@@ -35,7 +35,8 @@ data class ApkPassportInfo(
     val fileSize: Long,
     val permissions: List<String>,
     val icon: ImageBitmap?,
-    val signatureStatus: String
+    val signatureStatus: String,
+    val sharedUserId: String? = null
 )
 
 data class ApkResourceEntry(
@@ -352,6 +353,7 @@ object ApkEngine {
         val minSdk = appInfo?.minSdkVersion?.takeIf { it > 0 }
         val targetSdk = appInfo?.targetSdkVersion?.takeIf { it > 0 }
         val permissions = pkgInfo?.requestedPermissions?.toList().orEmpty()
+        val sharedUserId = pkgInfo?.sharedUserId?.takeIf { it.isNotBlank() }
         val sigStatus = inspectApkSignatureStatus(apkFile)
 
         return ApkPassportInfo(
@@ -364,7 +366,8 @@ object ApkEngine {
             fileSize = apkFile.length(),
             permissions = permissions,
             icon = iconBitmap,
-            signatureStatus = sigStatus
+            signatureStatus = sigStatus,
+            sharedUserId = sharedUserId
         )
     }
 

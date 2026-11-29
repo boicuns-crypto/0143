@@ -27,6 +27,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Article
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Android
+import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Code
@@ -123,6 +124,7 @@ fun ApkEditorDialog(
     onExportArscDictionary: () -> Unit = {},
     onImportArscDictionary: () -> Unit = {},
     onApplyArscTranslations: () -> Unit = {},
+    onOpenSafeDisable: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val session = state.session
@@ -370,7 +372,9 @@ fun ApkEditorDialog(
                             when (state.selectedTab) {
                                 ApkEditorTab.INFO -> ApkInfoTabContent(
                                     session = session,
-                                    isModifiedSinceSign = state.isModifiedSinceSign
+                                    isModifiedSinceSign = state.isModifiedSinceSign,
+                                    isBusy = actionBusy,
+                                    onOpenSafeDisable = onOpenSafeDisable
                                 )
                                 ApkEditorTab.RESOURCES -> ApkResourcesTabContent(
                                     resources = session.resourceEntries,
@@ -558,7 +562,9 @@ fun ApkEditorDialog(
 @Composable
 private fun ApkInfoTabContent(
     session: ApkSessionData,
-    isModifiedSinceSign: Boolean
+    isModifiedSinceSign: Boolean,
+    isBusy: Boolean,
+    onOpenSafeDisable: () -> Unit
 ) {
     val p = session.passport
     Column(
@@ -584,6 +590,9 @@ private fun ApkInfoTabContent(
                     color = MaterialTheme.colorScheme.onSurface
                 )
                 PassportRow("Пакет", p.packageName)
+                if (!p.sharedUserId.isNullOrBlank()) {
+                    PassportRow("sharedUserId", p.sharedUserId)
+                }
                 PassportRow(
                     "Версия",
                     if (p.versionCode > 0L) "${p.versionName} (${p.versionCode})" else p.versionName
@@ -599,6 +608,23 @@ private fun ApkInfoTabContent(
                 )
                 PassportRow("Файлов в APK", session.allEntries.size.toString())
             }
+        }
+
+        FilledTonalButton(
+            onClick = onOpenSafeDisable,
+            enabled = !isBusy,
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .testTag("apk_info_safe_disable_button")
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Block,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(stringResource(R.string.safe_disable_button))
         }
 
         Card(

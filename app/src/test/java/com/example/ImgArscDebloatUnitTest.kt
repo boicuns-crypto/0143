@@ -6,8 +6,10 @@ import com.example.fwtool.BootImgEngine
 import com.example.fwtool.DebloatAnalyzer
 import com.example.fwtool.DebloatAppItem
 import com.example.fwtool.DebloatRisk
+import com.example.fwtool.DisabledAppRecord
 import com.example.fwtool.Ext4Engine
 import com.example.fwtool.Ext4Entry
+import com.example.fwtool.SafeDisableEngine
 import com.example.fwtool.ZipSectionReader
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -411,6 +413,60 @@ class ImgArscDebloatUnitTest {
 
         val paths = DebloatAnalyzer.buildSystemImgRemovalPaths(selected)
         assertTrue(paths.contains("/system/app/AmapAuto"))
+    }
+
+    // ==================== SafeDisableEngine Tests ====================
+
+    @Test
+    fun safeDisableEngine_blocksCriticalPackagesAndSystemUid_validatesNames_generatesNoAdbScript_andPersistsJournal() {
+        val criticalCases = listOf(
+            "android" to null,
+            "com.android.systemui" to null,
+            "com.android.settings" to null,
+            "com.android.packageinstaller" to null,
+            "com.android.providers.media" to null,
+            "com.vendor.mcu.service" to null,
+            "com.xy.canbus" to null,
+            "com.desay.audio" to null,
+            "com.car.carservice" to null,
+            "com.oem.vehicle" to null,
+            "com.auto.hvac" to null,
+            "com.custom.helper" to "android.uid.system"
+        )
+        criticalCases.forEach { (pkg, uid) ->
+            val assessment = SafeDisableEngine.assessSafety(packageName = pkg, sharedUserId = uid)
+            assertTrue("Expected critical block for $pkg ($uid)", assessment.isCriticalBlocked)
+            assertEquals(DebloatRisk.CRITICAL, assessment.risk)
+            assertEquals(SafeDisableEngine.CRITICAL_BLOCK_MESSAGE, assessment.blockReason)
+        }
+
+        val safeAssessment = SafeDisableEngine.assessSafety(
+            packageName = "com.autonavi.amapauto",
+            sharedUserId = null,
+            fileName = "AmapAuto.apk",
+            fullPath = "/system/app/AmapAuto/AmapAuto.apk"
+        )
+        assertFalse(safeAssessment.isCriticalBlocked)
+        assertEquals(DebloatRisk.SAFE, safeAssessment.risk)
+        assertEquals(null, safeAssessment.blockReason)
+
+        assertTrue(SafeDisableEngine.isValidPackageName("com.autonavi.amapauto"))
+        assertFalse(SafeDisableEngine.isValidPackageName("com.bad;rm -rf /"))
+        assertFalse(SafeDisableEngine.isValidPackageName("Не определён"))
+        assertFalse(SafeDisableEngine.isValidPackageName(""))
+
+        val script = SafeDisableEngine.buildSafeDisableScript("AutoNavi", "com.autonavi.amapauto")
+        assertTrue(script.contains("pm disable-user --user 0 com.autonavi.amapauto"))
+        assertTrue(script.contains("pm enable com.autonavi.amapauto"))
+        assertFalse(script.contains("adb shell"))
+
+        val records = listOf(
+            DisabledAppRecord("com.autonavi.amapauto", "AutoNavi \"Car\"", 1700000000000L),
+            DisabledAppRecord("com.txznet.adapter", "TXZ Voice", 1700000500000L)
+        )
+        val json = SafeDisableEngine.serializeDisabledAppsJson(records)
+        val parsed = SafeDisableEngine.parseDisabledAppsJson(json)
+        assertEquals(records, parsed)
     }
 
     // ==================== Synthetic Test Builders ====================

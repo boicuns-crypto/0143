@@ -11,6 +11,7 @@ import com.example.fwtool.ApkEngine
 import com.example.fwtool.ApkResourceEntry
 import com.example.fwtool.ApkSessionData
 import com.example.fwtool.ApkSigner
+import com.example.fwtool.ApkSourceKind
 import com.example.fwtool.ArchiveContainerType
 import com.example.fwtool.ArscStringItem
 import com.example.fwtool.ArscTranslateEngineMode
@@ -21,6 +22,7 @@ import com.example.fwtool.DebloatAnalyzer
 import com.example.fwtool.DebloatAppItem
 import com.example.fwtool.DebloatRisk
 import com.example.fwtool.DeepScanHit
+import com.example.fwtool.DisabledAppRecord
 import com.example.fwtool.EntryPreviewData
 import com.example.fwtool.Ext4Engine
 import com.example.fwtool.Ext4Entry
@@ -36,6 +38,7 @@ import com.example.fwtool.PayloadManifestInfo
 import com.example.fwtool.PayloadPartition
 import com.example.fwtool.PreBuildSummary
 import com.example.fwtool.RamdiskCpioEntry
+import com.example.fwtool.SafeDisableEngine
 import com.example.fwtool.WrongZipPasswordException
 import com.example.fwtool.ZipArchiveHelper
 import com.example.fwtool.ZipEntryInfo
@@ -217,6 +220,9 @@ data class FirmwareUiState(
     val imgViewer: ImgViewerState? = null,
     val debloater: DebloaterState? = null,
     val apkEditor: ApkEditorState? = null,
+    val safeDisableDialog: SafeDisableDialogState? = null,
+    val disabledAppsJournal: DisabledAppsJournalState = DisabledAppsJournalState(),
+    val disabledAppRecords: List<DisabledAppRecord> = emptyList(),
     val payloadExtractPartitionName: String? = null,
     val payloadExtractProgress: Float? = null,
     val payloadLastResult: PayloadExtractionResult? = null,
@@ -239,6 +245,7 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
 
     init {
         restoreWorkspaceIfPresent()
+        refreshDisabledAppsJournal()
     }
 
     private fun loadSavedArscSettings(): ArscTranslateSettings {
@@ -4314,6 +4321,344 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
 
     fun closeDebloater() {
         _uiState.update { it.copy(debloater = null) }
+    }
+
+    // ==================== Безопасное отключение APK (Без ADB) ====================
+
+    fun refreshDisabledAppsJournal() {
+        val records = SafeDisableEngine.loadDisabledApps(getApplication())
+        _uiState.update { it.copy(disabledAppRecords = records) }
+    }
+
+    fun openSafeDisableFromApkEditor() {
+        val session = _uiState.value.apkEditor?.session ?: return
+        val passport = session.passport
+        val app = getApplication<Application>()
+        val assessment = SafeDisableEngine.assessSafety(
+            packageName = passport.packageName,
+            sharedUserId = passport.sharedUserId,
+            fileName = session.displayName
+        )
+        val isFromImg = session.sourceKind == ApkSourceKind.EXT4_IMAGE_ENTRY
+        val existingBackup = if (isFromImg && SafeDisableEngine.hasWorkspaceBackup(app, passport.packageName)) {
+            SafeDisableEngine.backupFileForPackage(app, passport.packageName).absolutePath
+        } else {
+            null
+        }
+        _uiState.update {
+            it.copy(
+                safeDisableDialog = SafeDisableDialogState(
+                    appName = passport.appName,
+                    packageName = passport.packageName,
+                    sharedUserId = passport.sharedUserId,
+                    assessment = assessment,
+                    isFromImg = isFromImg,
+                    sourceApkFile = session.workingApkFile,
+                    backupSavedPath = existingBackup
+                )
+            )
+        }
+    }
+
+    fun openSafeDisableFromDebloater(appItem: DebloatAppItem) {
+        val deb = _uiState.value.debloater ?: return
+        val app = getApplication<Application>()
+        val assessment = SafeDisableEngine.assessSafety(
+            packageName = appItem.packageName,
+            sharedUserId = appItem.sharedUserId,
+            fileName = appItem.ext4Entry.name,
+            fullPath = appItem.ext4Entry.fullPath
+        )
+        val existingBackup = if (SafeDisableEngine.hasWorkspaceBackup(app, appItem.packageName)) {
+            SafeDisableEngine.backupFileForPackage(app, appItem.packageName).absolutePath
+        } else {
+            null
+        }
+        _uiState.update {
+            it.copy(
+                safeDisableDialog = SafeDisableDialogState(
+                    appName = appItem.appName,
+                    packageName = appItem.packageName,
+                    sharedUserId = appItem.sharedUserId,
+                    assessment = assessment,
+                    isFromImg = true,
+                    ext4Entry = appItem.ext4Entry,
+                    ext4ImgFile = deb.imgFile,
+                    ext4Superblock = deb.superblock,
+                    backupSavedPath = existingBackup
+                )
+            )
+        }
+    }
+
+    fun backupApkInSafeDisableDialog() {
+        val dlg = _uiState.value.safeDisableDialog ?: return
+        if (dlg.isBusy) return
+        _uiState.update { state ->
+            state.copy(
+                safeDisableDialog = state.safeDisableDialog?.copy(
+                    isBusy = true,
+                    busyMessage = "Сохранение копии .apk в workspace/backups/…",
+                    errorMessage = null
+                )
+            )
+        }
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val dest = when {
+                        dlg.ext4Entry != null && dlg.ext4ImgFile != null && dlg.ext4Superblock != null -> {
+                            SafeDisableEngine.backupExt4ApkToWorkspace(
+                                context = app,
+                                imgFile = dlg.ext4ImgFile,
+                                superblock = dlg.ext4Superblock,
+                                ext4Entry = dlg.ext4Entry,
+                                packageName = dlg.packageName
+                            )
+                        }
+                        dlg.sourceApkFile != null -> {
+                            SafeDisableEngine.backupApkFileToWorkspace(
+                                context = app,
+                                sourceApkFile = dlg.sourceApkFile,
+                                packageName = dlg.packageName
+                            )
+                        }
+                        else -> error("Не найден источник APK для бэкапа")
+                    }
+                    dest
+                }
+            }
+            result.onSuccess { dest ->
+                val msg = "[OK] Бэкап сохранён: workspace/backups/${dest.name} (${dest.length() / 1024} КБ)"
+                _uiState.update { state ->
+                    state.copy(
+                        safeDisableDialog = state.safeDisableDialog?.copy(
+                            isBusy = false,
+                            busyMessage = null,
+                            backupSavedPath = "workspace/backups/${dest.name}",
+                            statusMessage = msg,
+                            errorMessage = null
+                        ),
+                        logText = msg,
+                        snackbarMessage = msg
+                    )
+                }
+            }.onFailure { err ->
+                val msg = "Ошибка создания бэкапа: ${err.message}"
+                _uiState.update { state ->
+                    state.copy(
+                        safeDisableDialog = state.safeDisableDialog?.copy(
+                            isBusy = false,
+                            busyMessage = null,
+                            errorMessage = msg
+                        ),
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun openSystemDisableForCurrentApp() {
+        val dlg = _uiState.value.safeDisableDialog ?: return
+        if (dlg.isBusy || dlg.assessment.isCriticalBlocked) return
+        val app = getApplication<Application>()
+
+        if (!SafeDisableEngine.isValidPackageName(dlg.packageName)) {
+            _uiState.update { state ->
+                state.copy(
+                    safeDisableDialog = state.safeDisableDialog?.copy(
+                        errorMessage = "Некорректный packageName: ${dlg.packageName}"
+                    )
+                )
+            }
+            return
+        }
+
+        if (!SafeDisableEngine.isPackageInstalledOnDevice(app, dlg.packageName)) {
+            val hint = SafeDisableEngine.NOT_INSTALLED_ON_DEVICE_MESSAGE
+            _uiState.update { state ->
+                state.copy(
+                    safeDisableDialog = state.safeDisableDialog?.copy(
+                        statusMessage = null,
+                        errorMessage = hint
+                    ),
+                    snackbarMessage = hint
+                )
+            }
+            return
+        }
+
+        runCatching {
+            app.startActivity(SafeDisableEngine.buildAppSettingsIntent(dlg.packageName))
+        }.onSuccess {
+            val msg = "Открыта системная страница приложения ${dlg.packageName}"
+            _uiState.update { state ->
+                state.copy(
+                    safeDisableDialog = state.safeDisableDialog?.copy(
+                        statusMessage = msg,
+                        errorMessage = null
+                    )
+                )
+            }
+        }.onFailure { err ->
+            val msg = "Не удалось открыть настройки приложения: ${err.message}"
+            _uiState.update { state ->
+                state.copy(
+                    safeDisableDialog = state.safeDisableDialog?.copy(errorMessage = msg),
+                    snackbarMessage = msg
+                )
+            }
+        }
+    }
+
+    fun disableCurrentAppViaShell() {
+        val dlg = _uiState.value.safeDisableDialog ?: return
+        if (dlg.isBusy || dlg.assessment.isCriticalBlocked) return
+
+        _uiState.update { state ->
+            state.copy(
+                safeDisableDialog = state.safeDisableDialog?.copy(
+                    isBusy = true,
+                    busyMessage = "Выполнение pm disable-user --user 0 ${dlg.packageName}…",
+                    statusMessage = null,
+                    errorMessage = null
+                )
+            )
+        }
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val res = withContext(Dispatchers.IO) {
+                SafeDisableEngine.disableViaLocalShell(dlg.packageName)
+            }
+            if (res.success) {
+                val updatedRecords = SafeDisableEngine.recordDisabledApp(
+                    context = app,
+                    packageName = dlg.packageName,
+                    appName = dlg.appName
+                )
+                _uiState.update { state ->
+                    state.copy(
+                        disabledAppRecords = updatedRecords,
+                        safeDisableDialog = state.safeDisableDialog?.copy(
+                            isBusy = false,
+                            busyMessage = null,
+                            statusMessage = res.userMessage,
+                            errorMessage = null
+                        ),
+                        logText = "${res.userMessage} (${dlg.packageName})",
+                        snackbarMessage = res.userMessage
+                    )
+                }
+            } else {
+                _uiState.update { state ->
+                    state.copy(
+                        safeDisableDialog = state.safeDisableDialog?.copy(
+                            isBusy = false,
+                            busyMessage = null,
+                            statusMessage = null,
+                            errorMessage = res.userMessage
+                        ),
+                        logText = res.userMessage,
+                        snackbarMessage = res.userMessage
+                    )
+                }
+            }
+        }
+    }
+
+    fun exportSafeDisableScriptToUri(outputUri: Uri) {
+        val dlg = _uiState.value.safeDisableDialog ?: return
+        val script = SafeDisableEngine.buildSafeDisableScript(dlg.appName, dlg.packageName)
+        writeUtf8TextToUri(outputUri, script, "Скрипт отключения и отката (.sh) сохранён")
+        _uiState.update { state ->
+            state.copy(
+                safeDisableDialog = state.safeDisableDialog?.copy(
+                    statusMessage = "[OK] Скрипт отключения и отката сохранён (.sh)",
+                    errorMessage = null
+                )
+            )
+        }
+    }
+
+    fun closeSafeDisableDialog() {
+        _uiState.update { it.copy(safeDisableDialog = null) }
+    }
+
+    fun openDisabledAppsJournal() {
+        refreshDisabledAppsJournal()
+        _uiState.update {
+            it.copy(
+                disabledAppsJournal = DisabledAppsJournalState(isOpen = true)
+            )
+        }
+    }
+
+    fun closeDisabledAppsJournal() {
+        _uiState.update {
+            it.copy(disabledAppsJournal = DisabledAppsJournalState(isOpen = false))
+        }
+    }
+
+    fun reEnableDisabledApp(record: DisabledAppRecord) {
+        if (_uiState.value.disabledAppsJournal.busyPackageName != null) return
+        _uiState.update { state ->
+            state.copy(
+                disabledAppsJournal = state.disabledAppsJournal.copy(
+                    busyPackageName = record.packageName,
+                    statusMessage = null,
+                    errorMessage = null
+                )
+            )
+        }
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val res = withContext(Dispatchers.IO) {
+                SafeDisableEngine.enableViaLocalShell(record.packageName)
+            }
+            if (res.success) {
+                val updated = SafeDisableEngine.removeDisabledApp(app, record.packageName)
+                _uiState.update { state ->
+                    state.copy(
+                        disabledAppRecords = updated,
+                        disabledAppsJournal = state.disabledAppsJournal.copy(
+                            busyPackageName = null,
+                            statusMessage = res.userMessage,
+                            errorMessage = null
+                        ),
+                        logText = res.userMessage,
+                        snackbarMessage = res.userMessage
+                    )
+                }
+            } else {
+                _uiState.update { state ->
+                    state.copy(
+                        disabledAppsJournal = state.disabledAppsJournal.copy(
+                            busyPackageName = null,
+                            statusMessage = null,
+                            errorMessage = res.userMessage
+                        ),
+                        snackbarMessage = res.userMessage
+                    )
+                }
+            }
+        }
+    }
+
+    fun openDisabledAppInAndroid(record: DisabledAppRecord) {
+        val app = getApplication<Application>()
+        runCatching {
+            app.startActivity(SafeDisableEngine.buildAppSettingsIntent(record.packageName))
+        }.onFailure { err ->
+            val msg = "Не удалось открыть настройки Android: ${err.message}"
+            _uiState.update { state ->
+                state.copy(
+                    disabledAppsJournal = state.disabledAppsJournal.copy(errorMessage = msg),
+                    snackbarMessage = msg
+                )
+            }
+        }
     }
 
     fun showMessage(msg: String) {

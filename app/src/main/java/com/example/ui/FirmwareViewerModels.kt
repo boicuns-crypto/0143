@@ -81,3 +81,27 @@ data class ArscTranslatorState(
     val settings: ArscTranslateSettings = ArscTranslateSettings(),
     val error: String? = null
 )
+
+data class SafeDisableDialogState(
+    val appName: String,
+    val packageName: String,
+    val sharedUserId: String? = null,
+    val assessment: com.example.fwtool.SafeDisableSafetyAssessment,
+    val isFromImg: Boolean = false,
+    val sourceApkFile: File? = null,
+    val ext4Entry: Ext4Entry? = null,
+    val ext4ImgFile: File? = null,
+    val ext4Superblock: Ext4Superblock? = null,
+    val backupSavedPath: String? = null,
+    val isBusy: Boolean = false,
+    val busyMessage: String? = null,
+    val statusMessage: String? = null,
+    val errorMessage: String? = null
+)
+
+data class DisabledAppsJournalState(
+    val isOpen: Boolean = false,
+    val busyPackageName: String? = null,
+    val statusMessage: String? = null,
+    val errorMessage: String? = null
+)

@@ -155,4 +155,14 @@
     <string name="debloat_export_sh">Команды для терминала ГУ (.sh)</string>
     <string name="debloat_export_manual">Список для отключения вручную (.txt)</string>
     <string name="debloat_export_paths">Список путей в system.img</string>
+
+    <string name="safe_disable_button">Безопасно отключить</string>
+    <string name="safe_disable_title">Безопасное отключение APK</string>
+    <string name="safe_disable_system_btn">Открыть системное «Отключить» (Без Root)</string>
+    <string name="safe_disable_shell_btn">Отключить через Shell (Локально)</string>
+    <string name="safe_disable_script_btn">Сохранить скрипт отключения и отката (.sh)</string>
+    <string name="safe_disable_backup_btn">Сохранить бэкап в workspace/backups/</string>
+    <string name="disabled_journal_title">Отключённые программы</string>
+    <string name="disabled_journal_enable_btn">Включить обратно</string>
+    <string name="disabled_journal_open_android_btn">Открыть в Android</string>
 </resources>
