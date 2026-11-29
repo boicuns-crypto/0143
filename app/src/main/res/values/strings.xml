@@ -138,6 +138,9 @@
     <string name="arsc_import_dict">Импорт словаря (JSON)</string>
     <string name="arsc_apply_translation">Применить перевод</string>
     <string name="arsc_only_untranslated">Только не переведённые</string>
+    <string name="arsc_only_ui_strings">Только интерфейс (UI)</string>
+    <string name="arsc_stop_translate">Стоп</string>
+    <string name="arsc_placeholder_warning">Проверьте спецсимволы (%s, %d, \\n)</string>
 
     <string name="img_viewer_title">Просмотрщик образа (.img)</string>
     <string name="img_ext4_find_apks">Найти все APK</string>

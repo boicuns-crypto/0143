@@ -1,6 +1,7 @@
 package com.example.ui
 
 import android.app.Application
+import android.content.Context
 import android.net.Uri
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.lifecycle.AndroidViewModel
@@ -12,6 +13,7 @@ import com.example.fwtool.ApkSessionData
 import com.example.fwtool.ApkSigner
 import com.example.fwtool.ArchiveContainerType
 import com.example.fwtool.ArscStringItem
+import com.example.fwtool.ArscTranslateEngineMode
 import com.example.fwtool.ArscTranslateSettings
 import com.example.fwtool.ArscTranslatorEngine
 import com.example.fwtool.BootImgEngine
@@ -41,6 +43,7 @@ import com.example.fwtool.ZipInspectionResult
 import com.example.fwtool.ZipSectionEntry
 import com.example.fwtool.ZipSectionReader
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -50,6 +53,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 enum class ToolTab {
     OVERVIEW,
@@ -227,8 +231,61 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
     private val _uiState = MutableStateFlow(FirmwareUiState())
     val uiState: StateFlow<FirmwareUiState> = _uiState.asStateFlow()
 
+    private val arscPrefs by lazy {
+        getApplication<Application>().getSharedPreferences("arsc_translate_prefs", Context.MODE_PRIVATE)
+    }
+    private var arscTranslateJob: Job? = null
+    private val arscCancelRequested = AtomicBoolean(false)
+
     init {
         restoreWorkspaceIfPresent()
+    }
+
+    private fun loadSavedArscSettings(): ArscTranslateSettings {
+        val mode = ArscTranslateEngineMode.fromId(arscPrefs.getString("engine_mode", null))
+        return ArscTranslateSettings(
+            engineMode = mode,
+            geminiApiKey = arscPrefs.getString("gemini_api_key", "") ?: "",
+            geminiModel = (arscPrefs.getString("gemini_model", "gemini-2.5-flash") ?: "gemini-2.5-flash")
+                .ifBlank { "gemini-2.5-flash" },
+            openAiBaseUrl = (arscPrefs.getString("openai_base_url", "https://api.openai.com/v1")
+                ?: "https://api.openai.com/v1").ifBlank { "https://api.openai.com/v1" },
+            openAiApiKey = arscPrefs.getString("openai_api_key", "") ?: "",
+            openAiModel = (arscPrefs.getString("openai_model", "gpt-4o-mini") ?: "gpt-4o-mini")
+                .ifBlank { "gpt-4o-mini" },
+            customEndpointUrl = arscPrefs.getString("custom_endpoint_url", "") ?: "",
+            apiKey = arscPrefs.getString("custom_api_key", "") ?: "",
+            batchSize = arscPrefs.getInt("batch_size", 50).coerceIn(40, 60)
+        )
+    }
+
+    private fun saveArscSettings(settings: ArscTranslateSettings) {
+        arscPrefs.edit()
+            .putString("engine_mode", settings.engineMode.id)
+            .putString("gemini_api_key", settings.geminiApiKey)
+            .putString("gemini_model", settings.geminiModel)
+            .putString("openai_base_url", settings.openAiBaseUrl)
+            .putString("openai_api_key", settings.openAiApiKey)
+            .putString("openai_model", settings.openAiModel)
+            .putString("custom_endpoint_url", settings.customEndpointUrl)
+            .putString("custom_api_key", settings.apiKey)
+            .putInt("batch_size", settings.batchSize.coerceIn(40, 60))
+            .apply()
+    }
+
+    private fun createApkEditorState(
+        session: ApkSessionData? = null,
+        isLoading: Boolean = false,
+        busyMessage: String? = null,
+        error: String? = null
+    ): ApkEditorState {
+        return ApkEditorState(
+            session = session,
+            isLoading = isLoading,
+            busyMessage = busyMessage,
+            error = error,
+            arscTranslator = ArscTranslatorState(settings = loadSavedArscSettings())
+        )
     }
 
     private fun restoreWorkspaceIfPresent() {
@@ -2033,7 +2090,7 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
     fun openApkFromUri(uri: Uri) {
         _uiState.update {
             it.copy(
-                apkEditor = ApkEditorState(
+                apkEditor = createApkEditorState(
                     isLoading = true,
                     busyMessage = "Потоковое чтение APK и разбор манифеста…"
                 )
@@ -2050,7 +2107,7 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
             result.onSuccess { session ->
                 _uiState.update {
                     it.copy(
-                        apkEditor = ApkEditorState(session = session, isLoading = false),
+                        apkEditor = createApkEditorState(session = session, isLoading = false),
                         logText = "Открыт APK в редакторе: ${session.passport.appName} (${session.passport.packageName})"
                     )
                 }
@@ -2058,10 +2115,7 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                 val msg = "Не удалось открыть APK: ${err.message}"
                 _uiState.update {
                     it.copy(
-                        apkEditor = ApkEditorState(
-                            isLoading = false,
-                            error = msg
-                        ),
+                        apkEditor = createApkEditorState(isLoading = false, error = msg),
                         snackbarMessage = msg
                     )
                 }
@@ -2075,7 +2129,7 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
         _uiState.update {
             it.copy(
                 zipEntryViewer = null,
-                apkEditor = ApkEditorState(
+                apkEditor = createApkEditorState(
                     isLoading = true,
                     busyMessage = "Извлечение ${entry.displayName} во временный кеш…"
                 )
@@ -2098,7 +2152,7 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
             result.onSuccess { session ->
                 _uiState.update {
                     it.copy(
-                        apkEditor = ApkEditorState(session = session, isLoading = false),
+                        apkEditor = createApkEditorState(session = session, isLoading = false),
                         logText = "Открыт APK из секции ${viewer.part.name}: ${session.passport.appName} (${session.passport.packageName})"
                     )
                 }
@@ -2106,7 +2160,7 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                 val msg = "Не удалось открыть APK: ${err.message}"
                 _uiState.update {
                     it.copy(
-                        apkEditor = ApkEditorState(isLoading = false, error = msg),
+                        apkEditor = createApkEditorState(isLoading = false, error = msg),
                         snackbarMessage = msg
                     )
                 }
@@ -2119,7 +2173,7 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
         val part = dlg.part
         _uiState.update {
             it.copy(
-                apkEditor = ApkEditorState(
+                apkEditor = createApkEditorState(
                     isLoading = true,
                     busyMessage = "Потоковое извлечение APK (0x%08X)…".format(Locale.US, hit.absoluteOffset)
                 )
@@ -2135,7 +2189,7 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
             result.onSuccess { session ->
                 _uiState.update {
                     it.copy(
-                        apkEditor = ApkEditorState(session = session, isLoading = false),
+                        apkEditor = createApkEditorState(session = session, isLoading = false),
                         logText = "Открыт APK из глубокого анализа: ${session.passport.appName} (${session.passport.packageName})"
                     )
                 }
@@ -2143,7 +2197,7 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                 val msg = err.message ?: ZipSectionReader.BROKEN_ZIP_FRAGMENT_ERROR
                 _uiState.update {
                     it.copy(
-                        apkEditor = ApkEditorState(isLoading = false, error = msg),
+                        apkEditor = createApkEditorState(isLoading = false, error = msg),
                         snackbarMessage = msg
                     )
                 }
@@ -2782,6 +2836,9 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun closeApkEditor() {
+        arscCancelRequested.set(true)
+        arscTranslateJob?.cancel()
+        arscTranslateJob = null
         _uiState.update { it.copy(apkEditor = null) }
         viewModelScope.launch(Dispatchers.IO) {
             ApkEngine.clearApkEditorCache(getApplication())
@@ -2810,12 +2867,14 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                 }
             }
             result.onSuccess { parsed ->
+                val skipped = parsed.entries.count { it.isTechnical }
                 _uiState.update { state ->
                     val cur = state.apkEditor ?: return@update state
                     state.copy(
                         apkEditor = cur.copy(
                             arscTranslator = cur.arscTranslator.copy(
                                 items = parsed.entries,
+                                skippedTechnicalCount = skipped,
                                 isLoading = false,
                                 error = null
                             )
@@ -2849,11 +2908,28 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun toggleArscOnlyUiStrings(onlyUiStrings: Boolean) {
+        _uiState.update { state ->
+            val cur = state.apkEditor ?: return@update state
+            state.copy(
+                apkEditor = cur.copy(
+                    arscTranslator = cur.arscTranslator.copy(onlyUiStrings = onlyUiStrings)
+                )
+            )
+        }
+    }
+
     fun updateArscTranslation(index: Int, newTranslation: String) {
         _uiState.update { state ->
             val cur = state.apkEditor ?: return@update state
             val updatedItems = cur.arscTranslator.items.map { item ->
-                if (item.index == index) item.copy(translation = newTranslation) else item
+                if (item.index == index) {
+                    val hasWarn = newTranslation.isNotBlank() &&
+                        ArscTranslatorEngine.hasPlaceholderMismatch(item.original, newTranslation)
+                    item.copy(translation = newTranslation, hasPlaceholderWarning = hasWarn)
+                } else {
+                    item
+                }
             }
             state.copy(
                 apkEditor = cur.copy(
@@ -2864,13 +2940,29 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun updateArscSettings(settings: ArscTranslateSettings) {
+        saveArscSettings(settings)
         _uiState.update { state ->
             val cur = state.apkEditor ?: return@update state
             state.copy(
                 apkEditor = cur.copy(
-                    arscTranslator = cur.arscTranslator.copy(settings = settings)
+                    arscTranslator = cur.arscTranslator.copy(settings = settings, error = null)
                 ),
-                snackbarMessage = "Настройки перевода сохранены"
+                snackbarMessage = "Настройки перевода сохранены (${settings.engineMode.label})"
+            )
+        }
+    }
+
+    fun stopAutoTranslateArsc() {
+        arscCancelRequested.set(true)
+        _uiState.update { state ->
+            val cur = state.apkEditor ?: return@update state
+            if (!cur.arscTranslator.isTranslating) return@update state
+            state.copy(
+                apkEditor = cur.copy(
+                    arscTranslator = cur.arscTranslator.copy(
+                        translateProgressMessage = "Остановка после завершения текущего пакета…"
+                    )
+                )
             )
         }
     }
@@ -2880,14 +2972,19 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
         val arsc = editor.arscTranslator
         if (arsc.isTranslating || editor.isMutating || editor.isSigning) return
 
-        val targets = visibleItems
-            .filter { !it.isTechnical && it.original.isNotBlank() && it.translation.isBlank() }
-            .take(150)
+        val targets = visibleItems.filter { item ->
+            (!arsc.onlyUiStrings || !item.isTechnical) &&
+                item.original.isNotBlank() &&
+                item.translation.isBlank()
+        }
 
         if (targets.isEmpty()) {
             showMessage("Нет непереведённых строк в текущем списке")
             return
         }
+
+        val skippedTechnical = arsc.items.count { it.isTechnical }
+        arscCancelRequested.set(false)
 
         _uiState.update { state ->
             val cur = state.apkEditor ?: return@update state
@@ -2896,28 +2993,59 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                     arscTranslator = cur.arscTranslator.copy(
                         isTranslating = true,
                         translateProgress = 0f,
-                        translateProgressMessage = "Автоперевод (0/${targets.size})…",
+                        translatedCountSoFar = 0,
+                        translateTotalTarget = targets.size,
+                        skippedTechnicalCount = skippedTechnical,
+                        translateProgressMessage = "Переведено: 0 / ${targets.size} строк • Пропущено технических: $skippedTechnical",
                         error = null
                     )
                 )
             )
         }
-        viewModelScope.launch {
+
+        arscTranslateJob = viewModelScope.launch {
+            val app = getApplication<Application>()
             val settings = arsc.settings
+            var savedSoFar = 0
+            var warningsSoFar = 0
+
             val result = withContext(Dispatchers.IO) {
                 runCatching {
                     ArscTranslatorEngine.autoTranslateBatch(
                         items = targets,
-                        settings = settings
-                    ) { done, total ->
+                        settings = settings,
+                        context = app,
+                        isCancelled = { arscCancelRequested.get() }
+                    ) { batchMap, batchWarnings, done, total ->
+                        savedSoFar += batchMap.size
+                        warningsSoFar += batchWarnings.size
                         val frac = if (total > 0) done.toFloat() / total.toFloat() else 1f
                         _uiState.update { state ->
                             val cur = state.apkEditor ?: return@update state
+                            val mergedItems = if (batchMap.isEmpty()) {
+                                cur.arscTranslator.items
+                            } else {
+                                cur.arscTranslator.items.map { item ->
+                                    val tr = batchMap[item.index]
+                                    if (tr != null) {
+                                        item.copy(
+                                            translation = tr,
+                                            hasPlaceholderWarning = item.index in batchWarnings
+                                        )
+                                    } else {
+                                        item
+                                    }
+                                }
+                            }
                             state.copy(
                                 apkEditor = cur.copy(
                                     arscTranslator = cur.arscTranslator.copy(
+                                        items = mergedItems,
                                         translateProgress = frac,
-                                        translateProgressMessage = "Автоперевод ($done/$total)…"
+                                        translatedCountSoFar = done,
+                                        translateTotalTarget = total,
+                                        skippedTechnicalCount = skippedTechnical,
+                                        translateProgressMessage = "Переведено: $done / $total строк • Пропущено технических: $skippedTechnical"
                                     )
                                 )
                             )
@@ -2925,28 +3053,38 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                     }
                 }
             }
-            result.onSuccess { translatedMap ->
+
+            val wasCancelled = arscCancelRequested.get()
+            result.onSuccess { batchRes ->
+                val msg = if (wasCancelled) {
+                    "Перевод остановлен. Сохранено строк: $savedSoFar"
+                } else if (batchRes.warnings.isNotEmpty()) {
+                    "Переведено строк: ${batchRes.translations.size} (проверьте спецсимволы: ${batchRes.warnings.size})"
+                } else {
+                    "Переведено строк: ${batchRes.translations.size}"
+                }
                 _uiState.update { state ->
                     val cur = state.apkEditor ?: return@update state
-                    val merged = cur.arscTranslator.items.map { item ->
-                        val tr = translatedMap[item.index]
-                        if (tr != null) item.copy(translation = tr) else item
-                    }
                     state.copy(
                         apkEditor = cur.copy(
                             arscTranslator = cur.arscTranslator.copy(
-                                items = merged,
                                 isTranslating = false,
                                 translateProgress = null,
                                 translateProgressMessage = null,
                                 error = null
                             )
                         ),
-                        snackbarMessage = "Переведено строк: ${translatedMap.size}"
+                        logText = msg,
+                        snackbarMessage = msg
                     )
                 }
             }.onFailure { err ->
-                val msg = "Ошибка автоперевода: ${err.message}"
+                val rawErr = err.message ?: "неизвестная ошибка"
+                val msg = if (savedSoFar > 0) {
+                    "Ошибка автоперевода (сохранено $savedSoFar строк): $rawErr"
+                } else {
+                    "Ошибка автоперевода: $rawErr"
+                }
                 _uiState.update { state ->
                     val cur = state.apkEditor ?: return@update state
                     state.copy(
@@ -2958,6 +3096,7 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                                 error = msg
                             )
                         ),
+                        logText = msg,
                         snackbarMessage = msg
                     )
                 }
@@ -3007,7 +3146,12 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                     val cur = state.apkEditor ?: return@update state
                     val merged = cur.arscTranslator.items.map { item ->
                         val tr = imported[item.index]
-                        if (!tr.isNullOrBlank()) item.copy(translation = tr) else item
+                        if (!tr.isNullOrBlank()) {
+                            val warn = ArscTranslatorEngine.hasPlaceholderMismatch(item.original, tr)
+                            item.copy(translation = tr, hasPlaceholderWarning = warn)
+                        } else {
+                            item
+                        }
                     }
                     state.copy(
                         apkEditor = cur.copy(
@@ -3679,7 +3823,7 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
 
         _uiState.update {
             it.copy(
-                apkEditor = ApkEditorState(
+                apkEditor = createApkEditorState(
                     isLoading = true,
                     busyMessage = "Потоковое извлечение ${entry.name} из EXT4…"
                 )
@@ -3695,7 +3839,7 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
             result.onSuccess { session ->
                 _uiState.update {
                     it.copy(
-                        apkEditor = ApkEditorState(session = session, isLoading = false),
+                        apkEditor = createApkEditorState(session = session, isLoading = false),
                         logText = "Открыт APK из EXT4 (${entry.fullPath}): ${session.passport.appName} (${session.passport.packageName})"
                     )
                 }
@@ -3703,7 +3847,7 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                 val msg = "Не удалось открыть APK из EXT4: ${err.message}"
                 _uiState.update {
                     it.copy(
-                        apkEditor = ApkEditorState(isLoading = false, error = msg),
+                        apkEditor = createApkEditorState(isLoading = false, error = msg),
                         snackbarMessage = msg
                     )
                 }

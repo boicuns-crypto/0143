@@ -238,6 +238,103 @@ class ImgArscDebloatUnitTest {
         }
     }
 
+    @Test
+    fun arscSmartTranslator_filtersTechnicalJunk_repairsAndFlagsPlaceholders_parsesAiAndFallbackJson() {
+        // 1. Smart UI vs technical string classification
+        assertTrue(ArscTranslatorEngine.isTechnicalString("https://api.amap.com/v3"))
+        assertTrue(ArscTranslatorEngine.isTechnicalString("amap.com"))
+        assertTrue(ArscTranslatorEngine.isTechnicalString("/mnt/sdcard/music/track.mp3"))
+        assertTrue(ArscTranslatorEngine.isTechnicalString("/system/priv-app"))
+        assertTrue(ArscTranslatorEngine.isTechnicalString("WIFI_MODE_AP"))
+        assertTrue(ArscTranslatorEngine.isTechnicalString("KEY_1"))
+        assertTrue(ArscTranslatorEngine.isTechnicalString("btnConfirmOk"))
+        assertTrue(ArscTranslatorEngine.isTechnicalString("© 2024 AutoNavi Co., Ltd."))
+        assertTrue(ArscTranslatorEngine.isTechnicalString("Copyright (C) 2024 AOSP"))
+        assertTrue(ArscTranslatorEngine.isTechnicalString("高德软件有限公司"))
+        assertTrue(ArscTranslatorEngine.isTechnicalString("@string/app_name"))
+        assertTrue(ArscTranslatorEngine.isTechnicalString("0xFF00AA"))
+
+        assertFalse(ArscTranslatorEngine.isTechnicalString("地图模式"))
+        assertFalse(ArscTranslatorEngine.isTechnicalString("导航设置"))
+        assertFalse(ArscTranslatorEngine.isTechnicalString("On/Off"))
+        assertFalse(ArscTranslatorEngine.isTechnicalString("Navigation Settings"))
+
+        // 2. Placeholder repair and mismatch warning
+        val (repairedOk, warnOk) = ArscTranslatorEngine.repairPlaceholders(
+            "Connected to %1\$s\\nSpeed: %d",
+            "Подключено к %1\$S\nСкорость: % d"
+        )
+        assertFalse(warnOk)
+        assertEquals("Подключено к %1\$s\\nСкорость: %d", repairedOk)
+
+        val (_, warnMissing) = ArscTranslatorEngine.repairPlaceholders(
+            "Connected to %1\$s (%d)",
+            "Подключено к устройству"
+        )
+        assertTrue(warnMissing)
+
+        // 3. AI batch JSON payload + markdown fence stripping + Gemini/OpenAI response parsing
+        val batchItems = listOf(
+            ArscStringItem(10, "地图模式"),
+            ArscStringItem(11, "Speed: %d km/h")
+        )
+        val batchJson = ArscTranslatorEngine.buildBatchJsonPayload(batchItems)
+        assertTrue(batchJson.contains("\"10\":\"地图模式\""))
+        assertTrue(batchJson.contains("\"11\":\"Speed: %d km/h\""))
+
+        val aiMarkdownResp = """
+            ```json
+            {
+              "10": "Режим карты",
+              "11": "Скорость: %d км/ч"
+            }
+            ```
+        """.trimIndent()
+        val parsedBatch = ArscTranslatorEngine.parseAiBatchJsonResponse(aiMarkdownResp)
+        assertEquals("Режим карты", parsedBatch[10])
+        assertEquals("Скорость: %d км/ч", parsedBatch[11])
+
+        val geminiResp = """{"candidates":[{"content":{"parts":[{"text":"{\"10\":\"Режим карты\"}"}]}}]}"""
+        assertEquals("Режим карты", ArscTranslatorEngine.parseGeminiResponseJson(geminiResp)[10])
+
+        val openAiResp = """{"choices":[{"message":{"content":"```json\n{\"10\":\"Режим карты\"}\n```"}}]}"""
+        assertEquals("Режим карты", ArscTranslatorEngine.parseOpenAiResponseJson(openAiResp)[10])
+
+        assertEquals(
+            "https://api.deepseek.com/v1/chat/completions",
+            ArscTranslatorEngine.resolveOpenAiCompletionsUrl("https://api.deepseek.com")
+        )
+        assertEquals(
+            "https://api.openai.com/v1/chat/completions",
+            ArscTranslatorEngine.resolveOpenAiCompletionsUrl("https://api.openai.com/v1/")
+        )
+
+        // 4. Fallback free endpoint JSON parsers
+        val gtxJson = """[[["Режим карты","地图模式",null,null,1]],null,"zh-CN"]"""
+        assertEquals("Режим карты", ArscTranslatorEngine.parseGoogleGtxResponseJson(gtxJson, "地图模式"))
+
+        val myMemoryJson = """{"responseData":{"translatedText":"Режим карты"}}"""
+        assertEquals("Режим карты", ArscTranslatorEngine.parseMyMemoryResponseJson(myMemoryJson, "地图模式"))
+
+        val lingvaJson = """{"translation":"Режим карты"}"""
+        assertEquals("Режим карты", ArscTranslatorEngine.parseLingvaResponseJson(lingvaJson, "地图模式"))
+
+        // 5. Network error diagnostics
+        val dnsHostErr = ArscTranslatorEngine.classifyNetworkError(
+            java.net.UnknownHostException("Unable to resolve host \"translate.googleapis.com\""),
+            "translate.googleapis.com",
+            hasDeviceInternet = true
+        )
+        assertTrue(dnsHostErr.contains("Unable to resolve host"))
+
+        val offlineErr = ArscTranslatorEngine.classifyNetworkError(
+            java.net.UnknownHostException("translate.googleapis.com"),
+            "translate.googleapis.com",
+            hasDeviceInternet = false
+        )
+        assertTrue(offlineErr.contains("Нет подключения к интернету"))
+    }
+
     // ==================== DebloatAnalyzer Tests ====================
 
     @Test

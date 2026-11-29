@@ -799,8 +799,10 @@ fun FirmwareToolScreen(
                 onCloseFilePreview = viewModel::closeApkFilePreview,
                 onLoadArscStrings = viewModel::loadArscStrings,
                 onToggleArscOnlyUntranslated = viewModel::toggleArscOnlyUntranslated,
+                onToggleArscOnlyUiStrings = viewModel::toggleArscOnlyUiStrings,
                 onUpdateArscTranslation = viewModel::updateArscTranslation,
                 onAutoTranslateArsc = viewModel::autoTranslateArscStrings,
+                onStopAutoTranslateArsc = viewModel::stopAutoTranslateArsc,
                 onUpdateArscSettings = viewModel::updateArscSettings,
                 onExportArscDictionary = {
                     val pkg = apkEditorState.session?.passport?.packageName?.ifBlank { "app" } ?: "app"

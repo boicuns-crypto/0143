@@ -1,22 +1,43 @@
 package com.example.fwtool
 
+import android.Manifest
 import android.content.Context
-import org.json.JSONArray
-import org.json.JSONObject
+import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import androidx.core.content.ContextCompat
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.RandomAccessFile
+import java.net.ConnectException
 import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.URLEncoder
+import java.net.UnknownHostException
 import java.nio.charset.StandardCharsets
 import java.util.Locale
+import javax.net.ssl.SSLException
+
+enum class ArscTranslateEngineMode(val id: String, val label: String) {
+    AI_GEMINI("ai_gemini", "ИИ: Gemini API (Рекомендуется)"),
+    AI_OPENAI("ai_openai", "ИИ: OpenAI / DeepSeek / Свой API"),
+    FALLBACK_FREE("fallback_free", "Резервный без ключа (Google → MyMemory → Lingva)"),
+    CUSTOM_LIBRE("custom_libre", "Свой сервер LibreTranslate");
+
+    companion object {
+        fun fromId(id: String?): ArscTranslateEngineMode {
+            return entries.firstOrNull { it.id == id } ?: FALLBACK_FREE
+        }
+    }
+}
 
 data class ArscStringItem(
     val index: Int,
     val original: String,
     val translation: String = "",
-    val isTechnical: Boolean = false
+    val isTechnical: Boolean = false,
+    val hasPlaceholderWarning: Boolean = false
 ) {
     val hasCyrillic: Boolean
         get() = original.any { it in '\u0400'..'\u04FF' } ||
@@ -27,8 +48,20 @@ data class ArscStringItem(
 }
 
 data class ArscTranslateSettings(
+    val engineMode: ArscTranslateEngineMode = ArscTranslateEngineMode.FALLBACK_FREE,
+    val geminiApiKey: String = "",
+    val geminiModel: String = "gemini-2.5-flash",
+    val openAiBaseUrl: String = "https://api.openai.com/v1",
+    val openAiApiKey: String = "",
+    val openAiModel: String = "gpt-4o-mini",
     val customEndpointUrl: String = "",
-    val apiKey: String = ""
+    val apiKey: String = "",
+    val batchSize: Int = 50
+)
+
+data class ArscBatchResult(
+    val translations: Map<Int, String>,
+    val warnings: Set<Int>
 )
 
 data class ArscParsedPool(
@@ -52,10 +85,17 @@ object ArscTranslatorEngine {
     private const val FLAG_UTF8 = 0x0100
     private const val MAX_ARSC_BYTES = 32 * 1024 * 1024
 
+    private const val CONNECT_TIMEOUT_MS = 15_000
+    private const val READ_TIMEOUT_MS = 30_000
+
+    const val AI_SYSTEM_PROMPT =
+        "Ты переводчик интерфейса автомобильной Android-магнитолы и навигатора. Переведи значения JSON на лаконичный, естественный русский язык для кнопок и меню авто-ГУ (короткие формулировки, чтобы влезали на экран). Строго сохраняй ключи JSON и все спецсимволы (%s, %d, %1\$s, \\n). Верни только валидный JSON."
+
     private val TECH_EXTENSIONS = setOf(
         "png", "webp", "jpg", "jpeg", "gif", "bmp", "svg",
         "xml", "ttf", "otf", "woff", "glsl", "json", "ogg",
-        "mp3", "wav", "aac", "mp4", "so", "dex", "arsc", "bin"
+        "mp3", "wav", "aac", "mp4", "so", "dex", "arsc", "bin",
+        "apk", "jar", "zip", "gz", "db", "txt", "cfg", "conf", "prop", "ini", "sh"
     )
 
     private val TECH_WORDS = setOf(
@@ -66,8 +106,12 @@ object ArscTranslatorEngine {
         "true", "false", "null", "wrap_content", "match_parent", "fill_parent"
     )
 
+    private val DOMAIN_REGEX = Regex(
+        """^[a-z0-9-]+(\.[a-z0-9-]+)*\.(com|net|org|ru|cn|io|dev|app|info|co|me|tv|gov|edu|local)(:\d+)?(/.*)?$"""
+    )
+
     private val PLACEHOLDER_REGEX = Regex(
-        """(%\d+\$[sdfoxegc]|%[sdfoxegc]|%\.\d+f|\\n|\\t|\\r|</?[a-zA-Z][^>]*>)"""
+        """(%\d+\$(?:\.\d+)?[sdfoxegc]|%(?:\.\d+)?[sdfoxegc]|\\n|\\t|\\r|\n|</?[a-zA-Z][^>]*>)"""
     )
 
     fun loadStringsFromApk(apkFile: File): ArscParsedPool {
@@ -311,32 +355,127 @@ object ArscTranslatorEngine {
         val s = raw.trim()
         if (s.isEmpty() || s.length <= 1) return true
         if (s.all { !it.isLetter() }) return true
+
         val lower = s.lowercase(Locale.US)
-        if (lower.startsWith("res/") ||
-            lower.startsWith("http://") ||
+
+        // Resource refs / hex / UUID
+        if (s.startsWith("@") && !s.contains(' ') && s.contains('/')) return true
+        if (s.startsWith("?") && !s.contains(' ')) return true
+        if (lower.startsWith("0x") && !s.contains(' ') && lower.length > 2 &&
+            lower.drop(2).all { it in '0'..'9' || it in 'a'..'f' }
+        ) {
+            return true
+        }
+        if (lower.startsWith("#") && !s.contains(' ') && lower.length in setOf(4, 7, 9) &&
+            lower.drop(1).all { it in '0'..'9' || it in 'a'..'f' }
+        ) {
+            return true
+        }
+
+        // URLs / schemes / domains
+        if (lower.startsWith("http://") ||
             lower.startsWith("https://") ||
+            lower.startsWith("ftp://") ||
+            lower.startsWith("rtsp://") ||
+            lower.startsWith("mailto:") ||
             lower.startsWith("file://") ||
             lower.startsWith("content://") ||
-            lower.startsWith("android.") ||
+            lower.startsWith("android-app://") ||
+            lower.startsWith("market://") ||
+            lower.startsWith("www.")
+        ) {
+            return true
+        }
+        if (!s.contains(' ') && DOMAIN_REGEX.matches(lower)) return true
+
+        // Copyrights & licenses (check before CJK keep-rule so "有限公司" / "版权所有" are skipped)
+        if (s.contains('©') ||
+            lower.contains("copyright") ||
+            lower.contains("all rights reserved") ||
+            lower.contains("apache license") ||
+            lower.contains("mit license") ||
+            lower.contains("gnu general public") ||
+            lower.contains("licensed under") ||
+            s.contains("有限公司") ||
+            s.contains("版权所有") ||
+            lower.endsWith("co., ltd.") ||
+            lower.endsWith("co.,ltd.")
+        ) {
+            return true
+        }
+
+        // File paths & Linux/Android directories
+        if (lower.startsWith("res/") ||
+            lower.startsWith("assets/") ||
+            lower.startsWith("/mnt/") ||
+            lower.startsWith("/system/") ||
+            lower.startsWith("/vendor/") ||
+            lower.startsWith("/sdcard/") ||
+            lower.startsWith("/storage/") ||
+            lower.startsWith("/data/") ||
+            lower.startsWith("/proc/") ||
+            lower.startsWith("/dev/") ||
+            lower.startsWith("/etc/") ||
+            lower.startsWith("~/")
+        ) {
+            return true
+        }
+        if (!s.contains(' ') && s.startsWith("/") && (s.count { it == '/' } >= 2 || s.contains('.'))) {
+            return true
+        }
+        if (!s.contains(' ') && s.count { it == '/' } >= 2) {
+            return true
+        }
+
+        // Package names & class identifiers
+        if (lower.startsWith("android.") ||
             lower.startsWith("androidx.") ||
             lower.startsWith("java.") ||
+            lower.startsWith("javax.") ||
             lower.startsWith("kotlin.") ||
+            lower.startsWith("kotlinx.") ||
             lower.startsWith("com.google.") ||
-            lower.startsWith("com.android.")
+            lower.startsWith("com.android.") ||
+            lower.startsWith("org.apache.") ||
+            lower.startsWith("org.json.")
         ) {
             return true
         }
         if (lower in TECH_WORDS) return true
+
         val ext = lower.substringAfterLast('.', "")
-        if (lower.contains('.') && ext in TECH_EXTENSIONS && !lower.contains(' ')) return true
-        // Package-like dotted identifiers with no spaces (e.g. a.b.c.ClassName)
-        if (!s.contains(' ') && s.count { it == '.' } >= 2 && s.all { it.isLetterOrDigit() || it == '.' || it == '_' || it == '$' }) {
+        if (!s.contains(' ') && lower.contains('.') && ext in TECH_EXTENSIONS) return true
+
+        // Package-like dotted identifiers with no spaces (e.g. com.xyauto.radio or a.b.ClassName)
+        if (!s.contains(' ') &&
+            s.count { it == '.' } >= 2 &&
+            s.all { it.isLetterOrDigit() || it == '.' || it == '_' || it == '$' }
+        ) {
             return true
         }
-        // Pure snake_case resource keys without spaces
+
+        // Pure snake_case keys without spaces
         if (!s.contains(' ') && s.contains('_') && s.all { it.isLowerCase() || it.isDigit() || it == '_' }) {
             return true
         }
+
+        // ALL_CAPS_KEY or constant identifiers with '_' or digits
+        if (!s.contains(' ') &&
+            (s.contains('_') || s.any { it.isDigit() }) &&
+            s.all { it.isUpperCase() || it.isDigit() || it == '_' }
+        ) {
+            return true
+        }
+
+        // camelCase code identifiers (e.g. btnConfirm, tvStatusTitle)
+        if (!s.contains(' ') &&
+            s[0].isLowerCase() &&
+            s.any { it.isUpperCase() } &&
+            s.all { it.isLetterOrDigit() }
+        ) {
+            return true
+        }
+
         return false
     }
 
@@ -565,29 +704,249 @@ object ArscTranslatorEngine {
         }
     }
 
+    fun extractPlaceholders(text: String): List<String> {
+        return PLACEHOLDER_REGEX.findAll(text).map { it.value }.toList()
+    }
+
+    fun hasPlaceholderMismatch(original: String, translation: String): Boolean {
+        if (translation.isBlank()) return false
+        val expected = extractPlaceholders(original)
+        if (expected.isEmpty()) return false
+        val actual = extractPlaceholders(translation)
+        return expected.groupingBy { it }.eachCount() != actual.groupingBy { it }.eachCount()
+    }
+
+    fun repairPlaceholders(original: String, translated: String): Pair<String, Boolean> {
+        var out = translated.trim()
+        if (out.isEmpty()) return out to false
+
+        val expected = extractPlaceholders(original)
+        if (expected.isEmpty()) return out to false
+
+        // Fix accidental spaces inside format tokens: "% s" -> "%s", "%1$ d" -> "%1$d"
+        out = out.replace(Regex("""%(\d+\$)?\s+([sdfoxegc])""")) { m ->
+            "%${m.groupValues[1]}${m.groupValues[2]}"
+        }
+
+        // Fix newline representation mismatches (\n literal vs real newline)
+        val origHasLiteralNl = original.contains("\\n")
+        val origHasRealNl = original.contains("\n")
+        if (origHasLiteralNl && !origHasRealNl && out.contains("\n")) {
+            out = out.replace("\n", "\\n")
+        } else if (origHasRealNl && !origHasLiteralNl && out.contains("\\n")) {
+            out = out.replace("\\n", "\n")
+        }
+
+        // Fix uppercase format specifier case mismatch (%1$S -> %1$s) when original uses lowercase
+        for (token in expected.distinct()) {
+            if (token.startsWith("%")) {
+                val upper = token.uppercase(Locale.US)
+                if (upper != token && !original.contains(upper) && out.contains(upper)) {
+                    out = out.replace(upper, token)
+                }
+            }
+        }
+
+        val mismatch = hasPlaceholderMismatch(original, out)
+        return out to mismatch
+    }
+
+    fun checkDeviceInternetStatus(context: Context?): String? {
+        if (context == null) return null
+        val hasInternetPerm = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.INTERNET
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasInternetPerm) {
+            return "Отсутствует разрешение INTERNET в приложении"
+        }
+        val hasNetStatePerm = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.ACCESS_NETWORK_STATE
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasNetStatePerm) return null
+
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return null
+        val activeNetwork = cm.activeNetwork
+            ?: return "Нет подключения к интернету на устройстве (включите Wi-Fi или мобильную сеть)"
+        val caps = cm.getNetworkCapabilities(activeNetwork)
+            ?: return "Нет активного сетевого соединения"
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+            return "Подключённая сеть не имеет доступа в интернет"
+        }
+        return null
+    }
+
+    fun classifyNetworkError(err: Throwable, host: String, hasDeviceInternet: Boolean = true): String {
+        val chain = generateSequence(err) { it.cause }.toList()
+        val sec = chain.filterIsInstance<SecurityException>().firstOrNull()
+        if (sec != null) {
+            return "Система заблокировала доступ к сети (проверьте разрешения INTERNET / ACCESS_NETWORK_STATE)"
+        }
+        val unknownHost = chain.filterIsInstance<UnknownHostException>().firstOrNull()
+        if (unknownHost != null) {
+            return if (!hasDeviceInternet) {
+                "Нет подключения к интернету (DNS недоступен для $host)"
+            } else {
+                "Не удалось разрешить адрес хоста $host (Unable to resolve host). Возможна блокировка хоста или сбой DNS — выберите другой движок в настройках ⚙️"
+            }
+        }
+        val timeout = chain.filterIsInstance<SocketTimeoutException>().firstOrNull()
+        if (timeout != null) {
+            return "Таймаут ожидания ответа от $host (15–30 сек). Проверьте соединение или выберите другой движок"
+        }
+        val connEx = chain.filterIsInstance<ConnectException>().firstOrNull()
+            ?: chain.filterIsInstance<SSLException>().firstOrNull()
+        if (connEx != null) {
+            return "Ошибка подключения к $host: ${connEx.message ?: "соединение отклонено"}"
+        }
+        return err.message ?: "Ошибка сети при обращении к $host"
+    }
+
     fun autoTranslateBatch(
         items: List<ArscStringItem>,
         settings: ArscTranslateSettings = ArscTranslateSettings(),
-        onProgress: (done: Int, total: Int) -> Unit = { _, _ -> }
-    ): Map<Int, String> {
+        context: Context? = null,
+        isCancelled: () -> Boolean = { false },
+        onBatchCompleted: (
+            batchTranslations: Map<Int, String>,
+            batchWarnings: Set<Int>,
+            done: Int,
+            total: Int
+        ) -> Unit = { _, _, _, _ -> }
+    ): ArscBatchResult {
         val targets = items.filter { !it.isTechnical && it.original.isNotBlank() && it.translation.isBlank() }
-        if (targets.isEmpty()) return emptyMap()
+        if (targets.isEmpty()) return ArscBatchResult(emptyMap(), emptySet())
 
-        val translated = HashMap<Int, String>(targets.size)
+        val offlineMsg = checkDeviceInternetStatus(context)
+        if (offlineMsg != null) {
+            error(offlineMsg)
+        }
+
+        val allTranslations = HashMap<Int, String>(targets.size)
+        val allWarnings = HashSet<Int>()
         val total = targets.size
         var done = 0
 
-        targets.forEach { item ->
-            val (masked, tokens) = maskPlaceholders(item.original)
-            val rawOut = translateSingleText(masked, settings)
-            val restored = restorePlaceholders(rawOut, tokens)
-            if (restored.isNotBlank() && restored != item.original) {
-                translated[item.index] = restored
-            }
-            done++
-            onProgress(done, total)
+        val effectiveMode = when {
+            settings.engineMode == ArscTranslateEngineMode.CUSTOM_LIBRE &&
+                settings.customEndpointUrl.trim().isNotEmpty() -> ArscTranslateEngineMode.CUSTOM_LIBRE
+            settings.engineMode == ArscTranslateEngineMode.AI_GEMINI -> ArscTranslateEngineMode.AI_GEMINI
+            settings.engineMode == ArscTranslateEngineMode.AI_OPENAI -> ArscTranslateEngineMode.AI_OPENAI
+            else -> ArscTranslateEngineMode.FALLBACK_FREE
         }
-        return translated
+
+        when (effectiveMode) {
+            ArscTranslateEngineMode.AI_GEMINI, ArscTranslateEngineMode.AI_OPENAI -> {
+                val batchSize = settings.batchSize.coerceIn(40, 60)
+                val chunks = targets.chunked(batchSize)
+                for (chunk in chunks) {
+                    if (isCancelled()) break
+                    val batchMap = if (effectiveMode == ArscTranslateEngineMode.AI_GEMINI) {
+                        translateBatchViaGemini(chunk, settings)
+                    } else {
+                        translateBatchViaOpenAi(chunk, settings)
+                    }
+                    if (isCancelled()) break
+
+                    val cleanBatch = HashMap<Int, String>(chunk.size)
+                    val batchWarn = HashSet<Int>()
+                    for (item in chunk) {
+                        val rawTr = batchMap[item.index]?.trim().orEmpty()
+                        if (rawTr.isNotEmpty() && rawTr != item.original) {
+                            val (repaired, warn) = repairPlaceholders(item.original, rawTr)
+                            cleanBatch[item.index] = repaired
+                            if (warn) batchWarn.add(item.index)
+                        }
+                    }
+                    allTranslations.putAll(cleanBatch)
+                    allWarnings.addAll(batchWarn)
+                    done += chunk.size
+                    onBatchCompleted(cleanBatch, batchWarn, done, total)
+                }
+            }
+
+            ArscTranslateEngineMode.CUSTOM_LIBRE -> {
+                val customUrl = settings.customEndpointUrl.trim()
+                val customKey = settings.apiKey.trim()
+                val pendingTranslations = HashMap<Int, String>()
+                val pendingWarnings = HashSet<Int>()
+
+                for ((idx, item) in targets.withIndex()) {
+                    if (isCancelled()) break
+                    val (masked, tokens) = maskPlaceholders(item.original)
+                    val rawOut = runWithHostDiagnostic(customUrl) {
+                        translateViaLibreEndpoint(masked, customUrl, customKey)
+                    }
+                    val restored = restorePlaceholders(rawOut, tokens)
+                    val (repaired, warn) = repairPlaceholders(item.original, restored)
+                    if (repaired.isNotBlank() && repaired != item.original) {
+                        pendingTranslations[item.index] = repaired
+                        allTranslations[item.index] = repaired
+                        if (warn) {
+                            pendingWarnings.add(item.index)
+                            allWarnings.add(item.index)
+                        }
+                    }
+                    done++
+                    if (pendingTranslations.size >= 5 || idx == targets.lastIndex || isCancelled()) {
+                        onBatchCompleted(
+                            HashMap(pendingTranslations),
+                            HashSet(pendingWarnings),
+                            done,
+                            total
+                        )
+                        pendingTranslations.clear()
+                        pendingWarnings.clear()
+                    }
+                    if (!isCancelled() && idx < targets.lastIndex) {
+                        Thread.sleep(220L)
+                    }
+                }
+            }
+
+            ArscTranslateEngineMode.FALLBACK_FREE -> {
+                val failedProviders = HashSet<String>()
+                val pendingTranslations = HashMap<Int, String>()
+                val pendingWarnings = HashSet<Int>()
+
+                for ((idx, item) in targets.withIndex()) {
+                    if (isCancelled()) break
+                    val (masked, tokens) = maskPlaceholders(item.original)
+                    val rawOut = translateWithFallbackChain(
+                        text = masked,
+                        originalText = item.original,
+                        failedProviders = failedProviders
+                    )
+                    val restored = restorePlaceholders(rawOut, tokens)
+                    val (repaired, warn) = repairPlaceholders(item.original, restored)
+                    if (repaired.isNotBlank() && repaired != item.original) {
+                        pendingTranslations[item.index] = repaired
+                        allTranslations[item.index] = repaired
+                        if (warn) {
+                            pendingWarnings.add(item.index)
+                            allWarnings.add(item.index)
+                        }
+                    }
+                    done++
+                    if (pendingTranslations.size >= 5 || idx == targets.lastIndex || isCancelled()) {
+                        onBatchCompleted(
+                            HashMap(pendingTranslations),
+                            HashSet(pendingWarnings),
+                            done,
+                            total
+                        )
+                        pendingTranslations.clear()
+                        pendingWarnings.clear()
+                    }
+                    if (!isCancelled() && idx < targets.lastIndex) {
+                        Thread.sleep(280L)
+                    }
+                }
+            }
+        }
+
+        return ArscBatchResult(allTranslations, allWarnings)
     }
 
     fun maskPlaceholders(input: String): Pair<String, List<String>> {
@@ -606,73 +965,368 @@ object ArscTranslatorEngine {
             out = out.replace("[[PH$idx]]", originalToken)
                 .replace("[[ph$idx]]", originalToken)
                 .replace("[[ PH$idx ]]", originalToken)
+                .replace("[PH$idx]", originalToken)
         }
         return out
     }
 
-    private fun translateSingleText(text: String, settings: ArscTranslateSettings): String {
-        val customUrl = settings.customEndpointUrl.trim()
-        return if (customUrl.isNotEmpty()) {
-            translateViaLibreEndpoint(text, customUrl, settings.apiKey.trim())
-        } else {
-            translateViaFreeGoogleEndpoint(text)
+    // ==================== AI Batch Translators (Gemini & OpenAI-compatible) ====================
+
+    fun buildBatchJsonPayload(items: List<ArscStringItem>): String {
+        return buildString {
+            append('{')
+            items.forEachIndexed { idx, item ->
+                if (idx > 0) append(',')
+                append('"').append(item.index).append("\":\"")
+                append(escapeJsonString(item.original))
+                append('"')
+            }
+            append('}')
         }
+    }
+
+    fun stripMarkdownCodeFences(raw: String): String {
+        var trimmed = raw.trim()
+        if (trimmed.startsWith("```")) {
+            trimmed = trimmed.removePrefix("```json")
+                .removePrefix("```JSON")
+                .removePrefix("```")
+                .trim()
+            if (trimmed.endsWith("```")) {
+                trimmed = trimmed.removeSuffix("```").trim()
+            }
+        }
+        val firstBrace = trimmed.indexOf('{')
+        val lastBrace = trimmed.lastIndexOf('}')
+        if (firstBrace >= 0 && lastBrace > firstBrace) {
+            return trimmed.substring(firstBrace, lastBrace + 1)
+        }
+        return trimmed
+    }
+
+    fun parseAiBatchJsonResponse(rawText: String): Map<Int, String> {
+        val clean = stripMarkdownCodeFences(rawText)
+        val parsed = MiniJsonParser(clean).parseValue() as? Map<*, *>
+            ?: error("ИИ вернул не JSON-объект")
+        val out = HashMap<Int, String>(parsed.size)
+        for ((k, v) in parsed) {
+            val idx = (k as? String)?.trim()?.toIntOrNull() ?: continue
+            val text = v as? String ?: continue
+            if (text.isNotBlank()) {
+                out[idx] = text
+            }
+        }
+        return out
+    }
+
+    fun buildGeminiRequestJson(batchJsonText: String): String {
+        val escapedSys = escapeJsonString(AI_SYSTEM_PROMPT)
+        val escapedBatch = escapeJsonString(batchJsonText)
+        return """{"systemInstruction":{"parts":[{"text":"$escapedSys"}]},"contents":[{"role":"user","parts":[{"text":"$escapedBatch"}]}],"generationConfig":{"temperature":0.2,"responseMimeType":"application/json"}}"""
+    }
+
+    fun parseGeminiResponseJson(responseBody: String): Map<Int, String> {
+        val root = MiniJsonParser(responseBody).parseValue() as? Map<*, *>
+            ?: error("Пустой ответ от Gemini API")
+        val errObj = root["error"] as? Map<*, *>
+        if (errObj != null) {
+            val msg = errObj["message"] as? String ?: "Ошибка Gemini API"
+            error(msg)
+        }
+        val candidates = root["candidates"] as? List<*>
+        val first = candidates?.firstOrNull() as? Map<*, *>
+            ?: error("Gemini API не вернул варианты перевода")
+        val content = first["content"] as? Map<*, *>
+        val parts = content?.get("parts") as? List<*>
+        val text = (parts?.firstOrNull() as? Map<*, *>)?.get("text") as? String
+            ?: error("Gemini API вернул пустой текст ответа")
+        return parseAiBatchJsonResponse(text)
+    }
+
+    fun buildOpenAiRequestJson(model: String, batchJsonText: String): String {
+        val escapedModel = escapeJsonString(model.ifBlank { "gpt-4o-mini" })
+        val escapedSys = escapeJsonString(AI_SYSTEM_PROMPT)
+        val escapedBatch = escapeJsonString(batchJsonText)
+        return """{"model":"$escapedModel","temperature":0.2,"messages":[{"role":"system","content":"$escapedSys"},{"role":"user","content":"$escapedBatch"}]}"""
+    }
+
+    fun resolveOpenAiCompletionsUrl(baseUrlRaw: String): String {
+        val clean = baseUrlRaw.trim().trimEnd('/')
+        if (clean.isEmpty()) return "https://api.openai.com/v1/chat/completions"
+        return when {
+            clean.endsWith("/chat/completions", ignoreCase = true) -> clean
+            clean.endsWith("/v1", ignoreCase = true) || clean.endsWith("/v1beta", ignoreCase = true) ->
+                "$clean/chat/completions"
+            else -> "$clean/v1/chat/completions"
+        }
+    }
+
+    fun parseOpenAiResponseJson(responseBody: String): Map<Int, String> {
+        val root = MiniJsonParser(responseBody).parseValue() as? Map<*, *>
+            ?: error("Пустой ответ от OpenAI-совместимого API")
+        val errObj = root["error"] as? Map<*, *>
+        if (errObj != null) {
+            val msg = errObj["message"] as? String ?: "Ошибка OpenAI-совместимого API"
+            error(msg)
+        }
+        val choices = root["choices"] as? List<*>
+        val first = choices?.firstOrNull() as? Map<*, *>
+            ?: error("API не вернул варианты ответа (choices)")
+        val message = first["message"] as? Map<*, *>
+        val content = message?.get("content") as? String
+            ?: error("API вернул пустой ответ (content)")
+        return parseAiBatchJsonResponse(content)
+    }
+
+    private fun translateBatchViaGemini(
+        chunk: List<ArscStringItem>,
+        settings: ArscTranslateSettings
+    ): Map<Int, String> {
+        val apiKey = settings.geminiApiKey.trim()
+        require(apiKey.isNotEmpty()) {
+            "Не указан API-ключ Gemini. Откройте настройки ⚙️ или выберите «Резервный без ключа»."
+        }
+        val model = settings.geminiModel.trim().ifEmpty { "gemini-2.5-flash" }
+        val urlStr =
+            "https://generativelanguage.googleapis.com/v1beta/models/${URLEncoder.encode(model, "UTF-8")}:generateContent?key=${URLEncoder.encode(apiKey, "UTF-8")}"
+        val payload = buildGeminiRequestJson(buildBatchJsonPayload(chunk))
+        return runWithHostDiagnostic(urlStr) {
+            val body = postJson(urlStr, payload, bearerToken = null, providerLabel = "Gemini API")
+            parseGeminiResponseJson(body)
+        }
+    }
+
+    private fun translateBatchViaOpenAi(
+        chunk: List<ArscStringItem>,
+        settings: ArscTranslateSettings
+    ): Map<Int, String> {
+        val apiKey = settings.openAiApiKey.trim()
+        val baseUrl = settings.openAiBaseUrl.trim().ifEmpty { "https://api.openai.com/v1" }
+        if (apiKey.isEmpty() && !baseUrl.contains("localhost") && !baseUrl.contains("127.0.0.1")) {
+            error("Не указан API-ключ для OpenAI/DeepSeek. Откройте настройки ⚙️ или выберите «Резервный без ключа».")
+        }
+        val model = settings.openAiModel.trim().ifEmpty { "gpt-4o-mini" }
+        val urlStr = resolveOpenAiCompletionsUrl(baseUrl)
+        val payload = buildOpenAiRequestJson(model, buildBatchJsonPayload(chunk))
+        return runWithHostDiagnostic(urlStr) {
+            val body = postJson(
+                urlStr = urlStr,
+                payload = payload,
+                bearerToken = apiKey.ifEmpty { null },
+                providerLabel = "OpenAI API"
+            )
+            parseOpenAiResponseJson(body)
+        }
+    }
+
+    // ==================== Fallback Free Chain (Google -> MyMemory -> Lingva) ====================
+
+    private fun translateWithFallbackChain(
+        text: String,
+        originalText: String,
+        failedProviders: MutableSet<String>
+    ): String {
+        val providers = listOf("google_gtx", "mymemory", "lingva_ml", "lingva_garuda")
+        var lastError: Throwable? = null
+        var lastHost = "translate.googleapis.com"
+
+        for (provider in providers) {
+            if (provider in failedProviders) continue
+            try {
+                return when (provider) {
+                    "google_gtx" -> {
+                        lastHost = "translate.googleapis.com"
+                        translateViaFreeGoogleEndpoint(text)
+                    }
+                    "mymemory" -> {
+                        lastHost = "api.mymemory.translated.net"
+                        translateViaMyMemoryEndpoint(text, originalText)
+                    }
+                    "lingva_ml" -> {
+                        lastHost = "lingva.ml"
+                        translateViaLingvaEndpoint("https://lingva.ml", text)
+                    }
+                    else -> {
+                        lastHost = "lingva.garudalinux.org"
+                        translateViaLingvaEndpoint("https://lingva.garudalinux.org", text)
+                    }
+                }
+            } catch (err: Throwable) {
+                failedProviders.add(provider)
+                lastError = err
+            }
+        }
+
+        if (lastError != null) {
+            error(classifyNetworkError(lastError, lastHost))
+        }
+        error("Все бесплатные серверы перевода недоступны. Укажите ключ Gemini/OpenAI в настройках ⚙️")
+    }
+
+    fun parseGoogleGtxResponseJson(body: String, fallback: String): String {
+        val outer = MiniJsonParser(body).parseValue() as? List<*> ?: return fallback
+        val sentences = outer.firstOrNull() as? List<*> ?: return fallback
+        val sb = StringBuilder()
+        for (el in sentences) {
+            val segList = el as? List<*> ?: continue
+            val seg = segList.firstOrNull() as? String ?: continue
+            sb.append(seg)
+        }
+        return sb.toString().ifBlank { fallback }
+    }
+
+    fun parseMyMemoryResponseJson(body: String, fallback: String): String {
+        val root = MiniJsonParser(body).parseValue() as? Map<*, *> ?: return fallback
+        val respData = root["responseData"] as? Map<*, *> ?: return fallback
+        val translated = (respData["translatedText"] as? String)?.trim().orEmpty()
+        if (translated.isEmpty() || translated.startsWith("INVALID LANGUAGE PAIR", ignoreCase = true)) {
+            error(translated.ifEmpty { "MyMemory вернул пустой ответ" })
+        }
+        return translated
+    }
+
+    fun parseLingvaResponseJson(body: String, fallback: String): String {
+        val root = MiniJsonParser(body).parseValue() as? Map<*, *> ?: return fallback
+        val translated = (root["translation"] as? String)?.trim().orEmpty()
+        return translated.ifBlank { fallback }
     }
 
     private fun translateViaFreeGoogleEndpoint(text: String): String {
         val encoded = URLEncoder.encode(text, "UTF-8")
         val urlStr = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=ru&dt=t&q=$encoded"
+        val body = getText(urlStr, "Google Translate")
+        return parseGoogleGtxResponseJson(body, text)
+    }
+
+    private fun translateViaMyMemoryEndpoint(text: String, originalText: String): String {
+        val sourceLang = detectMyMemorySourceLang(originalText)
+        val encoded = URLEncoder.encode(text.take(450), "UTF-8")
+        val langPair = URLEncoder.encode("$sourceLang|ru", "UTF-8")
+        val urlStr = "https://api.mymemory.translated.net/get?q=$encoded&langpair=$langPair"
+        val body = getText(urlStr, "MyMemory")
+        return parseMyMemoryResponseJson(body, text)
+    }
+
+    private fun translateViaLingvaEndpoint(baseUrl: String, text: String): String {
+        val encoded = URLEncoder.encode(text, "UTF-8").replace("+", "%20")
+        val urlStr = "$baseUrl/api/v1/auto/ru/$encoded"
+        val body = getText(urlStr, "Lingva")
+        return parseLingvaResponseJson(body, text)
+    }
+
+    private fun translateViaLibreEndpoint(text: String, endpointUrl: String, apiKey: String): String {
+        val payload = buildString {
+            append('{')
+            append("\"q\":\"").append(escapeJsonString(text)).append("\",")
+            append("\"source\":\"auto\",")
+            append("\"target\":\"ru\",")
+            append("\"format\":\"text\"")
+            if (apiKey.isNotEmpty()) {
+                append(",\"api_key\":\"").append(escapeJsonString(apiKey)).append('"')
+            }
+            append('}')
+        }
+        val body = postJson(endpointUrl, payload, bearerToken = null, providerLabel = "LibreTranslate")
+        val root = MiniJsonParser(body).parseValue() as? Map<*, *>
+        val translated = (root?.get("translatedText") as? String)?.trim().orEmpty()
+        return translated.ifBlank { text }
+    }
+
+    private fun detectMyMemorySourceLang(text: String): String {
+        val hasCjk = text.any { ch ->
+            ch in '\u4E00'..'\u9FFF' || ch in '\u3400'..'\u4DBF'
+        }
+        val hasJapanese = text.any { ch -> ch in '\u3040'..'\u30FF' }
+        val hasKorean = text.any { ch -> ch in '\uAC00'..'\uD7AF' }
+        return when {
+            hasJapanese -> "ja"
+            hasKorean -> "ko"
+            hasCjk -> "zh-CN"
+            else -> "en"
+        }
+    }
+
+    private fun getText(urlStr: String, providerLabel: String): String {
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
-            connectTimeout = 10_000
-            readTimeout = 12_000
-            setRequestProperty("User-Agent", "Mozilla/5.0")
+            connectTimeout = CONNECT_TIMEOUT_MS
+            readTimeout = READ_TIMEOUT_MS
+            setRequestProperty("User-Agent", "Mozilla/5.0 (Android)")
+            setRequestProperty("Accept", "application/json, text/plain, */*")
         }
         try {
             val code = conn.responseCode
             if (code !in 200..299) {
-                error("HTTP $code от сервиса перевода")
+                val errBody = runCatching {
+                    conn.errorStream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }
+                }.getOrNull().orEmpty()
+                error(formatHttpError(providerLabel, code, errBody))
             }
-            val body = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
-            val outer = JSONArray(body)
-            val sentences = outer.optJSONArray(0) ?: return text
-            val sb = StringBuilder()
-            for (i in 0 until sentences.length()) {
-                val seg = sentences.optJSONArray(i)?.optString(0).orEmpty()
-                sb.append(seg)
-            }
-            return sb.toString().ifBlank { text }
+            return conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
         } finally {
             conn.disconnect()
         }
     }
 
-    private fun translateViaLibreEndpoint(text: String, endpointUrl: String, apiKey: String): String {
-        val conn = (URL(endpointUrl).openConnection() as HttpURLConnection).apply {
+    private fun postJson(
+        urlStr: String,
+        payload: String,
+        bearerToken: String?,
+        providerLabel: String
+    ): String {
+        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             doOutput = true
-            connectTimeout = 10_000
-            readTimeout = 15_000
+            connectTimeout = CONNECT_TIMEOUT_MS
+            readTimeout = READ_TIMEOUT_MS
             setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+            setRequestProperty("Accept", "application/json")
+            if (!bearerToken.isNullOrBlank()) {
+                setRequestProperty("Authorization", "Bearer $bearerToken")
+            }
         }
         try {
-            val payload = JSONObject().apply {
-                put("q", text)
-                put("source", "auto")
-                put("target", "ru")
-                put("format", "text")
-                if (apiKey.isNotEmpty()) put("api_key", apiKey)
-            }.toString()
             conn.outputStream.use { it.write(payload.toByteArray(StandardCharsets.UTF_8)) }
             val code = conn.responseCode
             if (code !in 200..299) {
-                error("HTTP $code от сервера перевода")
+                val errBody = runCatching {
+                    conn.errorStream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }
+                }.getOrNull().orEmpty()
+                error(formatHttpError(providerLabel, code, errBody))
             }
-            val body = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
-            val json = JSONObject(body)
-            return json.optString("translatedText", text).ifBlank { text }
+            return conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
         } finally {
             conn.disconnect()
+        }
+    }
+
+    private fun formatHttpError(providerLabel: String, code: Int, errBody: String): String {
+        val apiMsg = runCatching {
+            val parsed = MiniJsonParser(errBody).parseValue() as? Map<*, *>
+            val errMap = parsed?.get("error") as? Map<*, *>
+            (errMap?.get("message") as? String) ?: (parsed?.get("message") as? String)
+        }.getOrNull()?.take(180).orEmpty()
+
+        val hint = when (code) {
+            401, 403 -> "неверный API-ключ или доступ запрещён"
+            429 -> "превышен лимит запросов (rate limit)"
+            404 -> "неверная модель или URL endpoint"
+            in 500..599 -> "временный сбой сервера"
+            else -> "ошибка HTTP $code"
+        }
+        return if (apiMsg.isNotBlank()) {
+            "$providerLabel ($code — $hint): $apiMsg"
+        } else {
+            "$providerLabel: $hint (HTTP $code)"
+        }
+    }
+
+    private inline fun <T> runWithHostDiagnostic(urlStr: String, block: () -> T): T {
+        val host = runCatching { URL(urlStr).host }.getOrDefault(urlStr)
+        return try {
+            block()
+        } catch (err: Throwable) {
+            error(classifyNetworkError(err, host))
         }
     }
 

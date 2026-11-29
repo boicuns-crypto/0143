@@ -70,10 +70,14 @@ data class DebloaterState(
 data class ArscTranslatorState(
     val items: List<ArscStringItem> = emptyList(),
     val onlyUntranslated: Boolean = true,
+    val onlyUiStrings: Boolean = true,
     val isLoading: Boolean = false,
     val isTranslating: Boolean = false,
     val translateProgress: Float? = null,
     val translateProgressMessage: String? = null,
+    val translatedCountSoFar: Int = 0,
+    val translateTotalTarget: Int = 0,
+    val skippedTechnicalCount: Int = 0,
     val settings: ArscTranslateSettings = ArscTranslateSettings(),
     val error: String? = null
 )
