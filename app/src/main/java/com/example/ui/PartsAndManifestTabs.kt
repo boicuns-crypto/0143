@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Android
 import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -30,6 +31,7 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.PowerSettingsNew
+import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Storage
@@ -37,6 +39,7 @@ import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
@@ -168,21 +171,58 @@ internal fun riskStyle(risk: PartRisk, darkTheme: Boolean): RiskBadgeStyle =
 fun PartsTab(
     state: FirmwareUiState,
     onUnpackClick: () -> Unit,
+    onOpenApkClick: () -> Unit = {},
     onSelectCategoryFilter: (PartCategory?) -> Unit,
     onInspectZipSection: (ManifestPart) -> Unit,
     onDeepScanSection: (ManifestPart) -> Unit,
     onExportPart: (ManifestPart) -> Unit,
     onReplacePart: (ManifestPart) -> Unit,
+    onRevertPart: (ManifestPart) -> Unit = {},
     onExtractPayloadPartition: (PayloadPartition) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     if (!state.hasOriginal) {
-        PlaceholderPane(
-            icon = Icons.Rounded.FolderZip,
-            title = "Нет загруженного образа",
-            subtitle = "Сначала выполните шаг 1 — откройте .bin файл или .zip архив прошивки.",
+        Box(
             modifier = modifier
-        )
+                .fillMaxSize()
+                .padding(24.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.FolderZip,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(40.dp)
+                )
+                Text(
+                    text = "Нет загруженного образа",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = "Сначала выполните шаг 1 — откройте .bin/.zip прошивки, либо откройте отдельный .apk в редакторе.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                FilledTonalButton(
+                    onClick = onOpenApkClick,
+                    enabled = !state.isBusy,
+                    modifier = Modifier.testTag("parts_empty_open_apk_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Android,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(stringResource(R.string.open_apk_button))
+                }
+            }
+        }
         return
     }
 
@@ -228,21 +268,45 @@ fun PartsTab(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text(
-                    text = stringResource(R.string.parts_title),
-                    style = MaterialTheme.typography.titleMedium
-                )
-                FilledTonalButton(
-                    onClick = onUnpackClick,
-                    enabled = !state.isBusy,
-                    modifier = Modifier.testTag("parts_tab_unpack_button")
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Text("Распаковать все")
+                    Text(
+                        text = stringResource(R.string.parts_title),
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = onOpenApkClick,
+                            enabled = !state.isBusy,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                            modifier = Modifier.testTag("parts_tab_open_apk_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Android,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = stringResource(R.string.open_apk_button),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        FilledTonalButton(
+                            onClick = onUnpackClick,
+                            enabled = !state.isBusy,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            modifier = Modifier.testTag("parts_tab_unpack_button")
+                        ) {
+                            Text("Распаковать все")
+                        }
+                    }
                 }
             }
         }
@@ -323,7 +387,8 @@ fun PartsTab(
                     onInspectZip = { onInspectZipSection(part) },
                     onDeepScan = { onDeepScanSection(part) },
                     onExport = { onExportPart(part) },
-                    onReplace = { onReplacePart(part) }
+                    onReplace = { onReplacePart(part) },
+                    onRevert = { onRevertPart(part) }
                 )
             }
         }
@@ -341,16 +406,17 @@ private fun PartItemCard(
     onInspectZip: () -> Unit,
     onDeepScan: () -> Unit,
     onExport: () -> Unit,
-    onReplace: () -> Unit
+    onReplace: () -> Unit,
+    onRevert: () -> Unit
 ) {
     val catStyle = categoryStyle(part.category, isDarkTheme)
     val riskBadge = riskStyle(part.risk, isDarkTheme)
 
     val (statusLabel, badgeBg, badgeFg) = when {
         part.isModified -> Triple(
-            stringResource(R.string.parts_status_modified),
-            MaterialTheme.colorScheme.secondaryContainer,
-            MaterialTheme.colorScheme.onSecondaryContainer
+            stringResource(R.string.parts_status_modified_upper),
+            if (isDarkTheme) Color(0xFFB45309) else Color(0xFFF59E0B),
+            Color.White
         )
         part.isExtracted -> Triple(
             stringResource(R.string.parts_status_extracted),
@@ -439,11 +505,13 @@ private fun PartItemCard(
 
                 Surface(
                     shape = RoundedCornerShape(8.dp),
-                    color = badgeBg
+                    color = badgeBg,
+                    modifier = Modifier.testTag("part_status_badge_$index")
                 ) {
                     Text(
                         text = statusLabel,
                         style = MaterialTheme.typography.labelMedium,
+                        fontWeight = if (part.isModified) FontWeight.Bold else FontWeight.Medium,
                         color = badgeFg,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                     )
@@ -472,31 +540,52 @@ private fun PartItemCard(
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
             // 4. Технические детали мелким шрифтом ниже
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(MaterialTheme.shapes.small)
                     .background(MaterialTheme.colorScheme.surfaceContainer)
                     .padding(horizontal = 10.dp, vertical = 7.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                Text(
-                    text = part.name,
-                    fontFamily = JetBrainsMonoFontFamily,
-                    fontSize = 11.sp,
-                    color = MaterialTheme.colorScheme.primary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = "0x%08X • %s".format(Locale.US, part.offset, formatByteSize(part.size)),
-                    fontFamily = JetBrainsMonoFontFamily,
-                    fontSize = 11.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = part.name,
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "0x%08X • %s".format(Locale.US, part.offset, formatByteSize(part.size)),
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                if (part.isModified) {
+                    val diff = part.sizeDeltaBytes ?: 0L
+                    val diffLabel = when {
+                        diff > 0L -> "+$diff Б (${formatByteSize(part.extractedSize ?: part.size)})"
+                        diff < 0L -> "$diff Б (${formatByteSize(part.extractedSize ?: part.size)})"
+                        else -> stringResource(R.string.parts_size_unchanged)
+                    }
+                    Text(
+                        text = "Изменение размера: $diffLabel",
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (isDarkTheme) Color(0xFFFBBF24) else Color(0xFFB45309),
+                        modifier = Modifier.testTag("part_size_delta_$index")
+                    )
+                }
             }
 
             // Действия с секцией
@@ -587,6 +676,32 @@ private fun PartItemCard(
                         Spacer(modifier = Modifier.width(4.dp))
                         Text(
                             text = stringResource(R.string.parts_replace),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                if (part.isModified) {
+                    OutlinedButton(
+                        onClick = onRevert,
+                        enabled = !isBusy,
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = MaterialTheme.colorScheme.error
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("revert_part_button_$index")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Restore,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = stringResource(R.string.parts_revert),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )

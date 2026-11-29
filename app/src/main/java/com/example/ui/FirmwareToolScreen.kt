@@ -3,6 +3,7 @@ package com.example.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -81,6 +82,7 @@ import com.example.fwtool.DeepScanHit
 import com.example.fwtool.ManifestPart
 import com.example.fwtool.PartRisk
 import com.example.fwtool.PayloadPartition
+import com.example.fwtool.ZipSectionEntry
 
 private data class NavDestination(
     val tab: ToolTab,
@@ -110,6 +112,13 @@ fun FirmwareToolScreen(
     var pendingReplacePart by remember { mutableStateOf<ManifestPart?>(null) }
     var pendingPayloadPartition by remember { mutableStateOf<PayloadPartition?>(null) }
     var pendingDeepScanExportHit by remember { mutableStateOf<DeepScanHit?>(null) }
+    var pendingReplaceZipEntry by remember { mutableStateOf<ZipSectionEntry?>(null) }
+    var pendingZipAddUri by remember { mutableStateOf<Uri?>(null) }
+    var pendingZipAddSuggestedPath by remember { mutableStateOf("") }
+    var pendingReplaceApkEntry by remember { mutableStateOf<ZipSectionEntry?>(null) }
+    var pendingApkAddUri by remember { mutableStateOf<Uri?>(null) }
+    var pendingApkAddSuggestedPath by remember { mutableStateOf("") }
+    var pendingExportApkEntry by remember { mutableStateOf<ZipSectionEntry?>(null) }
     var criticalWarningPart by remember { mutableStateOf<ManifestPart?>(null) }
 
     BackHandler(enabled = state.selectedTab != ToolTab.OVERVIEW) {
@@ -127,6 +136,13 @@ fun FirmwareToolScreen(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) viewModel.openBinary(uri)
+    }
+
+    // Отдельный .apk для редактора APK
+    val openApkLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) viewModel.openApkFromUri(uri)
     }
 
     // 3. Сохранение пересобранного .bin
@@ -164,6 +180,69 @@ fun FirmwareToolScreen(
     ) { uri ->
         if (uri != null) {
             viewModel.exportCurrentZipEntry(uri)
+        }
+    }
+
+    // Замена файла внутри редактируемой ZIP-секции
+    val replaceZipSectionEntryLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        val entry = pendingReplaceZipEntry
+        pendingReplaceZipEntry = null
+        if (uri != null && entry != null) {
+            viewModel.replaceZipSectionEntry(entry, uri)
+        }
+    }
+
+    // Добавление нового файла в редактируемую ZIP-секцию
+    val addFileToZipSectionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            pendingZipAddSuggestedPath = viewModel.resolveDisplayNameForUri(uri)
+            pendingZipAddUri = uri
+        }
+    }
+
+    // Замена ресурса/файла внутри APK
+    val replaceApkEntryLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        val entry = pendingReplaceApkEntry
+        pendingReplaceApkEntry = null
+        if (uri != null && entry != null) {
+            viewModel.replaceApkEntryFromUri(entry, uri)
+        }
+    }
+
+    // Добавление файла внутрь APK
+    val addFileToApkLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            val name = viewModel.resolveDisplayNameForUri(uri)
+            pendingApkAddSuggestedPath = "assets/$name"
+            pendingApkAddUri = uri
+        }
+    }
+
+    // Экспорт ресурса из APK
+    val exportApkEntryLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        val entry = pendingExportApkEntry
+        pendingExportApkEntry = null
+        if (uri != null && entry != null) {
+            viewModel.exportApkEntry(entry, uri)
+        }
+    }
+
+    // Экспорт переподписанного APK
+    val exportSignedApkLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/vnd.android.package-archive")
+    ) { uri ->
+        if (uri != null) {
+            viewModel.exportCurrentApkToUri(uri)
         }
     }
 
@@ -330,12 +409,7 @@ fun FirmwareToolScreen(
                         isBusy = state.isBusy,
                         onOpenBin = { openFileLauncher.launch(arrayOf("*/*")) },
                         onUnpack = viewModel::unpackParts,
-                        onRepack = {
-                            val suggested = state.analysis?.fileName
-                                ?.let { "repacked_$it" }
-                                ?: "repacked_firmware.bin"
-                            saveRepackedLauncher.launch(suggested)
-                        }
+                        onRepack = viewModel::openPreBuildSummary
                     )
 
                     AnimatedVisibility(visible = state.isBusy) {
@@ -407,6 +481,11 @@ fun FirmwareToolScreen(
                             ToolTab.PARTS -> PartsTab(
                                 state = state,
                                 onUnpackClick = viewModel::unpackParts,
+                                onOpenApkClick = {
+                                    openApkLauncher.launch(
+                                        arrayOf("application/vnd.android.package-archive", "*/*")
+                                    )
+                                },
                                 onSelectCategoryFilter = viewModel::selectCategoryFilter,
                                 onInspectZipSection = viewModel::openZipSectionContents,
                                 onDeepScanSection = viewModel::startDeepScanSection,
@@ -422,6 +501,7 @@ fun FirmwareToolScreen(
                                         replacePartLauncher.launch(arrayOf("*/*"))
                                     }
                                 },
+                                onRevertPart = viewModel::revertPart,
                                 onExtractPayloadPartition = { partition ->
                                     pendingPayloadPartition = partition
                                     extractPayloadImgLauncher.launch(partition.imgFileName)
@@ -457,15 +537,24 @@ fun FirmwareToolScreen(
             ZipDialogState.Hidden -> Unit
         }
 
-        state.zipSectionViewer?.let { viewerState ->
-            ZipSectionContentsDialog(
-                state = viewerState,
-                onSelectEntry = viewModel::openZipEntryViewer,
-                onParsePayload = viewModel::openPayloadFromZipEntry,
-                onOpenFallbackHex = viewModel::inspectHexFromDeepScan,
-                onNavigateBack = viewModel::navigateBackInArchive,
-                onDismiss = viewModel::closeZipSectionContents
-            )
+        if (state.apkEditor == null) {
+            state.zipSectionViewer?.let { viewerState ->
+                ZipSectionContentsDialog(
+                    state = viewerState,
+                    onSelectEntry = viewModel::openZipEntryViewer,
+                    onOpenApkEntry = viewModel::openApkFromZipSectionEntry,
+                    onParsePayload = viewModel::openPayloadFromZipEntry,
+                    onAddFile = { addFileToZipSectionLauncher.launch(arrayOf("*/*")) },
+                    onReplaceEntry = { entry ->
+                        pendingReplaceZipEntry = entry
+                        replaceZipSectionEntryLauncher.launch(arrayOf("*/*"))
+                    },
+                    onDeleteEntry = viewModel::deleteZipSectionEntry,
+                    onOpenFallbackHex = viewModel::inspectHexFromDeepScan,
+                    onNavigateBack = viewModel::navigateBackInArchive,
+                    onDismiss = viewModel::closeZipSectionContents
+                )
+            }
         }
 
         state.zipEntryViewer?.let { entryViewerState ->
@@ -473,11 +562,16 @@ fun FirmwareToolScreen(
                 state = entryViewerState,
                 onToggleHexMode = viewModel::setEntryViewerHexMode,
                 onCopyText = copyToClipboard,
+                onStartEditText = viewModel::startEditingZipEntryText,
+                onEditTextChange = viewModel::updateZipEntryEditableText,
+                onSaveEditText = viewModel::saveZipEntryTextToArchive,
+                onCancelEditText = viewModel::cancelEditingZipEntryText,
                 onExportFile = {
                     val suggested = entryViewerState.entry.displayName.ifBlank { "exported_file.bin" }
                     exportZipEntryLauncher.launch(suggested)
                 },
                 onOpenAsArchive = viewModel::openCurrentEntryAsNestedArchive,
+                onOpenApkEditor = { viewModel.openApkFromZipSectionEntry(entryViewerState.entry) },
                 onParsePayload = { viewModel.openPayloadFromZipEntry(entryViewerState.entry) },
                 onDismiss = viewModel::closeZipEntryViewer
             )
@@ -496,13 +590,29 @@ fun FirmwareToolScreen(
             )
         }
 
-        if (state.zipSectionViewer == null && state.zipEntryViewer == null && state.payloadViewer == null) {
+        state.deepScanHexDialog?.let { hexState ->
+            DeepScanHexDialog(
+                state = hexState,
+                onJumpToOverview = {
+                    viewModel.jumpToOverviewHexFromDeepScan(hexState.offset, hexState.title)
+                },
+                onDismiss = viewModel::closeDeepScanHexDialog
+            )
+        }
+
+        if (state.zipSectionViewer == null &&
+            state.zipEntryViewer == null &&
+            state.payloadViewer == null &&
+            state.deepScanHexDialog == null &&
+            state.apkEditor == null
+        ) {
             state.deepScanDialog?.let { deepScanState ->
                 DeepScanResultDialog(
                     state = deepScanState,
                     isDarkTheme = state.isDarkTheme,
                     onSelectCategoryFilter = viewModel::setDeepScanFilter,
                     onInspectHitContents = viewModel::openDeepScanHitContents,
+                    onOpenApkHit = viewModel::openApkFromDeepScanHit,
                     onExportHit = { hit ->
                         pendingDeepScanExportHit = hit
                         exportDeepScanHitLauncher.launch(hit.suggestedExportFileName)
@@ -511,6 +621,86 @@ fun FirmwareToolScreen(
                     onDismiss = viewModel::closeDeepScanDialog
                 )
             }
+        }
+
+        state.apkEditor?.let { apkEditorState ->
+            ApkEditorDialog(
+                state = apkEditorState,
+                isDarkTheme = state.isDarkTheme,
+                onSelectTab = viewModel::selectApkEditorTab,
+                onOpenResourceImage = viewModel::openApkResourceImage,
+                onOpenEntryFile = viewModel::openApkEntryFilePreview,
+                onReplaceEntry = { entry, isImage ->
+                    pendingReplaceApkEntry = entry
+                    replaceApkEntryLauncher.launch(
+                        if (isImage) arrayOf("image/*", "*/*") else arrayOf("*/*")
+                    )
+                },
+                onAddFile = { addFileToApkLauncher.launch(arrayOf("*/*")) },
+                onDeleteEntry = viewModel::deleteApkEntry,
+                onExportEntry = { entry ->
+                    pendingExportApkEntry = entry
+                    exportApkEntryLauncher.launch(entry.displayName.ifBlank { "resource.bin" })
+                },
+                onSignApk = viewModel::signCurrentApk,
+                onSaveToWorkspace = viewModel::saveSignedApkToWorkspace,
+                onExportApk = {
+                    val baseName = apkEditorState.session?.displayName?.ifBlank { "modified.apk" }
+                        ?: "modified.apk"
+                    val suggested = if (baseName.endsWith(".apk", ignoreCase = true)) {
+                        "signed_$baseName"
+                    } else {
+                        "signed_$baseName.apk"
+                    }
+                    exportSignedApkLauncher.launch(suggested)
+                },
+                onCopyText = copyToClipboard,
+                onCloseImagePreview = viewModel::closeApkImagePreview,
+                onToggleFileHexMode = viewModel::setApkFilePreviewHexMode,
+                onStartEditFileText = viewModel::startEditingApkFileText,
+                onEditFileTextChange = viewModel::updateApkFileEditableText,
+                onSaveFileText = viewModel::saveApkFileText,
+                onCancelEditFileText = viewModel::cancelEditingApkFileText,
+                onCloseFilePreview = viewModel::closeApkFilePreview,
+                onDismiss = viewModel::closeApkEditor
+            )
+        }
+
+        state.preBuildSummary?.let { summary ->
+            PreBuildSummaryDialog(
+                summary = summary,
+                isDarkTheme = state.isDarkTheme,
+                onConfirmBuild = {
+                    viewModel.dismissPreBuildSummary()
+                    val suggested = state.analysis?.fileName
+                        ?.let { "repacked_$it" }
+                        ?: "repacked_firmware.bin"
+                    saveRepackedLauncher.launch(suggested)
+                },
+                onDismiss = viewModel::dismissPreBuildSummary
+            )
+        }
+
+        pendingZipAddUri?.let { uri ->
+            ZipAddFilePathDialog(
+                initialPath = pendingZipAddSuggestedPath,
+                onConfirm = { entryPath ->
+                    pendingZipAddUri = null
+                    viewModel.addFileToZipSection(entryPath, uri)
+                },
+                onDismiss = { pendingZipAddUri = null }
+            )
+        }
+
+        pendingApkAddUri?.let { uri ->
+            ZipAddFilePathDialog(
+                initialPath = pendingApkAddSuggestedPath,
+                onConfirm = { entryPath ->
+                    pendingApkAddUri = null
+                    viewModel.addFileToApkFromUri(entryPath, uri)
+                },
+                onDismiss = { pendingApkAddUri = null }
+            )
         }
 
         criticalWarningPart?.let { critPart ->

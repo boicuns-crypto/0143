@@ -23,17 +23,25 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Article
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Android
 import androidx.compose.material.icons.rounded.Archive
+import androidx.compose.material.icons.rounded.Build
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.WarningAmber
@@ -62,8 +70,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -74,6 +84,7 @@ import com.example.R
 import com.example.fwtool.DeepScanHit
 import com.example.fwtool.ManifestPart
 import com.example.fwtool.PartCategory
+import com.example.fwtool.PreBuildSummary
 import com.example.fwtool.ZipEntryInfo
 import com.example.fwtool.ZipSectionEntry
 import com.example.fwtool.ZipSectionReader
@@ -299,13 +310,18 @@ fun ZipEntrySelectionDialog(
 fun ZipSectionContentsDialog(
     state: ZipSectionViewerState,
     onSelectEntry: (ZipSectionEntry) -> Unit,
+    onOpenApkEntry: (ZipSectionEntry) -> Unit = {},
     onParsePayload: (ZipSectionEntry) -> Unit = {},
+    onAddFile: () -> Unit = {},
+    onReplaceEntry: (ZipSectionEntry) -> Unit = {},
+    onDeleteEntry: (ZipSectionEntry) -> Unit = {},
     onOpenFallbackHex: (DeepScanHit) -> Unit = {},
     onNavigateBack: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val currentLevel = state.currentLevel
     val entries = currentLevel?.entries.orEmpty()
+    var pendingDeleteEntry by remember { mutableStateOf<ZipSectionEntry?>(null) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -368,126 +384,213 @@ fun ZipSectionContentsDialog(
                         }
                     }
                 }
-                entries.isEmpty() -> {
-                    Text(
-                        text = stringResource(R.string.zip_section_empty),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
                 else -> {
-                    LazyColumn(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 360.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        itemsIndexed(
-                            items = entries,
-                            key = { idx, item -> "${item.fileName}_$idx" }
-                        ) { index, entry ->
-                            val isPayloadBin = entry.displayName.equals("payload.bin", ignoreCase = true) &&
-                                !entry.isEncrypted
-                            Column(
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (state.isMutating) {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        }
+
+                        if (state.isEditableWorkspaceSection) {
+                            FilledTonalButton(
+                                onClick = onAddFile,
+                                enabled = !state.isMutating,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clip(MaterialTheme.shapes.small)
-                                    .background(MaterialTheme.colorScheme.surfaceContainer)
-                                    .clickable { onSelectEntry(entry) }
-                                    .padding(horizontal = 12.dp, vertical = 10.dp)
-                                    .testTag("zip_section_entry_$index"),
+                                    .heightIn(min = 48.dp)
+                                    .testTag("zip_add_file_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Add,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(stringResource(R.string.zip_add_file))
+                            }
+                        }
+
+                        if (entries.isEmpty()) {
+                            Text(
+                                text = stringResource(R.string.zip_section_empty),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        } else {
+                            LazyColumn(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 360.dp),
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Icon(
-                                        imageVector = when {
-                                            isPayloadBin -> Icons.Rounded.Memory
-                                            entry.isNestedArchive -> Icons.Rounded.Archive
-                                            entry.isTextPreviewable -> Icons.AutoMirrored.Rounded.Article
-                                            else -> Icons.Rounded.Description
-                                        },
-                                        contentDescription = null,
-                                        tint = when {
-                                            isPayloadBin -> MaterialTheme.colorScheme.primary
-                                            entry.isNestedArchive -> MaterialTheme.colorScheme.tertiary
-                                            entry.isTextPreviewable -> MaterialTheme.colorScheme.primary
-                                            else -> MaterialTheme.colorScheme.secondary
-                                        },
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(10.dp))
+                                itemsIndexed(
+                                    items = entries,
+                                    key = { idx, item -> "${item.fileName}_$idx" }
+                                ) { index, entry ->
+                                    val isPayloadBin = entry.displayName.equals("payload.bin", ignoreCase = true) &&
+                                        !entry.isEncrypted
+                                    val isApk = entry.fileName.endsWith(".apk", ignoreCase = true) &&
+                                        !entry.isEncrypted
                                     Column(
-                                        modifier = Modifier.weight(1f),
-                                        verticalArrangement = Arrangement.spacedBy(2.dp)
-                                    ) {
-                                        Text(
-                                            text = entry.fileName,
-                                            fontFamily = JetBrainsMonoFontFamily,
-                                            fontWeight = FontWeight.Medium,
-                                            fontSize = 12.sp,
-                                            color = MaterialTheme.colorScheme.onSurface,
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        Row(
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Text(
-                                                text = entry.roleHint,
-                                                style = MaterialTheme.typography.labelMedium,
-                                                color = MaterialTheme.colorScheme.secondary,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.weight(1f, fill = false)
-                                            )
-                                            Text(
-                                                text = "• ${formatByteSize(entry.uncompressedSize)}",
-                                                fontFamily = JetBrainsMonoFontFamily,
-                                                fontSize = 11.sp,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
-                                        }
-                                        Text(
-                                            text = if (entry.isNestedArchive) {
-                                                "Архив • Текст / HEX / Открыть / Экспорт"
-                                            } else {
-                                                "Нажмите: Текст / HEX / Экспорт"
-                                            },
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.primary
-                                        )
-                                    }
-                                    if (entry.isEncrypted) {
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Icon(
-                                            imageVector = Icons.Rounded.Lock,
-                                            contentDescription = null,
-                                            tint = MaterialTheme.colorScheme.secondary,
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                    }
-                                }
-
-                                if (isPayloadBin) {
-                                    FilledTonalButton(
-                                        onClick = { onParsePayload(entry) },
-                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .heightIn(min = 48.dp)
-                                            .testTag("zip_entry_parse_crau_$index")
+                                            .clip(MaterialTheme.shapes.small)
+                                            .background(MaterialTheme.colorScheme.surfaceContainer)
+                                            .clickable(enabled = !state.isMutating) {
+                                                if (isApk) onOpenApkEntry(entry) else onSelectEntry(entry)
+                                            }
+                                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                                            .testTag("zip_section_entry_$index"),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Memory,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Text(stringResource(R.string.payload_parse_button))
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Icon(
+                                                imageVector = when {
+                                                    isApk -> Icons.Rounded.Android
+                                                    isPayloadBin -> Icons.Rounded.Memory
+                                                    entry.isNestedArchive -> Icons.Rounded.Archive
+                                                    entry.isTextPreviewable -> Icons.AutoMirrored.Rounded.Article
+                                                    else -> Icons.Rounded.Description
+                                                },
+                                                contentDescription = null,
+                                                tint = when {
+                                                    isApk -> MaterialTheme.colorScheme.tertiary
+                                                    isPayloadBin -> MaterialTheme.colorScheme.primary
+                                                    entry.isNestedArchive -> MaterialTheme.colorScheme.tertiary
+                                                    entry.isTextPreviewable -> MaterialTheme.colorScheme.primary
+                                                    else -> MaterialTheme.colorScheme.secondary
+                                                },
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(10.dp))
+                                            Column(
+                                                modifier = Modifier.weight(1f),
+                                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                                            ) {
+                                                Text(
+                                                    text = entry.fileName,
+                                                    fontFamily = JetBrainsMonoFontFamily,
+                                                    fontWeight = FontWeight.Medium,
+                                                    fontSize = 12.sp,
+                                                    color = MaterialTheme.colorScheme.onSurface,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Row(
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Text(
+                                                        text = entry.roleHint,
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        color = MaterialTheme.colorScheme.secondary,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        modifier = Modifier.weight(1f, fill = false)
+                                                    )
+                                                    Text(
+                                                        text = "• ${formatByteSize(entry.uncompressedSize)}",
+                                                        fontFamily = JetBrainsMonoFontFamily,
+                                                        fontSize = 11.sp,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                }
+                                                Text(
+                                                    text = when {
+                                                        isApk -> "Android APK • Нажмите: Редактор APK"
+                                                        entry.isNestedArchive -> "Архив • Текст / HEX / Открыть / Экспорт"
+                                                        else -> "Нажмите: Текст / HEX / Редактировать / Экспорт"
+                                                    },
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.primary
+                                                )
+                                            }
+                                            if (entry.isEncrypted) {
+                                                Spacer(modifier = Modifier.width(6.dp))
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Lock,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.secondary,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            }
+                                        }
+
+                                        if (isPayloadBin) {
+                                            FilledTonalButton(
+                                                onClick = { onParsePayload(entry) },
+                                                enabled = !state.isMutating,
+                                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .heightIn(min = 48.dp)
+                                                    .testTag("zip_entry_parse_crau_$index")
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Memory,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                                Spacer(modifier = Modifier.width(6.dp))
+                                                Text(stringResource(R.string.payload_parse_button))
+                                            }
+                                        }
+
+                                        if (state.isEditableWorkspaceSection && !entry.isEncrypted) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                OutlinedButton(
+                                                    onClick = { onReplaceEntry(entry) },
+                                                    enabled = !state.isMutating,
+                                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .heightIn(min = 48.dp)
+                                                        .testTag("zip_replace_entry_button_$index")
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.SwapHoriz,
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(15.dp)
+                                                    )
+                                                    Spacer(modifier = Modifier.width(4.dp))
+                                                    Text(
+                                                        text = stringResource(R.string.zip_replace_entry),
+                                                        fontSize = 12.sp,
+                                                        maxLines = 1
+                                                    )
+                                                }
+                                                OutlinedButton(
+                                                    onClick = { pendingDeleteEntry = entry },
+                                                    enabled = !state.isMutating,
+                                                    colors = ButtonDefaults.outlinedButtonColors(
+                                                        contentColor = MaterialTheme.colorScheme.error
+                                                    ),
+                                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .heightIn(min = 48.dp)
+                                                        .testTag("zip_delete_entry_button_$index")
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Delete,
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(15.dp)
+                                                    )
+                                                    Spacer(modifier = Modifier.width(4.dp))
+                                                    Text(
+                                                        text = stringResource(R.string.zip_delete_entry),
+                                                        fontSize = 12.sp,
+                                                        maxLines = 1
+                                                    )
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -532,12 +635,54 @@ fun ZipSectionContentsDialog(
         dismissButton = {
             TextButton(
                 onClick = onDismiss,
+                enabled = !state.isMutating,
                 modifier = Modifier.testTag("zip_section_close_button")
             ) {
                 Text(stringResource(R.string.action_close))
             }
         }
     )
+
+    pendingDeleteEntry?.let { entryToDelete ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteEntry = null },
+            icon = {
+                Icon(
+                    imageVector = Icons.Rounded.Delete,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error
+                )
+            },
+            title = { Text(stringResource(R.string.zip_delete_confirm_title)) },
+            text = {
+                Text(
+                    text = "Удалить «${entryToDelete.fileName}» из ${state.part.name}?",
+                    fontFamily = JetBrainsMonoFontFamily,
+                    fontSize = 12.5.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingDeleteEntry = null
+                        onDeleteEntry(entryToDelete)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    ),
+                    modifier = Modifier.testTag("zip_delete_confirm_button")
+                ) {
+                    Text(stringResource(R.string.zip_delete_entry))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteEntry = null }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            }
+        )
+    }
 }
 
 @Composable
@@ -545,8 +690,13 @@ fun ZipEntryViewerDialog(
     state: ZipEntryViewerState,
     onToggleHexMode: (Boolean) -> Unit,
     onCopyText: (String) -> Unit,
+    onStartEditText: () -> Unit = {},
+    onEditTextChange: (String) -> Unit = {},
+    onSaveEditText: () -> Unit = {},
+    onCancelEditText: () -> Unit = {},
     onExportFile: () -> Unit,
     onOpenAsArchive: () -> Unit,
+    onOpenApkEditor: () -> Unit = {},
     onParsePayload: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
@@ -555,6 +705,8 @@ fun ZipEntryViewerDialog(
         (preview?.detectedNestedArchive == true || state.entry.isNestedArchive)
     val showParsePayloadButton = !state.isLoading && !state.entry.isEncrypted &&
         state.entry.displayName.equals("payload.bin", ignoreCase = true)
+    val showApkEditorButton = !state.isLoading && !state.entry.isEncrypted &&
+        state.entry.fileName.endsWith(".apk", ignoreCase = true)
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -593,6 +745,55 @@ fun ZipEntryViewerDialog(
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.error
                         )
+                    }
+                    state.isEditingText -> {
+                        if (state.isSavingEdit) {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        }
+                        OutlinedTextField(
+                            value = state.editableText,
+                            onValueChange = onEditTextChange,
+                            textStyle = TextStyle(
+                                fontFamily = JetBrainsMonoFontFamily,
+                                fontSize = 11.5.sp,
+                                lineHeight = 16.sp
+                            ),
+                            enabled = !state.isSavingEdit,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 180.dp, max = 300.dp)
+                                .testTag("zip_entry_text_editor")
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = onCancelEditText,
+                                enabled = !state.isSavingEdit,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                            ) {
+                                Text(stringResource(R.string.action_cancel))
+                            }
+                            Button(
+                                onClick = onSaveEditText,
+                                enabled = !state.isSavingEdit,
+                                modifier = Modifier
+                                    .weight(1.3f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("zip_entry_save_archive_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Save,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(stringResource(R.string.zip_save_to_archive))
+                            }
+                        }
                     }
                     preview != null -> {
                         // Переключатель Текст / HEX
@@ -645,19 +846,36 @@ fun ZipEntryViewerDialog(
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
-                                TextButton(
-                                    onClick = { onCopyText(preview.textContent) },
-                                    enabled = preview.textContent.isNotEmpty(),
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                                    modifier = Modifier.testTag("zip_text_copy_button")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.ContentCopy,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(15.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text(stringResource(R.string.zip_text_copy))
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    if (state.isTextEditable) {
+                                        TextButton(
+                                            onClick = onStartEditText,
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                            modifier = Modifier.testTag("zip_entry_edit_button")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Edit,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text(stringResource(R.string.zip_edit_text))
+                                        }
+                                    }
+                                    TextButton(
+                                        onClick = { onCopyText(preview.textContent) },
+                                        enabled = preview.textContent.isNotEmpty(),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                        modifier = Modifier.testTag("zip_text_copy_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.ContentCopy,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(stringResource(R.string.zip_text_copy))
+                                    }
                                 }
                             }
 
@@ -752,8 +970,27 @@ fun ZipEntryViewerDialog(
                     }
                 }
 
-                if (!state.isLoading) {
+                if (!state.isLoading && !state.isEditingText) {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (showApkEditorButton) {
+                            Button(
+                                onClick = onOpenApkEditor,
+                                enabled = !state.isExporting,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("viewer_open_apk_editor_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Android,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(stringResource(R.string.apk_open_in_editor))
+                            }
+                        }
+
                         OutlinedButton(
                             onClick = onExportFile,
                             enabled = !state.isExporting && !state.entry.isEncrypted,
@@ -816,6 +1053,7 @@ fun ZipEntryViewerDialog(
         dismissButton = {
             TextButton(
                 onClick = onDismiss,
+                enabled = !state.isSavingEdit,
                 modifier = Modifier.testTag("zip_text_close_button")
             ) {
                 Text(stringResource(R.string.action_close))
@@ -830,6 +1068,7 @@ fun DeepScanResultDialog(
     isDarkTheme: Boolean,
     onSelectCategoryFilter: (PartCategory?) -> Unit,
     onInspectHitContents: (DeepScanHit) -> Unit = {},
+    onOpenApkHit: (DeepScanHit) -> Unit = {},
     onExportHit: (DeepScanHit) -> Unit = {},
     onInspectHitHex: (DeepScanHit) -> Unit,
     onDismiss: () -> Unit
@@ -1075,6 +1314,29 @@ fun DeepScanResultDialog(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
 
+                                    if (hit.isApk) {
+                                        FilledTonalButton(
+                                            onClick = { onOpenApkHit(hit) },
+                                            enabled = !state.isActionBusy,
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(min = 48.dp)
+                                                .testTag("deep_scan_apk_editor_button_$index")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Android,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text(
+                                                text = stringResource(R.string.apk_open_in_editor),
+                                                fontSize = 12.5.sp
+                                            )
+                                        }
+                                    }
+
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
                                         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1209,4 +1471,297 @@ fun CriticalReplaceWarningDialog(
         }
     )
 }
+
+@Composable
+fun DeepScanHexDialog(
+    state: DeepScanHexDialogState,
+    onJumpToOverview: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = {
+            Icon(
+                imageVector = Icons.Rounded.Code,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary
+            )
+        },
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(text = stringResource(R.string.deep_scan_hex_dump_title))
+                Text(
+                    text = state.title,
+                    fontFamily = JetBrainsMonoFontFamily,
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        },
+        text = {
+            when {
+                state.isLoading -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 24.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CircularProgressIndicator()
+                    }
+                }
+                state.error != null -> {
+                    Text(
+                        text = state.error,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+                else -> {
+                    val hScroll = rememberScrollState()
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 140.dp, max = 320.dp)
+                            .clip(MaterialTheme.shapes.small)
+                            .background(MaterialTheme.colorScheme.background)
+                            .horizontalScroll(hScroll)
+                            .padding(10.dp)
+                            .testTag("deep_scan_hex_rows"),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        items(state.rows, key = { it.offset }) { row ->
+                            val leftHalf = row.hexBytes.take(8).joinToString(" ")
+                            val rightHalf = row.hexBytes.drop(8).joinToString(" ")
+                            val paddedHex = if (rightHalf.isNotEmpty()) "$leftHalf  $rightHalf" else leftHalf
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "0x%08X:".format(Locale.US, row.offset),
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.secondary
+                                )
+                                Text(
+                                    text = paddedHex.padEnd(48, ' '),
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.onBackground
+                                )
+                                Text(
+                                    text = row.ascii,
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            FilledTonalButton(
+                onClick = onJumpToOverview,
+                modifier = Modifier.testTag("deep_scan_hex_jump_overview_button")
+            ) {
+                Text(stringResource(R.string.deep_scan_jump_overview))
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.testTag("deep_scan_hex_close_button")
+            ) {
+                Text(stringResource(R.string.action_close))
+            }
+        }
+    )
+}
+
+@Composable
+fun ZipAddFilePathDialog(
+    initialPath: String,
+    onConfirm: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var path by remember(initialPath) { mutableStateOf(initialPath) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = {
+            Icon(
+                imageVector = Icons.Rounded.Add,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary
+            )
+        },
+        title = { Text(stringResource(R.string.zip_add_file_title)) },
+        text = {
+            OutlinedTextField(
+                value = path,
+                onValueChange = { path = it },
+                label = { Text(stringResource(R.string.zip_add_file_path_label)) },
+                singleLine = true,
+                textStyle = TextStyle(fontFamily = JetBrainsMonoFontFamily, fontSize = 13.sp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("zip_add_file_path_input")
+            )
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirm(path.trim().trimStart('/')) },
+                enabled = path.trim().trimStart('/').isNotEmpty(),
+                modifier = Modifier.testTag("zip_add_file_confirm_button")
+            ) {
+                Text(stringResource(R.string.zip_add_file_confirm))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.action_cancel))
+            }
+        }
+    )
+}
+
+@Composable
+fun PreBuildSummaryDialog(
+    summary: PreBuildSummary,
+    isDarkTheme: Boolean,
+    onConfirmBuild: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = {
+            Icon(
+                imageVector = Icons.Rounded.Build,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.tertiary
+            )
+        },
+        title = { Text(stringResource(R.string.prebuild_title)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Секций всего: ${summary.parts.size} • Изменено: ${summary.modifiedCount}",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+
+                val hasOversizedNonDesa = !summary.isDesa && summary.oversizedParts.isNotEmpty()
+                val bannerText = when {
+                    summary.isDesa && summary.anySizeChanged -> stringResource(R.string.prebuild_desa_warning)
+                    summary.isDesa -> stringResource(R.string.prebuild_desa_unchanged)
+                    hasOversizedNonDesa -> stringResource(R.string.prebuild_non_desa_oversize)
+                    else -> null
+                }
+                if (bannerText != null) {
+                    val warnColor = if (hasOversizedNonDesa) {
+                        MaterialTheme.colorScheme.errorContainer
+                    } else {
+                        MaterialTheme.colorScheme.secondaryContainer
+                    }
+                    val warnFg = if (hasOversizedNonDesa) {
+                        MaterialTheme.colorScheme.onErrorContainer
+                    } else {
+                        MaterialTheme.colorScheme.onSecondaryContainer
+                    }
+                    Surface(
+                        color = warnColor,
+                        shape = MaterialTheme.shapes.small
+                    ) {
+                        Text(
+                            text = bannerText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = warnFg,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                }
+
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 260.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    itemsIndexed(summary.parts, key = { idx, p -> "${p.name}_$idx" }) { _, part ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(MaterialTheme.shapes.small)
+                                .background(MaterialTheme.colorScheme.surfaceContainer)
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = part.name,
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = if (part.isModified) {
+                                        val diff = part.sizeDeltaBytes ?: 0L
+                                        val sign = if (diff > 0L) "+$diff" else "$diff"
+                                        "ИЗМЕНЁН ($sign Б)"
+                                    } else {
+                                        stringResource(R.string.prebuild_status_unchanged)
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (part.isModified) {
+                                        if (isDarkTheme) Color(0xFFFBBF24) else Color(0xFFB45309)
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    }
+                                )
+                            }
+                            if (part.isModified) {
+                                Icon(
+                                    imageVector = Icons.Rounded.CheckCircle,
+                                    contentDescription = null,
+                                    tint = if (isDarkTheme) Color(0xFFFBBF24) else Color(0xFFB45309),
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Text(
+                    text = stringResource(R.string.prebuild_original_safe),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onConfirmBuild,
+                modifier = Modifier.testTag("prebuild_confirm_button")
+            ) {
+                Text(stringResource(R.string.prebuild_confirm))
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.testTag("prebuild_cancel_button")
+            ) {
+                Text(stringResource(R.string.action_cancel))
+            }
+        }
+    )
+}
+
 

@@ -764,4 +764,128 @@ class ExampleUnitTest {
         buf[offset] = (value and 0xFF).toByte()
         buf[offset + 1] = ((value ushr 8) and 0xFF).toByte()
     }
+
+    @Test
+    fun `apkSigner strips old META-INF, replaces asset, and signs APK with v1 and v2`() {
+        val tmpDir = kotlin.io.path.createTempDirectory("apk_sign_test").toFile()
+        try {
+            val keyDir = java.io.File(tmpDir, "keys")
+            val apkFile = java.io.File(tmpDir, "sample_app.apk")
+
+            val axmlBytes = buildSyntheticBinaryAxml(
+                packageName = "com.syu.radio",
+                appLabel = "RadioApp",
+                versionName = "1.0.0"
+            )
+            java.util.zip.ZipOutputStream(apkFile.outputStream()).use { zos ->
+                zos.putNextEntry(java.util.zip.ZipEntry("AndroidManifest.xml"))
+                zos.write(axmlBytes)
+                zos.closeEntry()
+                zos.putNextEntry(java.util.zip.ZipEntry("classes.dex"))
+                zos.write("dex\n035\u0000".toByteArray())
+                zos.closeEntry()
+                zos.putNextEntry(java.util.zip.ZipEntry("assets/config.json"))
+                zos.write("{\"volume\": 15}".toByteArray())
+                zos.closeEntry()
+                zos.putNextEntry(java.util.zip.ZipEntry("META-INF/MANIFEST.MF"))
+                zos.write("Manifest-Version: 1.0\r\n\r\n".toByteArray())
+                zos.closeEntry()
+                zos.putNextEntry(java.util.zip.ZipEntry("META-INF/OLDKEY.SF"))
+                zos.write("Signature-Version: 1.0\r\n".toByteArray())
+                zos.closeEntry()
+                zos.putNextEntry(java.util.zip.ZipEntry("META-INF/OLDKEY.RSA"))
+                zos.write(byteArrayOf(0x30, 0x82.toByte(), 0x01, 0x00))
+                zos.closeEntry()
+            }
+
+            // Заменяем конфиг внутри APK через ZipSectionReader (как в редакторе APK)
+            com.example.fwtool.ZipSectionReader.replaceEntryText(
+                zipFile = apkFile,
+                entryPath = "assets/config.json",
+                newText = "{\"volume\": 25}",
+                compressionMethodCode = 8
+            )
+
+            // Переподписываем v1 + v2
+            val signResult = com.example.fwtool.ApkSigner.signApkFile(
+                keyDir = keyDir,
+                apkFile = apkFile,
+                minSdk = 14
+            )
+            assertEquals("[OK] APK успешно переподписан (v1 + v2)", signResult.statusMessage)
+            org.junit.Assert.assertTrue(signResult.sha256.length == 64)
+
+            // Проверяем подпись через официальный com.android.apksig.ApkVerifier
+            val verification = com.android.apksig.ApkVerifier.Builder(apkFile).build().verify()
+            val errDetail = (verification.errors +
+                verification.v1SchemeSigners.flatMap { it.errors } +
+                verification.v2SchemeSigners.flatMap { it.errors })
+                .joinToString("; ") { "${it.issue}: ${it}" }
+            org.junit.Assert.assertTrue("APK должен пройти проверку ApkVerifier ($errDetail)", verification.isVerified)
+            org.junit.Assert.assertTrue("Должна присутствовать v1 подпись ($errDetail)", verification.isVerifiedUsingV1Scheme)
+            org.junit.Assert.assertTrue("Должна присутствовать v2 подпись ($errDetail)", verification.isVerifiedUsingV2Scheme)
+
+            // Проверяем, что старый OLDKEY.* удалён и обновлённый config.json читается
+            val entries = com.example.fwtool.ZipSectionReader.listEntriesFromPartFile(apkFile)
+            org.junit.Assert.assertFalse(entries.any { it.fileName.equals("META-INF/OLDKEY.RSA", ignoreCase = true) })
+            val cfgEntry = entries.first { it.fileName == "assets/config.json" }
+            val updatedText = com.example.fwtool.ZipSectionReader.readEntryTextForEdit(
+                sourceFile = apkFile,
+                baseOffset = 0L,
+                sectionSize = apkFile.length(),
+                entry = cfgEntry
+            )
+            assertEquals("{\"volume\": 25}", updatedText)
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `zipSectionReader edits and deletes entries while preserving STORE vs DEFLATE`() {
+        val tmpDir = kotlin.io.path.createTempDirectory("zip_edit_test").toFile()
+        try {
+            val zipFile = java.io.File(tmpDir, "section.zip")
+            val storePayload = "STORE_DATA_PAYLOAD".toByteArray()
+            val crc = java.util.zip.CRC32().apply { update(storePayload) }.value
+
+            java.util.zip.ZipOutputStream(zipFile.outputStream()).use { zos ->
+                val stored = java.util.zip.ZipEntry("raw/flag.txt").apply {
+                    method = java.util.zip.ZipEntry.STORED
+                    size = storePayload.size.toLong()
+                    compressedSize = storePayload.size.toLong()
+                    this.crc = crc
+                }
+                zos.putNextEntry(stored)
+                zos.write(storePayload)
+                zos.closeEntry()
+
+                zos.putNextEntry(java.util.zip.ZipEntry("temp/remove.txt"))
+                zos.write("remove me".toByteArray())
+                zos.closeEntry()
+            }
+
+            com.example.fwtool.ZipSectionReader.replaceEntryText(
+                zipFile = zipFile,
+                entryPath = "raw/flag.txt",
+                newText = "UPDATED_STORE",
+                compressionMethodCode = 0
+            )
+            com.example.fwtool.ZipSectionReader.deleteEntry(zipFile, "temp/remove.txt")
+
+            val entries = com.example.fwtool.ZipSectionReader.listEntriesFromPartFile(zipFile)
+            assertEquals(1, entries.size)
+            assertEquals("raw/flag.txt", entries[0].fileName)
+            assertEquals(0, entries[0].compressionMethod)
+            val txt = com.example.fwtool.ZipSectionReader.readEntryTextForEdit(
+                sourceFile = zipFile,
+                baseOffset = 0L,
+                sectionSize = zipFile.length(),
+                entry = entries[0]
+            )
+            assertEquals("UPDATED_STORE", txt)
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
 }

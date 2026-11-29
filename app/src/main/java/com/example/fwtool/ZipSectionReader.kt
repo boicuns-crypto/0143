@@ -3,6 +3,10 @@ package com.example.fwtool
 import android.content.Context
 import android.net.Uri
 import net.lingala.zip4j.ZipFile
+import net.lingala.zip4j.model.ZipParameters
+import net.lingala.zip4j.model.enums.CompressionLevel
+import net.lingala.zip4j.model.enums.CompressionMethod
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
@@ -47,9 +51,10 @@ data class EntryPreviewData(
 object ZipSectionReader {
 
     const val MAX_TEXT_PREVIEW_BYTES = 64 * 1024 // 64 КБ
+    const val MAX_TEXT_EDIT_BYTES = 512 * 1024   // 512 КБ
     const val MAX_HEX_PREVIEW_BYTES = 16 * 1024  // 16 КБ
     const val BROKEN_ZIP_FRAGMENT_ERROR =
-        "Фрагмент повреждён или является частью сжатого потока (не самостоятельный ZIP)"
+        "Фрагмент не является самостоятельным ZIP-архивом (используйте HEX)"
 
     private const val EOCD_SIGNATURE = 0x06054B50L
     private const val CD_SIGNATURE = 0x02014B50L
@@ -59,9 +64,9 @@ object ZipSectionReader {
     private val GZIP_MAGIC = byteArrayOf(0x1F, 0x8B.toByte(), 0x08)
 
     private val TEXT_EXTENSIONS = setOf(
-        "txt", "md", "log", "lst", "csv", "tsv",
+        "txt", "md", "log", "lst", "list", "csv", "tsv",
         "sh", "bash", "rc", "script",
-        "cfg", "ini", "xml", "json", "prop", "conf", "yaml", "yml",
+        "cfg", "ini", "xml", "json", "prop", "properties", "conf", "yaml", "yml",
         "md5", "sha", "sha1", "sha256", "sha512", "sfv", "sum",
         "manifest", "version", "ver", "pem", "crt"
     )
@@ -124,6 +129,17 @@ object ZipSectionReader {
         if (uncompressedSize < 0L || uncompressedSize > MAX_TEXT_PREVIEW_BYTES.toLong()) {
             return false
         }
+        return hasTextFileName(fileName)
+    }
+
+    fun isTextEditableCandidate(fileName: String, uncompressedSize: Long): Boolean {
+        if (uncompressedSize < 0L || uncompressedSize > MAX_TEXT_EDIT_BYTES.toLong()) {
+            return false
+        }
+        return hasTextFileName(fileName)
+    }
+
+    private fun hasTextFileName(fileName: String): Boolean {
         val baseName = fileName.substringAfterLast('/').lowercase(Locale.US)
         val ext = baseName.substringAfterLast('.', "")
         return ext in TEXT_EXTENSIONS ||
@@ -351,6 +367,93 @@ object ZipSectionReader {
             totalUncompressedSize = entry.uncompressedSize,
             detectedNestedArchive = entry.isNestedArchive || isZipOrGzMagic
         )
+    }
+
+    fun readEntryTextForEdit(
+        sourceFile: File,
+        baseOffset: Long,
+        sectionSize: Long,
+        entry: ZipSectionEntry
+    ): String {
+        require(!entry.isEncrypted) { "Зашифрованный файл нельзя редактировать" }
+        require(entry.uncompressedSize <= MAX_TEXT_EDIT_BYTES.toLong()) {
+            "Файл превышает лимит редактирования (512 КБ)"
+        }
+        val bytes = openEntryInputStream(sourceFile, baseOffset, sectionSize, entry) { input ->
+            readLimited(input, MAX_TEXT_EDIT_BYTES + 1)
+        }
+        require(bytes.size <= MAX_TEXT_EDIT_BYTES) {
+            "Файл превышает лимит редактирования (512 КБ)"
+        }
+        return String(bytes, StandardCharsets.UTF_8)
+    }
+
+    fun replaceOrAddEntryFromStream(
+        zipFile: File,
+        entryPath: String,
+        input: InputStream,
+        compressionMethodCode: Int?
+    ) {
+        require(zipFile.exists()) { "Файл архива ${zipFile.name} не найден" }
+        val normalizedPath = entryPath.trim().trimStart('/').replace('\\', '/')
+        require(normalizedPath.isNotBlank() && !normalizedPath.contains("..")) {
+            "Некорректный путь файла в ZIP: $entryPath"
+        }
+
+        val zip = ZipFile(zipFile)
+        val existingMethodCode = compressionMethodCode ?: runCatching {
+            zip.getFileHeader(normalizedPath)?.compressionMethod?.code
+        }.getOrNull()
+
+        val useStore = when {
+            existingMethodCode != null -> existingMethodCode == 0
+            else -> shouldStoreNewEntry(normalizedPath)
+        }
+
+        val params = ZipParameters().apply {
+            fileNameInZip = normalizedPath
+            isOverrideExistingFilesInZip = true
+            compressionMethod = if (useStore) CompressionMethod.STORE else CompressionMethod.DEFLATE
+            if (!useStore) {
+                compressionLevel = CompressionLevel.NORMAL
+            }
+        }
+        zip.addStream(input, params)
+    }
+
+    fun replaceEntryText(
+        zipFile: File,
+        entryPath: String,
+        newText: String,
+        compressionMethodCode: Int
+    ) {
+        val bytes = newText.toByteArray(StandardCharsets.UTF_8)
+        require(bytes.size <= MAX_TEXT_EDIT_BYTES) {
+            "Текст превышает допустимый лимит 512 КБ"
+        }
+        ByteArrayInputStream(bytes).use { stream ->
+            replaceOrAddEntryFromStream(
+                zipFile = zipFile,
+                entryPath = entryPath,
+                input = stream,
+                compressionMethodCode = compressionMethodCode
+            )
+        }
+    }
+
+    fun deleteEntry(zipFile: File, entryPath: String) {
+        require(zipFile.exists()) { "Файл архива ${zipFile.name} не найден" }
+        val zip = ZipFile(zipFile)
+        val header = zip.getFileHeader(entryPath)
+            ?: error("Файл $entryPath не найден внутри архива")
+        zip.removeFile(header)
+    }
+
+    private fun shouldStoreNewEntry(entryPath: String): Boolean {
+        val base = entryPath.substringAfterLast('/').lowercase(Locale.US)
+        val ext = base.substringAfterLast('.', "")
+        return base == "payload.bin" ||
+            ext in setOf("bin", "img", "zip", "apk", "gz", "tgz", "xz", "bz2", "png", "jpg", "jpeg", "webp")
     }
 
     fun inspectFragmentArchiveStrict(

@@ -77,7 +77,33 @@
     <string name="deep_scan_contents">Содержимое</string>
     <string name="deep_scan_export">Экспорт</string>
     <string name="deep_scan_open_in_hex">Открыть в HEX</string>
-    <string name="deep_scan_broken_zip">Фрагмент повреждён или является частью сжатого потока (не самостоятельный ZIP)</string>
+    <string name="deep_scan_broken_zip">Фрагмент не является самостоятельным ZIP-архивом (используйте HEX)</string>
+    <string name="deep_scan_hex_dump_title">HEX-дамп (первые 16 КБ)</string>
+    <string name="deep_scan_jump_overview">В обзор</string>
+
+    <string name="zip_add_file">+ Добавить файл</string>
+    <string name="zip_add_file_title">Добавить файл в архив</string>
+    <string name="zip_add_file_path_label">Путь внутри ZIP</string>
+    <string name="zip_add_file_confirm">Добавить</string>
+    <string name="zip_replace_entry">Заменить</string>
+    <string name="zip_delete_entry">Удалить</string>
+    <string name="zip_delete_confirm_title">Удалить файл из архива?</string>
+    <string name="zip_edit_text">Редактировать</string>
+    <string name="zip_save_to_archive">Сохранить в архив</string>
+    <string name="zip_saving_archive">Сохранение в архив…</string>
+
+    <string name="parts_status_modified_upper">ИЗМЕНЁН</string>
+    <string name="parts_revert">Откатить</string>
+    <string name="parts_size_unchanged">размер не изменился</string>
+
+    <string name="prebuild_title">Проверка перед сборкой .bin</string>
+    <string name="prebuild_confirm">Собрать и сохранить .bin</string>
+    <string name="prebuild_status_unchanged">без изменений</string>
+    <string name="prebuild_desa_warning">Размеры секций изменились — таблица смещений DESA (offset/size) будет автоматически пересчитана.</string>
+    <string name="prebuild_desa_unchanged">Контейнер DESA: размеры секций не изменились, таблица смещений сохранится.</string>
+    <string name="prebuild_non_desa_oversize">Некоторые изменённые секции превышают исходный размер слота.</string>
+    <string name="prebuild_original_safe">Исходный файл original.bin остаётся нетронутым — любую правку можно откатить.</string>
+
     <string name="critical_replace_title">Критичный раздел</string>
     <string name="critical_replace_confirm">Всё равно заменить</string>
 
@@ -87,4 +113,20 @@
     <string name="payload_sha_ok">[OK] SHA-256 совпал</string>
     <string name="payload_sha_mismatch">Предупреждение: SHA-256 не совпал!</string>
     <string name="payload_sha_unavailable">SHA-256 посчитан (в манифесте хэш отсутствует)</string>
+
+    <string name="open_apk_button">Открыть .apk</string>
+    <string name="apk_editor_title">Редактор APK</string>
+    <string name="apk_tab_info">Информация</string>
+    <string name="apk_tab_resources">Ресурсы</string>
+    <string name="apk_tab_files">Файлы</string>
+    <string name="apk_sign_button">Переподписать APK (v1 + v2)</string>
+    <string name="apk_signing_progress">Переподпись APK (v1 + v2)…</string>
+    <string name="apk_save_to_section">Сохранить в секцию</string>
+    <string name="apk_export_file">Экспорт .apk</string>
+    <string name="apk_replace_image">Заменить картинку</string>
+    <string name="apk_open_in_editor">Редактор APK</string>
+    <string name="apk_permissions_title">Разрешения приложения</string>
+    <string name="apk_permissions_empty">Разрешения не запрашиваются</string>
+    <string name="apk_resources_empty">Графика и текстовые ресурсы в res/ и assets/ не найдены</string>
+    <string name="apk_modified_need_resign">APK изменён — переподпишите (v1 + v2) перед сохранением</string>
 </resources>

@@ -63,7 +63,19 @@ data class ManifestPart(
     val isZipSection: Boolean = false,
     val isExtracted: Boolean,
     val extractedSize: Long?,
-    val isModified: Boolean
+    val isModified: Boolean,
+    val origSha256: String = ""
+) {
+    val sizeDeltaBytes: Long?
+        get() = if (isExtracted && extractedSize != null) extractedSize - size else null
+}
+
+data class PreBuildSummary(
+    val isDesa: Boolean,
+    val parts: List<ManifestPart>,
+    val anySizeChanged: Boolean,
+    val modifiedCount: Int,
+    val oversizedParts: List<ManifestPart>
 )
 
 data class WorkspaceSnapshot(
@@ -97,6 +109,7 @@ data class DeepScanHit(
             signatureType.contains("ZIP") -> ".zip"
             signatureType == "GZIP" -> ".gz"
             signatureType == "TAR" -> ".tar"
+            signatureType.contains("ELF") -> ".elf"
             signatureType.contains("DTB") -> ".dtb"
             signatureType in setOf(
                 "Android Boot", "EXT4", "SquashFS (LE)",
@@ -450,6 +463,7 @@ object FirmwareEngine {
         val partsArr = parsed.optJSONArray("parts")
             ?: error("В manifest.json отсутствует массив \"parts\"")
 
+        val shaBuf = ByteArray(STREAM_BUFFER_SIZE)
         RandomAccessFile(origFile, "r").use { raf ->
             for (i in 0 until partsArr.length()) {
                 val part = partsArr.getJSONObject(i)
@@ -464,6 +478,13 @@ object FirmwareEngine {
                 }
                 require(size > 0L && offset + size <= fileLen) {
                     "Размер раздела $name ($offset + $size) выходит за пределы файла ($fileLen)"
+                }
+                if (!part.has("orig_sha256") || part.optString("orig_sha256").isBlank()) {
+                    val safeLen = minOf(size, fileLen - offset).coerceAtLeast(0L)
+                    part.put("orig_sha256", computeRangeSha256(raf, offset, safeLen, shaBuf))
+                }
+                if (!part.has("isModified")) {
+                    part.put("isModified", false)
                 }
                 if (!part.has("category") || part.optString("category").isBlank() ||
                     !part.has("friendly_title") || part.optString("friendly_title").isBlank() ||
@@ -489,6 +510,7 @@ object FirmwareEngine {
         }
 
         File(dir, "manifest.json").writeText(parsed.toString(2))
+        syncManifestModificationFlags(context)
         return readManifestParts(context, fileLen)
     }
 
@@ -553,6 +575,7 @@ object FirmwareEngine {
                     )
                 }
 
+                val origSha256 = part.optString("orig_sha256", "")
                 val partFile = if (isValidPartName(name)) File(partsDir, name) else null
                 val extracted = partFile?.exists() == true
                 val extractedSize = if (partFile != null && extracted) partFile.length() else null
@@ -561,6 +584,9 @@ object FirmwareEngine {
                     val expectedOrigLen = minOf(size, fileLen - offset)
                     if (extractedSize != expectedOrigLen) {
                         true
+                    } else if (origSha256.isNotBlank()) {
+                        val b2 = partBuffer ?: ByteArray(STREAM_BUFFER_SIZE).also { partBuffer = it }
+                        computeFileSha256(partFile, b2) != origSha256
                     } else {
                         val b1 = origBuffer ?: ByteArray(STREAM_BUFFER_SIZE).also { origBuffer = it }
                         val b2 = partBuffer ?: ByteArray(STREAM_BUFFER_SIZE).also { partBuffer = it }
@@ -583,12 +609,73 @@ object FirmwareEngine {
                         isZipSection = isZipHint,
                         isExtracted = extracted,
                         extractedSize = extractedSize,
-                        isModified = modified
+                        isModified = modified,
+                        origSha256 = origSha256
                     )
                 )
             }
         }
         return result
+    }
+
+    fun syncManifestModificationFlags(context: Context) {
+        val dir = workDir(context)
+        val origFile = File(dir, "original.bin")
+        val manifestFile = File(dir, "manifest.json")
+        if (!origFile.exists() || !manifestFile.exists()) return
+
+        val fileLen = origFile.length()
+        val partsDir = File(dir, "parts")
+        val manifest = runCatching { JSONObject(manifestFile.readText()) }.getOrNull() ?: return
+        val partsArr = manifest.optJSONArray("parts") ?: return
+
+        var changed = false
+        var origBuf: ByteArray? = null
+        var partBuf: ByteArray? = null
+
+        RandomAccessFile(origFile, "r").use { raf ->
+            for (i in 0 until partsArr.length()) {
+                val obj = partsArr.optJSONObject(i) ?: continue
+                val name = obj.optString("name", "")
+                val offset = obj.optLong("offset", 0L).coerceAtLeast(0L)
+                val size = obj.optLong("size", 0L).coerceAtLeast(0L)
+                if (!isValidPartName(name) || offset >= fileLen) continue
+
+                val expectedOrigLen = minOf(size, fileLen - offset).coerceAtLeast(0L)
+                var origSha = obj.optString("orig_sha256", "")
+                if (origSha.isBlank() && expectedOrigLen > 0L) {
+                    val b1 = origBuf ?: ByteArray(STREAM_BUFFER_SIZE).also { origBuf = it }
+                    origSha = computeRangeSha256(raf, offset, expectedOrigLen, b1)
+                    obj.put("orig_sha256", origSha)
+                    changed = true
+                }
+
+                val partFile = File(partsDir, name)
+                val isModifiedNow = if (partFile.exists()) {
+                    if (partFile.length() != expectedOrigLen) {
+                        true
+                    } else if (origSha.isNotBlank()) {
+                        val b2 = partBuf ?: ByteArray(STREAM_BUFFER_SIZE).also { partBuf = it }
+                        computeFileSha256(partFile, b2) != origSha
+                    } else {
+                        val b1 = origBuf ?: ByteArray(STREAM_BUFFER_SIZE).also { origBuf = it }
+                        val b2 = partBuf ?: ByteArray(STREAM_BUFFER_SIZE).also { partBuf = it }
+                        !streamsEqual(raf, offset, expectedOrigLen, partFile, b1, b2)
+                    }
+                } else {
+                    false
+                }
+
+                if (!obj.has("isModified") || obj.optBoolean("isModified") != isModifiedNow) {
+                    obj.put("isModified", isModifiedNow)
+                    changed = true
+                }
+            }
+        }
+
+        if (changed) {
+            manifestFile.writeText(manifest.toString(2))
+        }
     }
 
     fun unpackParts(context: Context): List<String> {
@@ -633,7 +720,60 @@ object FirmwareEngine {
                 extracted.add("$name (0x${offset.toString(16).uppercase(Locale.US)}, $actualSize Б)")
             }
         }
+        syncManifestModificationFlags(context)
         return extracted
+    }
+
+    fun ensurePartExtractedToWorkspace(context: Context, part: ManifestPart): File {
+        require(isValidPartName(part.name)) { "Недопустимое имя раздела: ${part.name}" }
+        val dir = workDir(context)
+        val partsDir = File(dir, "parts").apply { mkdirs() }
+        val partFile = File(partsDir, part.name)
+        if (partFile.exists() && partFile.length() > 0L) {
+            return partFile
+        }
+        extractSinglePartFromOriginal(context, part, partFile)
+        return partFile
+    }
+
+    fun revertPartToOriginal(context: Context, part: ManifestPart): String {
+        require(isValidPartName(part.name)) { "Недопустимое имя раздела: ${part.name}" }
+        val dir = workDir(context)
+        val partsDir = File(dir, "parts").apply { mkdirs() }
+        val partFile = File(partsDir, part.name)
+        val tmpFile = File(partsDir, "${part.name}.revert_tmp")
+        try {
+            extractSinglePartFromOriginal(context, part, tmpFile)
+            if (partFile.exists()) partFile.delete()
+            if (!tmpFile.renameTo(partFile)) {
+                val buf = ByteArray(STREAM_BUFFER_SIZE)
+                tmpFile.inputStream().use { src ->
+                    partFile.outputStream().use { dst ->
+                        copyStreamWithBuffer(src, dst, buf)
+                    }
+                }
+            }
+        } finally {
+            if (tmpFile.exists()) tmpFile.delete()
+        }
+        syncManifestModificationFlags(context)
+        return "Секция ${part.name} возвращена к оригиналу (${partFile.length()} Б)"
+    }
+
+    private fun extractSinglePartFromOriginal(context: Context, part: ManifestPart, destFile: File) {
+        val origFile = File(workDir(context), "original.bin")
+        require(origFile.exists()) { "Исходный .bin файл не найден" }
+        val buffer = ByteArray(STREAM_BUFFER_SIZE)
+        RandomAccessFile(origFile, "r").use { raf ->
+            val fileLen = raf.length()
+            require(part.offset in 0L until fileLen) {
+                "Смещение ${part.offset} для ${part.name} выходит за пределы файла"
+            }
+            val actualSize = minOf(part.size, fileLen - part.offset).coerceAtLeast(0L)
+            destFile.outputStream().use { out ->
+                copyRangeFromRaf(raf, part.offset, actualSize, out, buffer)
+            }
+        }
     }
 
     fun exportPartToUri(context: Context, partName: String, outputUri: Uri): String {
@@ -695,11 +835,33 @@ object FirmwareEngine {
             if (tmpPart.exists()) tmpPart.delete()
         }
 
+        syncManifestModificationFlags(context)
+
         return if (isDesa && totalWritten != maxSize) {
             "Секция $partName заменена ($totalWritten байт, размер пересчитается при сборке DESA)"
         } else {
             "Раздел $partName заменён ($totalWritten / $maxSize байт)"
         }
+    }
+
+    fun preparePreBuildSummary(context: Context): PreBuildSummary {
+        syncManifestModificationFlags(context)
+        val isDesa = isDesaWorkspace(context)
+        val parts = readManifestParts(context)
+        val anySizeChanged = parts.any { it.isExtracted && it.extractedSize != null && it.extractedSize != it.size }
+        val modifiedCount = parts.count { it.isModified }
+        val oversized = if (isDesa) {
+            emptyList()
+        } else {
+            parts.filter { it.isExtracted && (it.extractedSize ?: 0L) > it.size }
+        }
+        return PreBuildSummary(
+            isDesa = isDesa,
+            parts = parts,
+            anySizeChanged = anySizeChanged,
+            modifiedCount = modifiedCount,
+            oversizedParts = oversized
+        )
     }
 
     fun repackToUri(context: Context, outputUri: Uri): String {
@@ -973,6 +1135,89 @@ object FirmwareEngine {
             sectionSize = sz,
             entry = entry
         )
+    }
+
+    fun readZipSectionEntryTextForEdit(
+        context: Context,
+        sourceFile: File?,
+        part: ManifestPart?,
+        baseOffset: Long,
+        sectionSize: Long,
+        entry: ZipSectionEntry
+    ): String {
+        val (file, off, sz) = resolveZipSectionSource(context, sourceFile, part, baseOffset, sectionSize)
+        return ZipSectionReader.readEntryTextForEdit(
+            sourceFile = file,
+            baseOffset = off,
+            sectionSize = sz,
+            entry = entry
+        )
+    }
+
+    fun saveTextToZipSectionEntry(
+        context: Context,
+        part: ManifestPart,
+        entry: ZipSectionEntry,
+        newText: String
+    ): List<ZipSectionEntry> {
+        val partFile = ensurePartExtractedToWorkspace(context, part)
+        ZipSectionReader.replaceEntryText(
+            zipFile = partFile,
+            entryPath = entry.fileName,
+            newText = newText,
+            compressionMethodCode = entry.compressionMethod
+        )
+        syncManifestModificationFlags(context)
+        return ZipSectionReader.listEntriesFromPartFile(partFile)
+    }
+
+    fun replaceZipSectionEntryFromUri(
+        context: Context,
+        part: ManifestPart,
+        entry: ZipSectionEntry,
+        inputUri: Uri
+    ): List<ZipSectionEntry> {
+        val partFile = ensurePartExtractedToWorkspace(context, part)
+        context.contentResolver.openInputStream(inputUri)?.use { input ->
+            ZipSectionReader.replaceOrAddEntryFromStream(
+                zipFile = partFile,
+                entryPath = entry.fileName,
+                input = input,
+                compressionMethodCode = entry.compressionMethod
+            )
+        } ?: error("Не удалось открыть выбранный файл для замены")
+        syncManifestModificationFlags(context)
+        return ZipSectionReader.listEntriesFromPartFile(partFile)
+    }
+
+    fun addFileToZipSectionFromUri(
+        context: Context,
+        part: ManifestPart,
+        entryPath: String,
+        inputUri: Uri
+    ): List<ZipSectionEntry> {
+        val partFile = ensurePartExtractedToWorkspace(context, part)
+        context.contentResolver.openInputStream(inputUri)?.use { input ->
+            ZipSectionReader.replaceOrAddEntryFromStream(
+                zipFile = partFile,
+                entryPath = entryPath,
+                input = input,
+                compressionMethodCode = null
+            )
+        } ?: error("Не удалось открыть выбранный файл для добавления")
+        syncManifestModificationFlags(context)
+        return ZipSectionReader.listEntriesFromPartFile(partFile)
+    }
+
+    fun deleteZipSectionEntry(
+        context: Context,
+        part: ManifestPart,
+        entry: ZipSectionEntry
+    ): List<ZipSectionEntry> {
+        val partFile = ensurePartExtractedToWorkspace(context, part)
+        ZipSectionReader.deleteEntry(partFile, entry.fileName)
+        syncManifestModificationFlags(context)
+        return ZipSectionReader.listEntriesFromPartFile(partFile)
     }
 
     fun exportZipSectionEntryToUri(
@@ -1610,6 +1855,7 @@ object FirmwareEngine {
         val desa = analysis.desaInfo
         val payload = analysis.payloadInfo
 
+        val shaBuf = ByteArray(STREAM_BUFFER_SIZE)
         RandomAccessFile(origFile, "r").use { raf ->
             if (desa != null) {
                 for (entry in desa.entries) {
@@ -1626,6 +1872,11 @@ object FirmwareEngine {
                         partName = fileName,
                         isZipHint = entry.isZip
                     )
+                    val origSha = if (entry.offset in 0L until fileLen && safeSize > 0L) {
+                        computeRangeSha256(raf, entry.offset, safeSize, shaBuf)
+                    } else {
+                        ""
+                    }
                     partsArray.put(JSONObject().apply {
                         put("name", fileName)
                         put("offset", entry.offset)
@@ -1634,6 +1885,8 @@ object FirmwareEngine {
                         put("desa_id", entry.id)
                         put("desa_flags", entry.flags)
                         put("is_zip", entry.isZip)
+                        put("orig_sha256", origSha)
+                        put("isModified", false)
                         put("category", cls.category.name)
                         put("friendly_title", cls.friendlyTitle)
                         put("summary", cls.summary)
@@ -1648,6 +1901,8 @@ object FirmwareEngine {
                         put("size", p.sizeBytes)
                         put("pad_byte", 0)
                         put("is_zip", false)
+                        put("orig_sha256", p.expectedSha256Hex.orEmpty())
+                        put("isModified", false)
                         put("category", p.category.name)
                         put("friendly_title", p.imgFileName)
                         put("summary", p.summary)
@@ -1658,12 +1913,15 @@ object FirmwareEngine {
                 val partSize = minOf(4096L, fileLen)
                 val isZip = hasZipMagicAtOffset(raf, 0L, fileLen)
                 val cls = PartClassifier.classifyFromFile(raf, 0L, partSize, "header.bin", isZip)
+                val origSha = if (partSize > 0L) computeRangeSha256(raf, 0L, partSize, shaBuf) else ""
                 partsArray.put(JSONObject().apply {
                     put("name", "header.bin")
                     put("offset", 0L)
                     put("size", partSize)
                     put("pad_byte", 0)
                     put("is_zip", isZip)
+                    put("orig_sha256", origSha)
+                    put("isModified", false)
                     put("category", cls.category.name)
                     put("friendly_title", cls.friendlyTitle)
                     put("summary", cls.summary)
@@ -1695,12 +1953,19 @@ object FirmwareEngine {
                         "%02d_%s_0x%x.bin".format(Locale.US, i, label, start)
                     }
                     val cls = PartClassifier.classifyFromFile(raf, start, partSize, baseName, isZip)
+                    val origSha = if (start in 0L until fileLen && partSize > 0L) {
+                        computeRangeSha256(raf, start, minOf(partSize, fileLen - start), shaBuf)
+                    } else {
+                        ""
+                    }
                     partsArray.put(JSONObject().apply {
                         put("name", baseName)
                         put("offset", start)
                         put("size", partSize)
                         put("pad_byte", 0)
                         put("is_zip", isZip)
+                        put("orig_sha256", origSha)
+                        put("isModified", false)
                         put("category", cls.category.name)
                         put("friendly_title", cls.friendlyTitle)
                         put("summary", cls.summary)
@@ -1904,6 +2169,37 @@ object FirmwareEngine {
             output.write(buffer, 0, read)
             remaining -= read.toLong()
         }
+    }
+
+    private fun computeRangeSha256(
+        raf: RandomAccessFile,
+        offset: Long,
+        length: Long,
+        buffer: ByteArray
+    ): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        raf.seek(offset)
+        var remaining = length
+        while (remaining > 0L) {
+            val toRead = minOf(remaining, buffer.size.toLong()).toInt()
+            val read = raf.read(buffer, 0, toRead)
+            if (read <= 0) break
+            digest.update(buffer, 0, read)
+            remaining -= read.toLong()
+        }
+        return digest.digest().joinToString("") { "%02x".format(Locale.US, it) }
+    }
+
+    private fun computeFileSha256(file: File, buffer: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            while (true) {
+                val read = input.read(buffer)
+                if (read <= 0) break
+                digest.update(buffer, 0, read)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(Locale.US, it) }
     }
 
     private fun streamsEqual(

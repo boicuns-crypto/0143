@@ -2,9 +2,14 @@ package com.example.ui
 
 import android.app.Application
 import android.net.Uri
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.fwtool.AnalysisResult
+import com.example.fwtool.ApkEngine
+import com.example.fwtool.ApkResourceEntry
+import com.example.fwtool.ApkSessionData
+import com.example.fwtool.ApkSigner
 import com.example.fwtool.ArchiveContainerType
 import com.example.fwtool.DeepScanHit
 import com.example.fwtool.EntryPreviewData
@@ -16,6 +21,7 @@ import com.example.fwtool.PayloadEngine
 import com.example.fwtool.PayloadExtractionResult
 import com.example.fwtool.PayloadManifestInfo
 import com.example.fwtool.PayloadPartition
+import com.example.fwtool.PreBuildSummary
 import com.example.fwtool.WrongZipPasswordException
 import com.example.fwtool.ZipArchiveHelper
 import com.example.fwtool.ZipEntryInfo
@@ -68,11 +74,17 @@ data class ZipSectionViewerState(
     val part: ManifestPart,
     val stack: List<ArchiveLevel> = emptyList(),
     val isLoading: Boolean = false,
+    val isMutating: Boolean = false,
     val error: String? = null,
     val hexFallbackHit: DeepScanHit? = null
 ) {
     val currentLevel: ArchiveLevel? get() = stack.lastOrNull()
     val canGoBack: Boolean get() = stack.size > 1
+    val isEditableWorkspaceSection: Boolean
+        get() = stack.size == 1 &&
+            currentLevel?.sourceFile == null &&
+            currentLevel?.containerType == ArchiveContainerType.ZIP &&
+            hexFallbackHit == null
 }
 
 data class ZipEntryViewerState(
@@ -85,6 +97,11 @@ data class ZipEntryViewerState(
     val isHexMode: Boolean = false,
     val isLoading: Boolean = false,
     val isExporting: Boolean = false,
+    val isEditableSection: Boolean = false,
+    val isTextEditable: Boolean = false,
+    val isEditingText: Boolean = false,
+    val editableText: String = "",
+    val isSavingEdit: Boolean = false,
     val error: String? = null
 )
 
@@ -99,6 +116,14 @@ data class DeepScanDialogState(
     val error: String? = null
 )
 
+data class DeepScanHexDialogState(
+    val title: String,
+    val offset: Long,
+    val rows: List<HexRow> = emptyList(),
+    val isLoading: Boolean = false,
+    val error: String? = null
+)
+
 data class PayloadViewerState(
     val sourceTitle: String,
     val payloadFile: File,
@@ -107,6 +132,44 @@ data class PayloadViewerState(
     val extractingPartitionName: String? = null,
     val extractProgress: Float? = null,
     val lastExtractionResult: PayloadExtractionResult? = null,
+    val error: String? = null
+)
+
+enum class ApkEditorTab {
+    INFO,
+    RESOURCES,
+    FILES
+}
+
+data class ApkImagePreviewState(
+    val entry: ZipSectionEntry,
+    val width: Int,
+    val height: Int,
+    val bitmap: ImageBitmap?
+)
+
+data class ApkFilePreviewState(
+    val entry: ZipSectionEntry,
+    val preview: EntryPreviewData? = null,
+    val isHexMode: Boolean = false,
+    val isTextEditable: Boolean = false,
+    val isEditingText: Boolean = false,
+    val editableText: String = "",
+    val isLoading: Boolean = false,
+    val isSaving: Boolean = false,
+    val error: String? = null
+)
+
+data class ApkEditorState(
+    val session: ApkSessionData? = null,
+    val selectedTab: ApkEditorTab = ApkEditorTab.INFO,
+    val isLoading: Boolean = false,
+    val isMutating: Boolean = false,
+    val isSigning: Boolean = false,
+    val isModifiedSinceSign: Boolean = false,
+    val busyMessage: String? = null,
+    val imagePreview: ApkImagePreviewState? = null,
+    val filePreview: ApkFilePreviewState? = null,
     val error: String? = null
 )
 
@@ -129,7 +192,10 @@ data class FirmwareUiState(
     val zipSectionViewer: ZipSectionViewerState? = null,
     val zipEntryViewer: ZipEntryViewerState? = null,
     val deepScanDialog: DeepScanDialogState? = null,
+    val deepScanHexDialog: DeepScanHexDialogState? = null,
+    val preBuildSummary: PreBuildSummary? = null,
     val payloadViewer: PayloadViewerState? = null,
+    val apkEditor: ApkEditorState? = null,
     val payloadExtractPartitionName: String? = null,
     val payloadExtractProgress: Float? = null,
     val payloadLastResult: PayloadExtractionResult? = null,
@@ -560,10 +626,11 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                 runCatching {
                     val extracted = FirmwareEngine.unpackParts(app)
                     val parts = FirmwareEngine.readManifestParts(app)
-                    extracted to parts
+                    val manifestText = FirmwareEngine.readManifestText(app)
+                    Triple(extracted, parts, manifestText)
                 }
             }
-            result.onSuccess { (extracted, parts) ->
+            result.onSuccess { (extracted, parts, manifestText) ->
                 val log = "Извлечено разделов (${extracted.size}):\n" +
                     extracted.joinToString("\n") { "  • $it" }
                 _uiState.update {
@@ -572,6 +639,7 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                         progress = null,
                         progressMessage = null,
                         parts = parts,
+                        manifestDraft = if (it.manifestDirty) it.manifestDraft else manifestText,
                         logText = log,
                         snackbarMessage = "Распаковано разделов: ${extracted.size}"
                     )
@@ -644,22 +712,71 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                 runCatching {
                     val msg = FirmwareEngine.replacePartFromUri(app, partName, maxSize, inputUri)
                     val parts = FirmwareEngine.readManifestParts(app)
-                    msg to parts
+                    val manifestText = FirmwareEngine.readManifestText(app)
+                    Triple(msg, parts, manifestText)
                 }
             }
-            result.onSuccess { (msg, parts) ->
+            result.onSuccess { (msg, parts, manifestText) ->
                 _uiState.update {
                     it.copy(
                         isBusy = false,
                         progress = null,
                         progressMessage = null,
                         parts = parts,
+                        manifestDraft = if (it.manifestDirty) it.manifestDraft else manifestText,
                         logText = msg,
                         snackbarMessage = msg
                     )
                 }
             }.onFailure { err ->
                 val msg = "Ошибка замены: ${err.message}"
+                _uiState.update {
+                    it.copy(
+                        isBusy = false,
+                        progress = null,
+                        progressMessage = null,
+                        logText = msg,
+                        errorMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun revertPart(part: ManifestPart) {
+        if (!_uiState.value.hasOriginal || _uiState.value.isBusy) return
+        _uiState.update {
+            it.copy(
+                isBusy = true,
+                progress = null,
+                progressMessage = "Откат секции ${part.name} к оригиналу…",
+                errorMessage = null
+            )
+        }
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val msg = FirmwareEngine.revertPartToOriginal(app, part)
+                    val parts = FirmwareEngine.readManifestParts(app)
+                    val manifestText = FirmwareEngine.readManifestText(app)
+                    Triple(msg, parts, manifestText)
+                }
+            }
+            result.onSuccess { (msg, parts, manifestText) ->
+                _uiState.update {
+                    it.copy(
+                        isBusy = false,
+                        progress = null,
+                        progressMessage = null,
+                        parts = parts,
+                        manifestDraft = if (it.manifestDirty) it.manifestDraft else manifestText,
+                        logText = msg,
+                        snackbarMessage = msg
+                    )
+                }
+            }.onFailure { err ->
+                val msg = "Ошибка отката ${part.name}: ${err.message}"
                 _uiState.update {
                     it.copy(
                         isBusy = false,
@@ -767,10 +884,59 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun openPreBuildSummary() {
+        if (!_uiState.value.hasOriginal || _uiState.value.isBusy) return
+        _uiState.update {
+            it.copy(
+                isBusy = true,
+                progress = null,
+                progressMessage = "Проверка секций перед сборкой…",
+                errorMessage = null
+            )
+        }
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val summary = FirmwareEngine.preparePreBuildSummary(app)
+                    val manifestText = FirmwareEngine.readManifestText(app)
+                    summary to manifestText
+                }
+            }
+            result.onSuccess { (summary, manifestText) ->
+                _uiState.update {
+                    it.copy(
+                        isBusy = false,
+                        progress = null,
+                        progressMessage = null,
+                        parts = summary.parts,
+                        manifestDraft = if (it.manifestDirty) it.manifestDraft else manifestText,
+                        preBuildSummary = summary
+                    )
+                }
+            }.onFailure { err ->
+                val msg = "Ошибка проверки секций: ${err.message}"
+                _uiState.update {
+                    it.copy(
+                        isBusy = false,
+                        progress = null,
+                        progressMessage = null,
+                        errorMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun dismissPreBuildSummary() {
+        _uiState.update { it.copy(preBuildSummary = null) }
+    }
+
     fun repackToUri(outputUri: Uri) {
         if (!_uiState.value.hasOriginal || _uiState.value.isBusy) return
         _uiState.update {
             it.copy(
+                preBuildSummary = null,
                 isBusy = true,
                 progress = null,
                 progressMessage = "Потоковая сборка образа .bin…",
@@ -894,6 +1060,9 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
     fun openZipEntryViewer(entry: ZipSectionEntry) {
         val viewer = _uiState.value.zipSectionViewer ?: return
         val level = viewer.currentLevel ?: return
+        val editableSection = viewer.isEditableWorkspaceSection && !entry.isEncrypted
+        val textEditable = editableSection &&
+            ZipSectionReader.isTextEditableCandidate(entry.fileName, entry.uncompressedSize)
         _uiState.update {
             it.copy(
                 zipEntryViewer = ZipEntryViewerState(
@@ -903,7 +1072,9 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                     sectionSize = level.sectionSize,
                     entry = entry,
                     isHexMode = !entry.isTextPreviewable,
-                    isLoading = true
+                    isLoading = true,
+                    isEditableSection = editableSection,
+                    isTextEditable = textEditable
                 )
             )
         }
@@ -951,6 +1122,318 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
             state.copy(zipEntryViewer = current.copy(isHexMode = isHexMode))
         }
     }
+
+    fun startEditingZipEntryText() {
+        val current = _uiState.value.zipEntryViewer ?: return
+        if (!current.isTextEditable || current.isSavingEdit) return
+        _uiState.update { state ->
+            state.copy(
+                zipEntryViewer = state.zipEntryViewer?.copy(
+                    isLoading = true,
+                    error = null
+                )
+            )
+        }
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    FirmwareEngine.readZipSectionEntryTextForEdit(
+                        context = app,
+                        sourceFile = current.sourceFile,
+                        part = current.part,
+                        baseOffset = current.baseOffset,
+                        sectionSize = current.sectionSize,
+                        entry = current.entry
+                    )
+                }
+            }
+            result.onSuccess { fullText ->
+                _uiState.update { state ->
+                    val cur = state.zipEntryViewer ?: return@update state
+                    state.copy(
+                        zipEntryViewer = cur.copy(
+                            isLoading = false,
+                            isEditingText = true,
+                            editableText = fullText,
+                            error = null
+                        )
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update { state ->
+                    val cur = state.zipEntryViewer ?: return@update state
+                    state.copy(
+                        zipEntryViewer = cur.copy(
+                            isLoading = false,
+                            error = err.message ?: "Не удалось открыть файл для редактирования"
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun updateZipEntryEditableText(text: String) {
+        _uiState.update { state ->
+            val cur = state.zipEntryViewer ?: return@update state
+            state.copy(zipEntryViewer = cur.copy(editableText = text))
+        }
+    }
+
+    fun cancelEditingZipEntryText() {
+        _uiState.update { state ->
+            val cur = state.zipEntryViewer ?: return@update state
+            state.copy(zipEntryViewer = cur.copy(isEditingText = false, error = null))
+        }
+    }
+
+    fun saveZipEntryTextToArchive() {
+        val current = _uiState.value.zipEntryViewer ?: return
+        if (!current.isEditableSection || current.isSavingEdit) return
+        _uiState.update { state ->
+            state.copy(
+                zipEntryViewer = state.zipEntryViewer?.copy(isSavingEdit = true, error = null)
+            )
+        }
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val updatedEntries = FirmwareEngine.saveTextToZipSectionEntry(
+                        context = app,
+                        part = current.part,
+                        entry = current.entry,
+                        newText = current.editableText
+                    )
+                    val refreshedEntry = updatedEntries.firstOrNull { it.fileName == current.entry.fileName }
+                        ?: current.entry
+                    val refreshedPreview = FirmwareEngine.readZipSectionEntryPreview(
+                        context = app,
+                        sourceFile = null,
+                        part = current.part,
+                        baseOffset = current.part.offset,
+                        sectionSize = current.part.size,
+                        entry = refreshedEntry
+                    )
+                    val parts = FirmwareEngine.readManifestParts(app)
+                    val manifestText = FirmwareEngine.readManifestText(app)
+                    listOf(updatedEntries, refreshedEntry, refreshedPreview, parts, manifestText)
+                }
+            }
+            result.onSuccess { data ->
+                @Suppress("UNCHECKED_CAST")
+                val updatedEntries = data[0] as List<ZipSectionEntry>
+                val refreshedEntry = data[1] as ZipSectionEntry
+                val refreshedPreview = data[2] as EntryPreviewData
+                @Suppress("UNCHECKED_CAST")
+                val parts = data[3] as List<ManifestPart>
+                val manifestText = data[4] as String
+                val updatedPart = parts.firstOrNull { it.name == current.part.name } ?: current.part
+                val msg = "Сохранено в ${current.part.name}: ${current.entry.displayName}"
+                _uiState.update { state ->
+                    val curSection = state.zipSectionViewer?.let { sv ->
+                        val updatedStack = if (sv.stack.isNotEmpty()) {
+                            sv.stack.mapIndexed { idx, lvl ->
+                                if (idx == 0) lvl.copy(entries = updatedEntries) else lvl
+                            }
+                        } else {
+                            sv.stack
+                        }
+                        sv.copy(part = updatedPart, stack = updatedStack)
+                    }
+                    state.copy(
+                        parts = parts,
+                        manifestDraft = if (state.manifestDirty) state.manifestDraft else manifestText,
+                        zipSectionViewer = curSection,
+                        zipEntryViewer = state.zipEntryViewer?.copy(
+                            part = updatedPart,
+                            entry = refreshedEntry,
+                            preview = refreshedPreview,
+                            isEditingText = false,
+                            isSavingEdit = false,
+                            isHexMode = false,
+                            error = null
+                        ),
+                        logText = msg,
+                        snackbarMessage = msg
+                    )
+                }
+            }.onFailure { err ->
+                val msg = "Ошибка сохранения в архив: ${err.message}"
+                _uiState.update { state ->
+                    state.copy(
+                        zipEntryViewer = state.zipEntryViewer?.copy(
+                            isSavingEdit = false,
+                            error = msg
+                        ),
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun replaceZipSectionEntry(entry: ZipSectionEntry, inputUri: Uri) {
+        val viewer = _uiState.value.zipSectionViewer ?: return
+        if (!viewer.isEditableWorkspaceSection || viewer.isMutating) return
+        _uiState.update { state ->
+            state.copy(
+                zipSectionViewer = state.zipSectionViewer?.copy(isMutating = true, error = null)
+            )
+        }
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val updatedEntries = FirmwareEngine.replaceZipSectionEntryFromUri(
+                        context = app,
+                        part = viewer.part,
+                        entry = entry,
+                        inputUri = inputUri
+                    )
+                    val parts = FirmwareEngine.readManifestParts(app)
+                    val manifestText = FirmwareEngine.readManifestText(app)
+                    Triple(updatedEntries, parts, manifestText)
+                }
+            }
+            result.onSuccess { (updatedEntries, parts, manifestText) ->
+                val updatedPart = parts.firstOrNull { it.name == viewer.part.name } ?: viewer.part
+                val msg = "Файл ${entry.displayName} заменён в ${viewer.part.name}"
+                _uiState.update { state ->
+                    val curSection = state.zipSectionViewer?.let { sv ->
+                        val updatedStack = sv.stack.mapIndexed { idx, lvl ->
+                            if (idx == 0) lvl.copy(entries = updatedEntries) else lvl
+                        }
+                        sv.copy(part = updatedPart, stack = updatedStack, isMutating = false)
+                    }
+                    state.copy(
+                        parts = parts,
+                        manifestDraft = if (state.manifestDirty) state.manifestDraft else manifestText,
+                        zipSectionViewer = curSection,
+                        logText = msg,
+                        snackbarMessage = msg
+                    )
+                }
+            }.onFailure { err ->
+                val msg = "Ошибка замены файла в ZIP: ${err.message}"
+                _uiState.update { state ->
+                    state.copy(
+                        zipSectionViewer = state.zipSectionViewer?.copy(isMutating = false),
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun addFileToZipSection(entryPath: String, inputUri: Uri) {
+        val viewer = _uiState.value.zipSectionViewer ?: return
+        if (!viewer.isEditableWorkspaceSection || viewer.isMutating) return
+        _uiState.update { state ->
+            state.copy(
+                zipSectionViewer = state.zipSectionViewer?.copy(isMutating = true, error = null)
+            )
+        }
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val updatedEntries = FirmwareEngine.addFileToZipSectionFromUri(
+                        context = app,
+                        part = viewer.part,
+                        entryPath = entryPath,
+                        inputUri = inputUri
+                    )
+                    val parts = FirmwareEngine.readManifestParts(app)
+                    val manifestText = FirmwareEngine.readManifestText(app)
+                    Triple(updatedEntries, parts, manifestText)
+                }
+            }
+            result.onSuccess { (updatedEntries, parts, manifestText) ->
+                val updatedPart = parts.firstOrNull { it.name == viewer.part.name } ?: viewer.part
+                val msg = "Добавлен файл $entryPath в ${viewer.part.name}"
+                _uiState.update { state ->
+                    val curSection = state.zipSectionViewer?.let { sv ->
+                        val updatedStack = sv.stack.mapIndexed { idx, lvl ->
+                            if (idx == 0) lvl.copy(entries = updatedEntries) else lvl
+                        }
+                        sv.copy(part = updatedPart, stack = updatedStack, isMutating = false)
+                    }
+                    state.copy(
+                        parts = parts,
+                        manifestDraft = if (state.manifestDirty) state.manifestDraft else manifestText,
+                        zipSectionViewer = curSection,
+                        logText = msg,
+                        snackbarMessage = msg
+                    )
+                }
+            }.onFailure { err ->
+                val msg = "Ошибка добавления файла в ZIP: ${err.message}"
+                _uiState.update { state ->
+                    state.copy(
+                        zipSectionViewer = state.zipSectionViewer?.copy(isMutating = false),
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun deleteZipSectionEntry(entry: ZipSectionEntry) {
+        val viewer = _uiState.value.zipSectionViewer ?: return
+        if (!viewer.isEditableWorkspaceSection || viewer.isMutating) return
+        _uiState.update { state ->
+            state.copy(
+                zipSectionViewer = state.zipSectionViewer?.copy(isMutating = true, error = null)
+            )
+        }
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val updatedEntries = FirmwareEngine.deleteZipSectionEntry(
+                        context = app,
+                        part = viewer.part,
+                        entry = entry
+                    )
+                    val parts = FirmwareEngine.readManifestParts(app)
+                    val manifestText = FirmwareEngine.readManifestText(app)
+                    Triple(updatedEntries, parts, manifestText)
+                }
+            }
+            result.onSuccess { (updatedEntries, parts, manifestText) ->
+                val updatedPart = parts.firstOrNull { it.name == viewer.part.name } ?: viewer.part
+                val msg = "Удалён файл ${entry.displayName} из ${viewer.part.name}"
+                _uiState.update { state ->
+                    val curSection = state.zipSectionViewer?.let { sv ->
+                        val updatedStack = sv.stack.mapIndexed { idx, lvl ->
+                            if (idx == 0) lvl.copy(entries = updatedEntries) else lvl
+                        }
+                        sv.copy(part = updatedPart, stack = updatedStack, isMutating = false)
+                    }
+                    state.copy(
+                        parts = parts,
+                        manifestDraft = if (state.manifestDirty) state.manifestDraft else manifestText,
+                        zipSectionViewer = curSection,
+                        logText = msg,
+                        snackbarMessage = msg
+                    )
+                }
+            }.onFailure { err ->
+                val msg = "Ошибка удаления файла из ZIP: ${err.message}"
+                _uiState.update { state ->
+                    state.copy(
+                        zipSectionViewer = state.zipSectionViewer?.copy(isMutating = false),
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun resolveDisplayNameForUri(uri: Uri): String =
+        FirmwareEngine.resolveDisplayName(getApplication(), uri)
 
     fun closeZipEntryViewer() {
         _uiState.update { it.copy(zipEntryViewer = null) }
@@ -1136,16 +1619,63 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun closeDeepScanDialog() {
-        _uiState.update { it.copy(deepScanDialog = null) }
+        _uiState.update { it.copy(deepScanDialog = null, deepScanHexDialog = null) }
         viewModelScope.launch(Dispatchers.IO) {
             FirmwareEngine.clearDeepScanCache(getApplication())
         }
     }
 
     fun inspectHexFromDeepScan(hit: DeepScanHit) {
-        val label = "${hit.signatureType} (0x%08X)".format(Locale.US, hit.absoluteOffset)
+        val title = "${hit.signatureType} (0x%08X)".format(Locale.US, hit.absoluteOffset)
         _uiState.update {
             it.copy(
+                zipEntryViewer = null,
+                zipSectionViewer = null,
+                deepScanHexDialog = DeepScanHexDialogState(
+                    title = title,
+                    offset = hit.absoluteOffset,
+                    isLoading = true
+                )
+            )
+        }
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    FirmwareEngine.readHexSlice(app, hit.absoluteOffset, 16 * 1024)
+                }
+            }
+            result.onSuccess { rows ->
+                _uiState.update { state ->
+                    state.copy(
+                        deepScanHexDialog = state.deepScanHexDialog?.copy(
+                            rows = rows,
+                            isLoading = false,
+                            error = if (rows.isEmpty()) "Не удалось прочитать байты по смещению 0x%08X".format(Locale.US, hit.absoluteOffset) else null
+                        )
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update { state ->
+                    state.copy(
+                        deepScanHexDialog = state.deepScanHexDialog?.copy(
+                            isLoading = false,
+                            error = err.message ?: "Ошибка чтения HEX-дампа"
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun closeDeepScanHexDialog() {
+        _uiState.update { it.copy(deepScanHexDialog = null) }
+    }
+
+    fun jumpToOverviewHexFromDeepScan(offset: Long, title: String) {
+        _uiState.update {
+            it.copy(
+                deepScanHexDialog = null,
                 zipEntryViewer = null,
                 zipSectionViewer = null,
                 deepScanDialog = null,
@@ -1157,7 +1687,7 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
             FirmwareEngine.clearNestedArchiveCache(app)
             FirmwareEngine.clearDeepScanCache(app)
         }
-        inspectHexAt(hit.absoluteOffset, label)
+        inspectHexAt(offset, title)
     }
 
     fun openDeepScanHitContents(hit: DeepScanHit) {
@@ -1220,7 +1750,8 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                             isLoading = false,
                             error = brokenMsg,
                             hexFallbackHit = hit
-                        )
+                        ),
+                        snackbarMessage = brokenMsg
                     )
                 }
             }
@@ -1472,6 +2003,758 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                     }
                 }
             }
+        }
+    }
+
+    fun openApkFromUri(uri: Uri) {
+        _uiState.update {
+            it.copy(
+                apkEditor = ApkEditorState(
+                    isLoading = true,
+                    busyMessage = "Потоковое чтение APK и разбор манифеста…"
+                )
+            )
+        }
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val displayName = FirmwareEngine.resolveDisplayName(app, uri)
+                    ApkEngine.openApkFromUri(app, uri, displayName)
+                }
+            }
+            result.onSuccess { session ->
+                _uiState.update {
+                    it.copy(
+                        apkEditor = ApkEditorState(session = session, isLoading = false),
+                        logText = "Открыт APK в редакторе: ${session.passport.appName} (${session.passport.packageName})"
+                    )
+                }
+            }.onFailure { err ->
+                val msg = "Не удалось открыть APK: ${err.message}"
+                _uiState.update {
+                    it.copy(
+                        apkEditor = ApkEditorState(
+                            isLoading = false,
+                            error = msg
+                        ),
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun openApkFromZipSectionEntry(entry: ZipSectionEntry) {
+        val viewer = _uiState.value.zipSectionViewer ?: return
+        val level = viewer.currentLevel ?: return
+        _uiState.update {
+            it.copy(
+                zipEntryViewer = null,
+                apkEditor = ApkEditorState(
+                    isLoading = true,
+                    busyMessage = "Извлечение ${entry.displayName} во временный кеш…"
+                )
+            )
+        }
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    ApkEngine.openApkFromZipSectionEntry(
+                        context = app,
+                        sourceFile = level.sourceFile,
+                        part = viewer.part,
+                        baseOffset = level.baseOffset,
+                        sectionSize = level.sectionSize,
+                        entry = entry
+                    )
+                }
+            }
+            result.onSuccess { session ->
+                _uiState.update {
+                    it.copy(
+                        apkEditor = ApkEditorState(session = session, isLoading = false),
+                        logText = "Открыт APK из секции ${viewer.part.name}: ${session.passport.appName} (${session.passport.packageName})"
+                    )
+                }
+            }.onFailure { err ->
+                val msg = "Не удалось открыть APK: ${err.message}"
+                _uiState.update {
+                    it.copy(
+                        apkEditor = ApkEditorState(isLoading = false, error = msg),
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun openApkFromDeepScanHit(hit: DeepScanHit) {
+        val dlg = _uiState.value.deepScanDialog ?: return
+        val part = dlg.part
+        _uiState.update {
+            it.copy(
+                apkEditor = ApkEditorState(
+                    isLoading = true,
+                    busyMessage = "Потоковое извлечение APK (0x%08X)…".format(Locale.US, hit.absoluteOffset)
+                )
+            )
+        }
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    ApkEngine.openApkFromDeepScanHit(app, part, hit)
+                }
+            }
+            result.onSuccess { session ->
+                _uiState.update {
+                    it.copy(
+                        apkEditor = ApkEditorState(session = session, isLoading = false),
+                        logText = "Открыт APK из глубокого анализа: ${session.passport.appName} (${session.passport.packageName})"
+                    )
+                }
+            }.onFailure { err ->
+                val msg = err.message ?: ZipSectionReader.BROKEN_ZIP_FRAGMENT_ERROR
+                _uiState.update {
+                    it.copy(
+                        apkEditor = ApkEditorState(isLoading = false, error = msg),
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun selectApkEditorTab(tab: ApkEditorTab) {
+        _uiState.update { state ->
+            val editor = state.apkEditor ?: return@update state
+            state.copy(apkEditor = editor.copy(selectedTab = tab))
+        }
+    }
+
+    fun openApkResourceImage(resource: ApkResourceEntry) {
+        val editor = _uiState.value.apkEditor ?: return
+        val session = editor.session ?: return
+        _uiState.update {
+            it.copy(
+                apkEditor = editor.copy(
+                    isMutating = true,
+                    busyMessage = "Декодирование ${resource.entry.displayName}…"
+                )
+            )
+        }
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    ApkEngine.loadFullPreviewImage(session.workingApkFile, resource.entry)
+                }
+            }
+            result.onSuccess { (dims, bmp) ->
+                _uiState.update { state ->
+                    val cur = state.apkEditor ?: return@update state
+                    state.copy(
+                        apkEditor = cur.copy(
+                            isMutating = false,
+                            busyMessage = null,
+                            imagePreview = ApkImagePreviewState(
+                                entry = resource.entry,
+                                width = dims.first,
+                                height = dims.second,
+                                bitmap = bmp
+                            )
+                        )
+                    )
+                }
+            }.onFailure { err ->
+                val msg = "Не удалось открыть изображение: ${err.message}"
+                _uiState.update { state ->
+                    val cur = state.apkEditor ?: return@update state
+                    state.copy(
+                        apkEditor = cur.copy(isMutating = false, busyMessage = null),
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun closeApkImagePreview() {
+        _uiState.update { state ->
+            val cur = state.apkEditor ?: return@update state
+            state.copy(apkEditor = cur.copy(imagePreview = null))
+        }
+    }
+
+    fun openApkEntryFilePreview(entry: ZipSectionEntry, startInEditMode: Boolean = false) {
+        val editor = _uiState.value.apkEditor ?: return
+        val session = editor.session ?: return
+        val textEditable = !entry.isEncrypted &&
+            ZipSectionReader.isTextEditableCandidate(entry.fileName, entry.uncompressedSize)
+        _uiState.update {
+            it.copy(
+                apkEditor = editor.copy(
+                    filePreview = ApkFilePreviewState(
+                        entry = entry,
+                        isHexMode = !entry.isTextPreviewable && !startInEditMode,
+                        isTextEditable = textEditable,
+                        isLoading = true
+                    )
+                )
+            )
+        }
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val preview = ZipSectionReader.readEntryPreview(
+                        sourceFile = session.workingApkFile,
+                        baseOffset = 0L,
+                        sectionSize = session.workingApkFile.length(),
+                        entry = entry
+                    )
+                    val editText = if (startInEditMode && textEditable) {
+                        ApkEngine.readApkEntryTextForEdit(session.workingApkFile, entry)
+                    } else {
+                        null
+                    }
+                    preview to editText
+                }
+            }
+            result.onSuccess { (preview, editText) ->
+                _uiState.update { state ->
+                    val curEditor = state.apkEditor ?: return@update state
+                    val curPreview = curEditor.filePreview ?: return@update state
+                    state.copy(
+                        apkEditor = curEditor.copy(
+                            filePreview = curPreview.copy(
+                                preview = preview,
+                                isEditingText = editText != null,
+                                editableText = editText ?: "",
+                                isLoading = false,
+                                error = null
+                            )
+                        )
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update { state ->
+                    val curEditor = state.apkEditor ?: return@update state
+                    val curPreview = curEditor.filePreview ?: return@update state
+                    state.copy(
+                        apkEditor = curEditor.copy(
+                            filePreview = curPreview.copy(
+                                isLoading = false,
+                                error = err.message ?: "Не удалось прочитать файл"
+                            )
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun setApkFilePreviewHexMode(isHex: Boolean) {
+        _uiState.update { state ->
+            val curEditor = state.apkEditor ?: return@update state
+            val curPreview = curEditor.filePreview ?: return@update state
+            state.copy(apkEditor = curEditor.copy(filePreview = curPreview.copy(isHexMode = isHex)))
+        }
+    }
+
+    fun startEditingApkFileText() {
+        val editor = _uiState.value.apkEditor ?: return
+        val session = editor.session ?: return
+        val filePrev = editor.filePreview ?: return
+        if (!filePrev.isTextEditable || filePrev.isSaving) return
+        _uiState.update {
+            it.copy(
+                apkEditor = editor.copy(
+                    filePreview = filePrev.copy(isLoading = true, error = null)
+                )
+            )
+        }
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    ApkEngine.readApkEntryTextForEdit(session.workingApkFile, filePrev.entry)
+                }
+            }
+            result.onSuccess { text ->
+                _uiState.update { state ->
+                    val curEditor = state.apkEditor ?: return@update state
+                    val curPrev = curEditor.filePreview ?: return@update state
+                    state.copy(
+                        apkEditor = curEditor.copy(
+                            filePreview = curPrev.copy(
+                                isLoading = false,
+                                isEditingText = true,
+                                editableText = text,
+                                error = null
+                            )
+                        )
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update { state ->
+                    val curEditor = state.apkEditor ?: return@update state
+                    val curPrev = curEditor.filePreview ?: return@update state
+                    state.copy(
+                        apkEditor = curEditor.copy(
+                            filePreview = curPrev.copy(
+                                isLoading = false,
+                                error = err.message ?: "Не удалось открыть файл для редактирования"
+                            )
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun updateApkFileEditableText(text: String) {
+        _uiState.update { state ->
+            val curEditor = state.apkEditor ?: return@update state
+            val curPrev = curEditor.filePreview ?: return@update state
+            state.copy(apkEditor = curEditor.copy(filePreview = curPrev.copy(editableText = text)))
+        }
+    }
+
+    fun cancelEditingApkFileText() {
+        _uiState.update { state ->
+            val curEditor = state.apkEditor ?: return@update state
+            val curPrev = curEditor.filePreview ?: return@update state
+            state.copy(apkEditor = curEditor.copy(filePreview = curPrev.copy(isEditingText = false, error = null)))
+        }
+    }
+
+    fun saveApkFileText() {
+        val editor = _uiState.value.apkEditor ?: return
+        val session = editor.session ?: return
+        val filePrev = editor.filePreview ?: return
+        if (filePrev.isSaving) return
+
+        _uiState.update {
+            it.copy(
+                apkEditor = editor.copy(
+                    filePreview = filePrev.copy(isSaving = true, error = null)
+                )
+            )
+        }
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    ApkEngine.saveTextToApkEntry(
+                        apkFile = session.workingApkFile,
+                        entry = filePrev.entry,
+                        newText = filePrev.editableText
+                    )
+                    val refreshedSession = ApkEngine.refreshSession(app, session, signResult = null)
+                    val refreshedEntry = refreshedSession.allEntries.firstOrNull {
+                        it.fileName == filePrev.entry.fileName
+                    } ?: filePrev.entry
+                    val refreshedPreview = ZipSectionReader.readEntryPreview(
+                        sourceFile = refreshedSession.workingApkFile,
+                        baseOffset = 0L,
+                        sectionSize = refreshedSession.workingApkFile.length(),
+                        entry = refreshedEntry
+                    )
+                    Triple(refreshedSession, refreshedEntry, refreshedPreview)
+                }
+            }
+            result.onSuccess { (refreshedSession, refreshedEntry, refreshedPreview) ->
+                val msg = "Сохранён ресурс ${filePrev.entry.displayName} (требуется переподпись)"
+                _uiState.update { state ->
+                    val curEditor = state.apkEditor ?: return@update state
+                    state.copy(
+                        apkEditor = curEditor.copy(
+                            session = refreshedSession,
+                            isModifiedSinceSign = true,
+                            filePreview = curEditor.filePreview?.copy(
+                                entry = refreshedEntry,
+                                preview = refreshedPreview,
+                                isEditingText = false,
+                                isSaving = false,
+                                isHexMode = false,
+                                error = null
+                            )
+                        ),
+                        logText = msg,
+                        snackbarMessage = msg
+                    )
+                }
+            }.onFailure { err ->
+                val msg = "Ошибка сохранения в APK: ${err.message}"
+                _uiState.update { state ->
+                    val curEditor = state.apkEditor ?: return@update state
+                    state.copy(
+                        apkEditor = curEditor.copy(
+                            filePreview = curEditor.filePreview?.copy(isSaving = false, error = msg)
+                        ),
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun closeApkFilePreview() {
+        _uiState.update { state ->
+            val cur = state.apkEditor ?: return@update state
+            state.copy(apkEditor = cur.copy(filePreview = null))
+        }
+    }
+
+    fun replaceApkEntryFromUri(entry: ZipSectionEntry, inputUri: Uri) {
+        val editor = _uiState.value.apkEditor ?: return
+        val session = editor.session ?: return
+        if (editor.isMutating || editor.isSigning) return
+
+        _uiState.update {
+            it.copy(
+                apkEditor = editor.copy(
+                    isMutating = true,
+                    busyMessage = "Замена ${entry.displayName}…"
+                )
+            )
+        }
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    ApkEngine.replaceApkEntryFromUri(app, session.workingApkFile, entry, inputUri)
+                    val refreshed = ApkEngine.refreshSession(app, session, signResult = null)
+                    val updatedEntry = refreshed.allEntries.firstOrNull { it.fileName == entry.fileName }
+                    val updatedImage = if (editor.imagePreview?.entry?.fileName == entry.fileName && updatedEntry != null) {
+                        val (dims, bmp) = ApkEngine.loadFullPreviewImage(refreshed.workingApkFile, updatedEntry)
+                        ApkImagePreviewState(updatedEntry, dims.first, dims.second, bmp)
+                    } else {
+                        editor.imagePreview
+                    }
+                    refreshed to updatedImage
+                }
+            }
+            result.onSuccess { (refreshed, updatedImage) ->
+                val msg = "Заменён ресурс ${entry.displayName} (переподпишите APK)"
+                _uiState.update { state ->
+                    val cur = state.apkEditor ?: return@update state
+                    state.copy(
+                        apkEditor = cur.copy(
+                            session = refreshed,
+                            isMutating = false,
+                            busyMessage = null,
+                            isModifiedSinceSign = true,
+                            imagePreview = updatedImage
+                        ),
+                        logText = msg,
+                        snackbarMessage = msg
+                    )
+                }
+            }.onFailure { err ->
+                val msg = "Ошибка замены в APK: ${err.message}"
+                _uiState.update { state ->
+                    val cur = state.apkEditor ?: return@update state
+                    state.copy(
+                        apkEditor = cur.copy(isMutating = false, busyMessage = null),
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun addFileToApkFromUri(entryPath: String, inputUri: Uri) {
+        val editor = _uiState.value.apkEditor ?: return
+        val session = editor.session ?: return
+        if (editor.isMutating || editor.isSigning) return
+
+        _uiState.update {
+            it.copy(
+                apkEditor = editor.copy(
+                    isMutating = true,
+                    busyMessage = "Добавление $entryPath…"
+                )
+            )
+        }
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    ApkEngine.addFileToApkFromUri(app, session.workingApkFile, entryPath, inputUri)
+                    ApkEngine.refreshSession(app, session, signResult = null)
+                }
+            }
+            result.onSuccess { refreshed ->
+                val msg = "Добавлен файл $entryPath в APK (переподпишите APK)"
+                _uiState.update { state ->
+                    val cur = state.apkEditor ?: return@update state
+                    state.copy(
+                        apkEditor = cur.copy(
+                            session = refreshed,
+                            isMutating = false,
+                            busyMessage = null,
+                            isModifiedSinceSign = true
+                        ),
+                        logText = msg,
+                        snackbarMessage = msg
+                    )
+                }
+            }.onFailure { err ->
+                val msg = "Ошибка добавления файла в APK: ${err.message}"
+                _uiState.update { state ->
+                    val cur = state.apkEditor ?: return@update state
+                    state.copy(
+                        apkEditor = cur.copy(isMutating = false, busyMessage = null),
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun deleteApkEntry(entry: ZipSectionEntry) {
+        val editor = _uiState.value.apkEditor ?: return
+        val session = editor.session ?: return
+        if (editor.isMutating || editor.isSigning) return
+
+        _uiState.update {
+            it.copy(
+                apkEditor = editor.copy(
+                    isMutating = true,
+                    busyMessage = "Удаление ${entry.displayName}…"
+                )
+            )
+        }
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    ApkEngine.deleteApkEntry(session.workingApkFile, entry)
+                    ApkEngine.refreshSession(app, session, signResult = null)
+                }
+            }
+            result.onSuccess { refreshed ->
+                val msg = "Удалён файл ${entry.displayName} из APK"
+                _uiState.update { state ->
+                    val cur = state.apkEditor ?: return@update state
+                    state.copy(
+                        apkEditor = cur.copy(
+                            session = refreshed,
+                            isMutating = false,
+                            busyMessage = null,
+                            isModifiedSinceSign = true,
+                            imagePreview = if (cur.imagePreview?.entry?.fileName == entry.fileName) null else cur.imagePreview,
+                            filePreview = if (cur.filePreview?.entry?.fileName == entry.fileName) null else cur.filePreview
+                        ),
+                        logText = msg,
+                        snackbarMessage = msg
+                    )
+                }
+            }.onFailure { err ->
+                val msg = "Ошибка удаления из APK: ${err.message}"
+                _uiState.update { state ->
+                    val cur = state.apkEditor ?: return@update state
+                    state.copy(
+                        apkEditor = cur.copy(isMutating = false, busyMessage = null),
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun exportApkEntry(entry: ZipSectionEntry, outputUri: Uri) {
+        val editor = _uiState.value.apkEditor ?: return
+        val session = editor.session ?: return
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    ApkEngine.exportApkEntryToUri(app, session.workingApkFile, entry, outputUri)
+                }
+            }
+            result.onSuccess { bytes ->
+                val msg = "Экспортирован ресурс ${entry.displayName} ($bytes байт)"
+                _uiState.update { it.copy(logText = msg, snackbarMessage = msg) }
+            }.onFailure { err ->
+                val msg = "Ошибка экспорта ресурса: ${err.message}"
+                _uiState.update { it.copy(snackbarMessage = msg) }
+            }
+        }
+    }
+
+    fun signCurrentApk() {
+        val editor = _uiState.value.apkEditor ?: return
+        val session = editor.session ?: return
+        if (editor.isMutating || editor.isSigning) return
+
+        _uiState.update {
+            it.copy(
+                apkEditor = editor.copy(
+                    isSigning = true,
+                    busyMessage = "Переподпись APK (v1 + v2)…"
+                )
+            )
+        }
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val signResult = ApkSigner.signApkFile(
+                        context = app,
+                        apkFile = session.workingApkFile,
+                        minSdk = session.passport.minSdk ?: 14
+                    )
+                    val refreshed = ApkEngine.refreshSession(app, session, signResult = signResult)
+                    refreshed to signResult
+                }
+            }
+            result.onSuccess { (refreshed, signResult) ->
+                val detail = "${signResult.statusMessage}\nSHA-256: ${signResult.sha256}\nРазмер: ${signResult.signedSize} Б"
+                _uiState.update { state ->
+                    val cur = state.apkEditor ?: return@update state
+                    state.copy(
+                        apkEditor = cur.copy(
+                            session = refreshed,
+                            isSigning = false,
+                            busyMessage = null,
+                            isModifiedSinceSign = false
+                        ),
+                        logText = detail,
+                        snackbarMessage = signResult.statusMessage
+                    )
+                }
+            }.onFailure { err ->
+                val msg = "Ошибка подписи APK: ${err.message}"
+                _uiState.update { state ->
+                    val cur = state.apkEditor ?: return@update state
+                    state.copy(
+                        apkEditor = cur.copy(isSigning = false, busyMessage = null),
+                        logText = msg,
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun saveSignedApkToWorkspace() {
+        val editor = _uiState.value.apkEditor ?: return
+        val session = editor.session ?: return
+        if (!session.canSaveBackToWorkspace || editor.isMutating || editor.isSigning) return
+
+        _uiState.update {
+            it.copy(
+                apkEditor = editor.copy(
+                    isMutating = true,
+                    busyMessage = "Сохранение APK в секцию ${session.parentPart?.name.orEmpty()}…"
+                )
+            )
+        }
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val msg = ApkEngine.saveSignedApkToWorkspaceSection(app, session)
+                    val parts = FirmwareEngine.readManifestParts(app)
+                    val manifestText = FirmwareEngine.readManifestText(app)
+                    val parentPart = session.parentPart
+                    val updatedSectionEntries = if (parentPart != null) {
+                        FirmwareEngine.inspectZipSection(app, parentPart)
+                    } else {
+                        emptyList()
+                    }
+                    listOf(msg, parts, manifestText, updatedSectionEntries)
+                }
+            }
+            result.onSuccess { data ->
+                val msg = data[0] as String
+                @Suppress("UNCHECKED_CAST")
+                val parts = data[1] as List<ManifestPart>
+                val manifestText = data[2] as String
+                @Suppress("UNCHECKED_CAST")
+                val updatedSectionEntries = data[3] as List<ZipSectionEntry>
+
+                _uiState.update { state ->
+                    val updatedPart = parts.firstOrNull { it.name == session.parentPart?.name }
+                        ?: session.parentPart
+                    val updatedViewer = state.zipSectionViewer?.let { sv ->
+                        if (updatedPart != null && sv.part.name == updatedPart.name && sv.stack.isNotEmpty()) {
+                            val newStack = sv.stack.mapIndexed { idx, lvl ->
+                                if (idx == 0) lvl.copy(entries = updatedSectionEntries) else lvl
+                            }
+                            sv.copy(part = updatedPart, stack = newStack)
+                        } else {
+                            sv
+                        }
+                    }
+                    state.copy(
+                        parts = parts,
+                        manifestDraft = if (state.manifestDirty) state.manifestDraft else manifestText,
+                        zipSectionViewer = updatedViewer,
+                        apkEditor = state.apkEditor?.copy(isMutating = false, busyMessage = null),
+                        logText = msg,
+                        snackbarMessage = msg
+                    )
+                }
+            }.onFailure { err ->
+                val msg = "Ошибка сохранения APK в секцию: ${err.message}"
+                _uiState.update { state ->
+                    state.copy(
+                        apkEditor = state.apkEditor?.copy(isMutating = false, busyMessage = null),
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun exportCurrentApkToUri(outputUri: Uri) {
+        val editor = _uiState.value.apkEditor ?: return
+        val session = editor.session ?: return
+        if (editor.isMutating || editor.isSigning) return
+
+        _uiState.update {
+            it.copy(
+                apkEditor = editor.copy(
+                    isMutating = true,
+                    busyMessage = "Экспорт ${session.displayName}…"
+                )
+            )
+        }
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    ApkEngine.exportApkToUri(app, session.workingApkFile, outputUri)
+                }
+            }
+            result.onSuccess { bytes ->
+                val msg = "APK сохранён: ${session.displayName} ($bytes байт)"
+                _uiState.update { state ->
+                    state.copy(
+                        apkEditor = state.apkEditor?.copy(isMutating = false, busyMessage = null),
+                        logText = msg,
+                        snackbarMessage = msg
+                    )
+                }
+            }.onFailure { err ->
+                val msg = "Ошибка экспорта APK: ${err.message}"
+                _uiState.update { state ->
+                    state.copy(
+                        apkEditor = state.apkEditor?.copy(isMutating = false, busyMessage = null),
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun closeApkEditor() {
+        _uiState.update { it.copy(apkEditor = null) }
+        viewModelScope.launch(Dispatchers.IO) {
+            ApkEngine.clearApkEditorCache(getApplication())
         }
     }
 
