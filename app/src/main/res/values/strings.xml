@@ -139,6 +139,8 @@
     <string name="arsc_apply_translation">Применить перевод</string>
     <string name="arsc_only_untranslated">Только не переведённые</string>
     <string name="arsc_only_ui_strings">Только интерфейс (UI)</string>
+    <string name="arsc_only_chinese">Только китайский (中文)</string>
+    <string name="arsc_source_lang_label">Исходный язык</string>
     <string name="arsc_stop_translate">Стоп</string>
     <string name="arsc_placeholder_warning">Проверьте спецсимволы (%s, %d, \\n)</string>
 

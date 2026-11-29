@@ -809,6 +809,7 @@ fun FirmwareToolScreen(
                 onLoadArscStrings = viewModel::loadArscStrings,
                 onToggleArscOnlyUntranslated = viewModel::toggleArscOnlyUntranslated,
                 onToggleArscOnlyUiStrings = viewModel::toggleArscOnlyUiStrings,
+                onToggleArscOnlyChinese = viewModel::toggleArscOnlyChinese,
                 onUpdateArscTranslation = viewModel::updateArscTranslation,
                 onAutoTranslateArsc = viewModel::autoTranslateArscStrings,
                 onStopAutoTranslateArsc = viewModel::stopAutoTranslateArsc,

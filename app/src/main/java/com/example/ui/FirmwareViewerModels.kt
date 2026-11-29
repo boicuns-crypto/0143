@@ -71,6 +71,7 @@ data class ArscTranslatorState(
     val items: List<ArscStringItem> = emptyList(),
     val onlyUntranslated: Boolean = true,
     val onlyUiStrings: Boolean = true,
+    val onlyChinese: Boolean = false,
     val isLoading: Boolean = false,
     val isTranslating: Boolean = false,
     val translateProgress: Float? = null,

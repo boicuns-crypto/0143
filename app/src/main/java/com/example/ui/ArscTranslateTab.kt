@@ -64,6 +64,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
+import com.example.fwtool.ArscSourceLanguage
 import com.example.fwtool.ArscStringItem
 import com.example.fwtool.ArscTranslateEngineMode
 import com.example.fwtool.ArscTranslateSettings
@@ -78,6 +79,7 @@ fun ApkTranslateTabContent(
     onLoadStrings: () -> Unit,
     onToggleOnlyUntranslated: (Boolean) -> Unit,
     onToggleOnlyUiStrings: (Boolean) -> Unit,
+    onToggleOnlyChinese: (Boolean) -> Unit,
     onUpdateStringTranslation: (Int, String) -> Unit,
     onAutoTranslateVisible: (List<ArscStringItem>) -> Unit,
     onStopAutoTranslate: () -> Unit,
@@ -134,16 +136,26 @@ fun ApkTranslateTabContent(
         return
     }
 
-    val filtered = remember(state.items, state.onlyUntranslated, state.onlyUiStrings, searchQuery) {
+    val filtered = remember(
+        state.items,
+        state.onlyUntranslated,
+        state.onlyUiStrings,
+        state.onlyChinese,
+        searchQuery
+    ) {
         val q = searchQuery.trim().lowercase(Locale.US)
         state.items.filter { item ->
             if (item.original.isBlank()) return@filter false
             if (state.onlyUiStrings && item.isTechnical) return@filter false
+            if (state.onlyChinese && !item.hasChinese) return@filter false
             if (state.onlyUntranslated && item.hasCyrillic) return@filter false
             if (q.isEmpty()) true
             else item.original.lowercase(Locale.US).contains(q) ||
                 item.translation.lowercase(Locale.US).contains(q)
         }
+    }
+    val chineseCount = remember(state.items) {
+        state.items.count { it.hasChinese }
     }
     val translatedCount = remember(state.items) {
         state.items.count { it.translation.isNotBlank() }
@@ -188,7 +200,7 @@ fun ApkTranslateTabContent(
                                 color = MaterialTheme.colorScheme.primary
                             )
                             Text(
-                                text = state.settings.engineMode.label,
+                                text = "${state.settings.engineMode.label} • ${state.settings.sourceLanguage.id} → ru",
                                 fontFamily = JetBrainsMonoFontFamily,
                                 fontSize = 10.5.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -287,6 +299,21 @@ fun ApkTranslateTabContent(
             verticalAlignment = Alignment.CenterVertically
         ) {
             FilterChip(
+                selected = state.onlyChinese,
+                onClick = { onToggleOnlyChinese(!state.onlyChinese) },
+                leadingIcon = if (state.onlyChinese) {
+                    { Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                } else null,
+                label = {
+                    Text(
+                        text = stringResource(R.string.arsc_only_chinese),
+                        fontSize = 11.5.sp
+                    )
+                },
+                modifier = Modifier.testTag("arsc_only_chinese_chip")
+            )
+
+            FilterChip(
                 selected = state.onlyUiStrings,
                 onClick = { onToggleOnlyUiStrings(!state.onlyUiStrings) },
                 leadingIcon = if (state.onlyUiStrings) {
@@ -317,29 +344,45 @@ fun ApkTranslateTabContent(
             )
         }
 
-        Row(
+        Column(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+            verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
-            Text(
-                text = "Показано: ${filtered.size} • Переведено: $translatedCount • Пропущено тех.: $technicalCount",
-                fontFamily = JetBrainsMonoFontFamily,
-                fontSize = 10.5.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
-            if (warningCount > 0) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 Text(
-                    text = "⚠ $warningCount",
+                    text = "Китайских строк: $chineseCount • Переведено: $translatedCount",
                     fontFamily = JetBrainsMonoFontFamily,
                     fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = Color(0xFFD97706)
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("arsc_chinese_counter")
                 )
+                if (warningCount > 0) {
+                    Text(
+                        text = "⚠ $warningCount",
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color(0xFFD97706)
+                    )
+                }
             }
+            Text(
+                text = "Показано: ${filtered.size} • Направление: ${state.settings.sourceLanguage.id} → ru • Пропущено тех.: $technicalCount",
+                fontFamily = JetBrainsMonoFontFamily,
+                fontSize = 10.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
 
         Row(
@@ -641,6 +684,7 @@ fun ApkTranslateTabContent(
 
     if (showSettingsDialog) {
         var selectedMode by remember { mutableStateOf(state.settings.engineMode) }
+        var selectedSourceLang by remember { mutableStateOf(state.settings.sourceLanguage) }
         var geminiApiKey by remember { mutableStateOf(state.settings.geminiApiKey) }
         var geminiModel by remember { mutableStateOf(state.settings.geminiModel) }
         var openAiBaseUrl by remember { mutableStateOf(state.settings.openAiBaseUrl) }
@@ -659,6 +703,33 @@ fun ApkTranslateTabContent(
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
+                    Text(
+                        text = "${stringResource(R.string.arsc_source_lang_label)} (→ Русский):",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        ArscSourceLanguage.entries.forEach { lang ->
+                            FilterChip(
+                                selected = selectedSourceLang == lang,
+                                onClick = { selectedSourceLang = lang },
+                                leadingIcon = if (selectedSourceLang == lang) {
+                                    { Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(15.dp)) }
+                                } else null,
+                                label = { Text(lang.label, fontSize = 11.sp) },
+                                modifier = Modifier.testTag("arsc_source_lang_${lang.id}")
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
                     Text(
                         text = "Выберите движок перевода (сохраняется в настройках):",
                         style = MaterialTheme.typography.labelMedium,
@@ -784,6 +855,7 @@ fun ApkTranslateTabContent(
                         onUpdateTranslateSettings(
                             ArscTranslateSettings(
                                 engineMode = selectedMode,
+                                sourceLanguage = selectedSourceLang,
                                 geminiApiKey = geminiApiKey.trim(),
                                 geminiModel = geminiModel.trim().ifEmpty { "gemini-2.5-flash" },
                                 openAiBaseUrl = openAiBaseUrl.trim().ifEmpty { "https://api.openai.com/v1" },

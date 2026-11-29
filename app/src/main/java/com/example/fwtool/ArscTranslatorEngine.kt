@@ -32,6 +32,18 @@ enum class ArscTranslateEngineMode(val id: String, val label: String) {
     }
 }
 
+enum class ArscSourceLanguage(val id: String, val label: String, val apiCode: String) {
+    ZH_CN("zh-CN", "Китайский (zh-CN)", "zh-CN"),
+    EN("en", "Английский (en)", "en"),
+    AUTO("auto", "Авто", "auto");
+
+    companion object {
+        fun fromId(id: String?): ArscSourceLanguage {
+            return entries.firstOrNull { it.id == id } ?: AUTO
+        }
+    }
+}
+
 data class ArscStringItem(
     val index: Int,
     val original: String,
@@ -43,12 +55,16 @@ data class ArscStringItem(
         get() = original.any { it in '\u0400'..'\u04FF' } ||
             translation.any { it in '\u0400'..'\u04FF' }
 
+    val hasChinese: Boolean
+        get() = ArscTranslatorEngine.containsChinese(original)
+
     val effectiveText: String
         get() = if (translation.isNotBlank()) translation else original
 }
 
 data class ArscTranslateSettings(
     val engineMode: ArscTranslateEngineMode = ArscTranslateEngineMode.FALLBACK_FREE,
+    val sourceLanguage: ArscSourceLanguage = ArscSourceLanguage.AUTO,
     val geminiApiKey: String = "",
     val geminiModel: String = "gemini-2.5-flash",
     val openAiBaseUrl: String = "https://api.openai.com/v1",
@@ -90,6 +106,35 @@ object ArscTranslatorEngine {
 
     const val AI_SYSTEM_PROMPT =
         "Ты переводчик интерфейса автомобильной Android-магнитолы и навигатора. Переведи значения JSON на лаконичный, естественный русский язык для кнопок и меню авто-ГУ (короткие формулировки, чтобы влезали на экран). Строго сохраняй ключи JSON и все спецсимволы (%s, %d, %1\$s, \\n). Верни только валидный JSON."
+
+    const val AI_SYSTEM_PROMPT_ZH_RU =
+        "Ты профессиональный локализатор интерфейсов китайских автомагнитол и навигаторов (Android). Переводи с китайского (zh-CN) на естественный, максимально лаконичный русский язык, чтобы текст помещался на кнопки и в меню экрана авто. Сохраняй ключи JSON, цифры и все плейсхолдеры (%s, %d, %1\$s, \\n) без изменений. Не добавляй пояснений, верни только валидный JSON."
+
+    fun systemPromptFor(sourceLanguage: ArscSourceLanguage): String = when (sourceLanguage) {
+        ArscSourceLanguage.ZH_CN -> AI_SYSTEM_PROMPT_ZH_RU
+        ArscSourceLanguage.EN ->
+            "Ты профессиональный локализатор интерфейсов автомобильных Android-магнитол и навигаторов. Переводи с английского (en) на естественный, максимально лаконичный русский язык, чтобы текст помещался на кнопки и в меню экрана авто. Сохраняй ключи JSON, цифры и все плейсхолдеры (%s, %d, %1\$s, \\n) без изменений. Не добавляй пояснений, верни только валидный JSON."
+        ArscSourceLanguage.AUTO -> AI_SYSTEM_PROMPT
+    }
+
+    fun containsChinese(text: String): Boolean {
+        return text.any { ch ->
+            ch in '\u4E00'..'\u9FFF' || ch in '\u3400'..'\u4DBF'
+        }
+    }
+
+    fun normalizeChinesePunctuation(text: String): String {
+        if (text.isEmpty()) return text
+        return text
+            .replace("：", ": ")
+            .replace("，", ", ")
+            .replace("。", ".")
+            .replace("（", "(")
+            .replace("）", ")")
+            .replace(Regex(": {2,}"), ": ")
+            .replace(Regex(", {2,}"), ", ")
+            .trim()
+    }
 
     private val TECH_EXTENSIONS = setOf(
         "png", "webp", "jpg", "jpeg", "gif", "bmp", "svg",
@@ -271,7 +316,8 @@ object ArscTranslatorEngine {
         val poolPad = (4 - (rawPoolBodySize % 4)) % 4
         val newPoolChunkSize = rawPoolBodySize + poolPad
 
-        val newFlags = (if (parsed.isUtf8) FLAG_UTF8 else 0) or (if (parsed.isSorted) FLAG_SORTED else 0)
+        // После перевода порядок строк не обязан оставаться отсортированным — сбрасываем FLAG_SORTED
+        val newFlags = if (parsed.isUtf8) FLAG_UTF8 else 0
         val poolOut = ByteArrayOutputStream(newPoolChunkSize)
         writeU16LE(poolOut, RES_STRING_POOL_TYPE)
         writeU16LE(poolOut, headerSize)
@@ -818,15 +864,35 @@ object ArscTranslatorEngine {
         val targets = items.filter { !it.isTechnical && it.original.isNotBlank() && it.translation.isBlank() }
         if (targets.isEmpty()) return ArscBatchResult(emptyMap(), emptySet())
 
-        val offlineMsg = checkDeviceInternetStatus(context)
-        if (offlineMsg != null) {
-            error(offlineMsg)
-        }
-
         val allTranslations = HashMap<Int, String>(targets.size)
         val allWarnings = HashSet<Int>()
         val total = targets.size
         var done = 0
+
+        // 1. Сначала мгновенный офлайн-перевод по словарю автомагнитолы (ZH -> RU)
+        val glossaryHits = HashMap<Int, String>()
+        val remainingTargets = ArrayList<ArscStringItem>(targets.size)
+        for (item in targets) {
+            val hit = AutoChineseGlossary.lookup(item.original)
+            if (hit != null && hit != item.original) {
+                glossaryHits[item.index] = hit
+                allTranslations[item.index] = hit
+                done++
+            } else {
+                remainingTargets.add(item)
+            }
+        }
+        if (glossaryHits.isNotEmpty()) {
+            onBatchCompleted(glossaryHits, emptySet(), done, total)
+        }
+        if (remainingTargets.isEmpty() || isCancelled()) {
+            return ArscBatchResult(allTranslations, allWarnings)
+        }
+
+        val offlineMsg = checkDeviceInternetStatus(context)
+        if (offlineMsg != null) {
+            error(offlineMsg)
+        }
 
         val effectiveMode = when {
             settings.engineMode == ArscTranslateEngineMode.CUSTOM_LIBRE &&
@@ -839,7 +905,7 @@ object ArscTranslatorEngine {
         when (effectiveMode) {
             ArscTranslateEngineMode.AI_GEMINI, ArscTranslateEngineMode.AI_OPENAI -> {
                 val batchSize = settings.batchSize.coerceIn(40, 60)
-                val chunks = targets.chunked(batchSize)
+                val chunks = remainingTargets.chunked(batchSize)
                 for (chunk in chunks) {
                     if (isCancelled()) break
                     val batchMap = if (effectiveMode == ArscTranslateEngineMode.AI_GEMINI) {
@@ -854,7 +920,8 @@ object ArscTranslatorEngine {
                     for (item in chunk) {
                         val rawTr = batchMap[item.index]?.trim().orEmpty()
                         if (rawTr.isNotEmpty() && rawTr != item.original) {
-                            val (repaired, warn) = repairPlaceholders(item.original, rawTr)
+                            val normalized = normalizeChinesePunctuation(rawTr)
+                            val (repaired, warn) = repairPlaceholders(item.original, normalized)
                             cleanBatch[item.index] = repaired
                             if (warn) batchWarn.add(item.index)
                         }
@@ -872,13 +939,13 @@ object ArscTranslatorEngine {
                 val pendingTranslations = HashMap<Int, String>()
                 val pendingWarnings = HashSet<Int>()
 
-                for ((idx, item) in targets.withIndex()) {
+                for ((idx, item) in remainingTargets.withIndex()) {
                     if (isCancelled()) break
                     val (masked, tokens) = maskPlaceholders(item.original)
                     val rawOut = runWithHostDiagnostic(customUrl) {
-                        translateViaLibreEndpoint(masked, customUrl, customKey)
+                        translateViaLibreEndpoint(masked, customUrl, customKey, settings.sourceLanguage)
                     }
-                    val restored = restorePlaceholders(rawOut, tokens)
+                    val restored = normalizeChinesePunctuation(restorePlaceholders(rawOut, tokens))
                     val (repaired, warn) = repairPlaceholders(item.original, restored)
                     if (repaired.isNotBlank() && repaired != item.original) {
                         pendingTranslations[item.index] = repaired
@@ -889,7 +956,7 @@ object ArscTranslatorEngine {
                         }
                     }
                     done++
-                    if (pendingTranslations.size >= 5 || idx == targets.lastIndex || isCancelled()) {
+                    if (pendingTranslations.size >= 5 || idx == remainingTargets.lastIndex || isCancelled()) {
                         onBatchCompleted(
                             HashMap(pendingTranslations),
                             HashSet(pendingWarnings),
@@ -899,7 +966,7 @@ object ArscTranslatorEngine {
                         pendingTranslations.clear()
                         pendingWarnings.clear()
                     }
-                    if (!isCancelled() && idx < targets.lastIndex) {
+                    if (!isCancelled() && idx < remainingTargets.lastIndex) {
                         Thread.sleep(220L)
                     }
                 }
@@ -910,15 +977,16 @@ object ArscTranslatorEngine {
                 val pendingTranslations = HashMap<Int, String>()
                 val pendingWarnings = HashSet<Int>()
 
-                for ((idx, item) in targets.withIndex()) {
+                for ((idx, item) in remainingTargets.withIndex()) {
                     if (isCancelled()) break
                     val (masked, tokens) = maskPlaceholders(item.original)
                     val rawOut = translateWithFallbackChain(
                         text = masked,
                         originalText = item.original,
+                        sourceLanguage = settings.sourceLanguage,
                         failedProviders = failedProviders
                     )
-                    val restored = restorePlaceholders(rawOut, tokens)
+                    val restored = normalizeChinesePunctuation(restorePlaceholders(rawOut, tokens))
                     val (repaired, warn) = repairPlaceholders(item.original, restored)
                     if (repaired.isNotBlank() && repaired != item.original) {
                         pendingTranslations[item.index] = repaired
@@ -929,7 +997,7 @@ object ArscTranslatorEngine {
                         }
                     }
                     done++
-                    if (pendingTranslations.size >= 5 || idx == targets.lastIndex || isCancelled()) {
+                    if (pendingTranslations.size >= 5 || idx == remainingTargets.lastIndex || isCancelled()) {
                         onBatchCompleted(
                             HashMap(pendingTranslations),
                             HashSet(pendingWarnings),
@@ -939,7 +1007,7 @@ object ArscTranslatorEngine {
                         pendingTranslations.clear()
                         pendingWarnings.clear()
                     }
-                    if (!isCancelled() && idx < targets.lastIndex) {
+                    if (!isCancelled() && idx < remainingTargets.lastIndex) {
                         Thread.sleep(280L)
                     }
                 }
@@ -1019,8 +1087,11 @@ object ArscTranslatorEngine {
         return out
     }
 
-    fun buildGeminiRequestJson(batchJsonText: String): String {
-        val escapedSys = escapeJsonString(AI_SYSTEM_PROMPT)
+    fun buildGeminiRequestJson(
+        batchJsonText: String,
+        sourceLanguage: ArscSourceLanguage = ArscSourceLanguage.AUTO
+    ): String {
+        val escapedSys = escapeJsonString(systemPromptFor(sourceLanguage))
         val escapedBatch = escapeJsonString(batchJsonText)
         return """{"systemInstruction":{"parts":[{"text":"$escapedSys"}]},"contents":[{"role":"user","parts":[{"text":"$escapedBatch"}]}],"generationConfig":{"temperature":0.2,"responseMimeType":"application/json"}}"""
     }
@@ -1043,9 +1114,13 @@ object ArscTranslatorEngine {
         return parseAiBatchJsonResponse(text)
     }
 
-    fun buildOpenAiRequestJson(model: String, batchJsonText: String): String {
+    fun buildOpenAiRequestJson(
+        model: String,
+        batchJsonText: String,
+        sourceLanguage: ArscSourceLanguage = ArscSourceLanguage.AUTO
+    ): String {
         val escapedModel = escapeJsonString(model.ifBlank { "gpt-4o-mini" })
-        val escapedSys = escapeJsonString(AI_SYSTEM_PROMPT)
+        val escapedSys = escapeJsonString(systemPromptFor(sourceLanguage))
         val escapedBatch = escapeJsonString(batchJsonText)
         return """{"model":"$escapedModel","temperature":0.2,"messages":[{"role":"system","content":"$escapedSys"},{"role":"user","content":"$escapedBatch"}]}"""
     }
@@ -1089,7 +1164,7 @@ object ArscTranslatorEngine {
         val model = settings.geminiModel.trim().ifEmpty { "gemini-2.5-flash" }
         val urlStr =
             "https://generativelanguage.googleapis.com/v1beta/models/${URLEncoder.encode(model, "UTF-8")}:generateContent?key=${URLEncoder.encode(apiKey, "UTF-8")}"
-        val payload = buildGeminiRequestJson(buildBatchJsonPayload(chunk))
+        val payload = buildGeminiRequestJson(buildBatchJsonPayload(chunk), settings.sourceLanguage)
         return runWithHostDiagnostic(urlStr) {
             val body = postJson(urlStr, payload, bearerToken = null, providerLabel = "Gemini API")
             parseGeminiResponseJson(body)
@@ -1107,7 +1182,7 @@ object ArscTranslatorEngine {
         }
         val model = settings.openAiModel.trim().ifEmpty { "gpt-4o-mini" }
         val urlStr = resolveOpenAiCompletionsUrl(baseUrl)
-        val payload = buildOpenAiRequestJson(model, buildBatchJsonPayload(chunk))
+        val payload = buildOpenAiRequestJson(model, buildBatchJsonPayload(chunk), settings.sourceLanguage)
         return runWithHostDiagnostic(urlStr) {
             val body = postJson(
                 urlStr = urlStr,
@@ -1124,6 +1199,7 @@ object ArscTranslatorEngine {
     private fun translateWithFallbackChain(
         text: String,
         originalText: String,
+        sourceLanguage: ArscSourceLanguage,
         failedProviders: MutableSet<String>
     ): String {
         val providers = listOf("google_gtx", "mymemory", "lingva_ml", "lingva_garuda")
@@ -1136,19 +1212,19 @@ object ArscTranslatorEngine {
                 return when (provider) {
                     "google_gtx" -> {
                         lastHost = "translate.googleapis.com"
-                        translateViaFreeGoogleEndpoint(text)
+                        translateViaFreeGoogleEndpoint(text, sourceLanguage)
                     }
                     "mymemory" -> {
                         lastHost = "api.mymemory.translated.net"
-                        translateViaMyMemoryEndpoint(text, originalText)
+                        translateViaMyMemoryEndpoint(text, originalText, sourceLanguage)
                     }
                     "lingva_ml" -> {
                         lastHost = "lingva.ml"
-                        translateViaLingvaEndpoint("https://lingva.ml", text)
+                        translateViaLingvaEndpoint("https://lingva.ml", text, sourceLanguage)
                     }
                     else -> {
                         lastHost = "lingva.garudalinux.org"
-                        translateViaLingvaEndpoint("https://lingva.garudalinux.org", text)
+                        translateViaLingvaEndpoint("https://lingva.garudalinux.org", text, sourceLanguage)
                     }
                 }
             } catch (err: Throwable) {
@@ -1191,34 +1267,77 @@ object ArscTranslatorEngine {
         return translated.ifBlank { fallback }
     }
 
-    private fun translateViaFreeGoogleEndpoint(text: String): String {
+    fun buildGoogleGtxUrl(text: String, sourceLanguage: ArscSourceLanguage): String {
         val encoded = URLEncoder.encode(text, "UTF-8")
-        val urlStr = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=ru&dt=t&q=$encoded"
+        val sl = sourceLanguage.apiCode
+        return "https://translate.googleapis.com/translate_a/single?client=gtx&sl=$sl&tl=ru&dt=t&q=$encoded"
+    }
+
+    fun buildMyMemoryUrl(
+        text: String,
+        originalText: String,
+        sourceLanguage: ArscSourceLanguage
+    ): String {
+        val sourceLang = when (sourceLanguage) {
+            ArscSourceLanguage.ZH_CN -> "zh-CN"
+            ArscSourceLanguage.EN -> "en"
+            ArscSourceLanguage.AUTO -> detectMyMemorySourceLang(originalText)
+        }
+        val encoded = URLEncoder.encode(text.take(450), "UTF-8")
+        val langPair = URLEncoder.encode("$sourceLang|ru", "UTF-8")
+        return "https://api.mymemory.translated.net/get?q=$encoded&langpair=$langPair"
+    }
+
+    private fun translateViaFreeGoogleEndpoint(
+        text: String,
+        sourceLanguage: ArscSourceLanguage
+    ): String {
+        val urlStr = buildGoogleGtxUrl(text, sourceLanguage)
         val body = getText(urlStr, "Google Translate")
         return parseGoogleGtxResponseJson(body, text)
     }
 
-    private fun translateViaMyMemoryEndpoint(text: String, originalText: String): String {
-        val sourceLang = detectMyMemorySourceLang(originalText)
-        val encoded = URLEncoder.encode(text.take(450), "UTF-8")
-        val langPair = URLEncoder.encode("$sourceLang|ru", "UTF-8")
-        val urlStr = "https://api.mymemory.translated.net/get?q=$encoded&langpair=$langPair"
+    private fun translateViaMyMemoryEndpoint(
+        text: String,
+        originalText: String,
+        sourceLanguage: ArscSourceLanguage
+    ): String {
+        val urlStr = buildMyMemoryUrl(text, originalText, sourceLanguage)
         val body = getText(urlStr, "MyMemory")
         return parseMyMemoryResponseJson(body, text)
     }
 
-    private fun translateViaLingvaEndpoint(baseUrl: String, text: String): String {
+    private fun translateViaLingvaEndpoint(
+        baseUrl: String,
+        text: String,
+        sourceLanguage: ArscSourceLanguage
+    ): String {
+        val sl = when (sourceLanguage) {
+            ArscSourceLanguage.ZH_CN -> "zh"
+            ArscSourceLanguage.EN -> "en"
+            ArscSourceLanguage.AUTO -> "auto"
+        }
         val encoded = URLEncoder.encode(text, "UTF-8").replace("+", "%20")
-        val urlStr = "$baseUrl/api/v1/auto/ru/$encoded"
+        val urlStr = "$baseUrl/api/v1/$sl/ru/$encoded"
         val body = getText(urlStr, "Lingva")
         return parseLingvaResponseJson(body, text)
     }
 
-    private fun translateViaLibreEndpoint(text: String, endpointUrl: String, apiKey: String): String {
+    private fun translateViaLibreEndpoint(
+        text: String,
+        endpointUrl: String,
+        apiKey: String,
+        sourceLanguage: ArscSourceLanguage
+    ): String {
+        val sl = when (sourceLanguage) {
+            ArscSourceLanguage.ZH_CN -> "zh"
+            ArscSourceLanguage.EN -> "en"
+            ArscSourceLanguage.AUTO -> "auto"
+        }
         val payload = buildString {
             append('{')
             append("\"q\":\"").append(escapeJsonString(text)).append("\",")
-            append("\"source\":\"auto\",")
+            append("\"source\":\"").append(sl).append("\",")
             append("\"target\":\"ru\",")
             append("\"format\":\"text\"")
             if (apiKey.isNotEmpty()) {
@@ -1375,11 +1494,12 @@ object ArscTranslatorEngine {
     }
 
     private fun writeUtf8Len(out: ByteArrayOutputStream, len: Int) {
-        if (len >= 0x80) {
-            out.write(((len ushr 8) and 0x7F) or 0x80)
-            out.write(len and 0xFF)
+        val safeLen = len.coerceIn(0, 0x7FFF)
+        if (safeLen >= 0x80) {
+            out.write(((safeLen ushr 8) and 0x7F) or 0x80)
+            out.write(safeLen and 0xFF)
         } else {
-            out.write(len and 0x7F)
+            out.write(safeLen and 0x7F)
         }
     }
 

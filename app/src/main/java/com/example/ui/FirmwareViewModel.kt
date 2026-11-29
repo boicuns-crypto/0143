@@ -13,6 +13,7 @@ import com.example.fwtool.ApkSessionData
 import com.example.fwtool.ApkSigner
 import com.example.fwtool.ApkSourceKind
 import com.example.fwtool.ArchiveContainerType
+import com.example.fwtool.ArscSourceLanguage
 import com.example.fwtool.ArscStringItem
 import com.example.fwtool.ArscTranslateEngineMode
 import com.example.fwtool.ArscTranslateSettings
@@ -250,8 +251,10 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
 
     private fun loadSavedArscSettings(): ArscTranslateSettings {
         val mode = ArscTranslateEngineMode.fromId(arscPrefs.getString("engine_mode", null))
+        val srcLang = ArscSourceLanguage.fromId(arscPrefs.getString("source_language", null))
         return ArscTranslateSettings(
             engineMode = mode,
+            sourceLanguage = srcLang,
             geminiApiKey = arscPrefs.getString("gemini_api_key", "") ?: "",
             geminiModel = (arscPrefs.getString("gemini_model", "gemini-2.5-flash") ?: "gemini-2.5-flash")
                 .ifBlank { "gemini-2.5-flash" },
@@ -269,6 +272,7 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
     private fun saveArscSettings(settings: ArscTranslateSettings) {
         arscPrefs.edit()
             .putString("engine_mode", settings.engineMode.id)
+            .putString("source_language", settings.sourceLanguage.id)
             .putString("gemini_api_key", settings.geminiApiKey)
             .putString("gemini_model", settings.geminiModel)
             .putString("openai_base_url", settings.openAiBaseUrl)
@@ -2875,13 +2879,26 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
             }
             result.onSuccess { parsed ->
                 val skipped = parsed.entries.count { it.isTechnical }
+                val chineseCount = parsed.entries.count { it.hasChinese }
+                val defaultOnlyChinese = chineseCount > 10
+                val hasExplicitSourcePref = arscPrefs.contains("source_language")
                 _uiState.update { state ->
                     val cur = state.apkEditor ?: return@update state
+                    val curSettings = cur.arscTranslator.settings
+                    val effectiveSettings = if (defaultOnlyChinese &&
+                        (!hasExplicitSourcePref || curSettings.sourceLanguage == ArscSourceLanguage.AUTO)
+                    ) {
+                        curSettings.copy(sourceLanguage = ArscSourceLanguage.ZH_CN)
+                    } else {
+                        curSettings
+                    }
                     state.copy(
                         apkEditor = cur.copy(
                             arscTranslator = cur.arscTranslator.copy(
                                 items = parsed.entries,
+                                onlyChinese = defaultOnlyChinese,
                                 skippedTechnicalCount = skipped,
+                                settings = effectiveSettings,
                                 isLoading = false,
                                 error = null
                             )
@@ -2921,6 +2938,17 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
             state.copy(
                 apkEditor = cur.copy(
                     arscTranslator = cur.arscTranslator.copy(onlyUiStrings = onlyUiStrings)
+                )
+            )
+        }
+    }
+
+    fun toggleArscOnlyChinese(onlyChinese: Boolean) {
+        _uiState.update { state ->
+            val cur = state.apkEditor ?: return@update state
+            state.copy(
+                apkEditor = cur.copy(
+                    arscTranslator = cur.arscTranslator.copy(onlyChinese = onlyChinese)
                 )
             )
         }
@@ -2981,6 +3009,7 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
 
         val targets = visibleItems.filter { item ->
             (!arsc.onlyUiStrings || !item.isTechnical) &&
+                (!arsc.onlyChinese || item.hasChinese) &&
                 item.original.isNotBlank() &&
                 item.translation.isBlank()
         }

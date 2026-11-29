@@ -1,7 +1,10 @@
 package com.example
 
+import com.example.fwtool.ArscSourceLanguage
 import com.example.fwtool.ArscStringItem
+import com.example.fwtool.ArscTranslateSettings
 import com.example.fwtool.ArscTranslatorEngine
+import com.example.fwtool.AutoChineseGlossary
 import com.example.fwtool.BootImgEngine
 import com.example.fwtool.DebloatAnalyzer
 import com.example.fwtool.DebloatAppItem
@@ -335,6 +338,102 @@ class ImgArscDebloatUnitTest {
             hasDeviceInternet = false
         )
         assertTrue(offlineErr.contains("Нет подключения к интернету"))
+    }
+
+    @Test
+    fun arscChineseToRussian_glossary_cjkFilter_explicitLangPairs_andLongStringArscRebuild() {
+        // 1. CJK detection (\u4E00..\u9FFF and \u3400..\u4DBF)
+        assertTrue(ArscTranslatorEngine.containsChinese("设置"))
+        assertTrue(ArscTranslatorEngine.containsChinese("地图模式 Map"))
+        assertTrue(ArscTranslatorEngine.containsChinese("\u3401"))
+        assertFalse(ArscTranslatorEngine.containsChinese("Настройки"))
+        assertFalse(ArscTranslatorEngine.containsChinese("Settings 123"))
+
+        // 2. Offline AutoChineseGlossary (80..120 entries)
+        assertTrue(AutoChineseGlossary.entries.size in 80..120)
+        assertEquals("Настройки", AutoChineseGlossary.lookup("设置"))
+        assertEquals("Режим карты", AutoChineseGlossary.lookup("地图模式"))
+        assertEquals("В путь", AutoChineseGlossary.lookup("开始导航"))
+        assertEquals("По ходу", AutoChineseGlossary.lookup("车头向上"))
+        assertEquals("Север сверху", AutoChineseGlossary.lookup("正北向上"))
+
+        // Instant offline batch translation when all items are in glossary (no network needed)
+        val offlineItems = listOf(
+            ArscStringItem(0, "设置"),
+            ArscStringItem(1, "蓝牙"),
+            ArscStringItem(2, "避开拥堵")
+        )
+        val offlineBatch = ArscTranslatorEngine.autoTranslateBatch(
+            items = offlineItems,
+            settings = ArscTranslateSettings(sourceLanguage = ArscSourceLanguage.ZH_CN),
+            context = null
+        )
+        assertEquals("Настройки", offlineBatch.translations[0])
+        assertEquals("Bluetooth", offlineBatch.translations[1])
+        assertEquals("Без пробок", offlineBatch.translations[2])
+
+        // 3. Explicit zh-CN -> ru AI prompt & fallback URLs + Chinese punctuation cleanup
+        val geminiZhReq = ArscTranslatorEngine.buildGeminiRequestJson(
+            batchJsonText = "{\"0\":\"测试\"}",
+            sourceLanguage = ArscSourceLanguage.ZH_CN
+        )
+        assertTrue(geminiZhReq.contains("профессиональный локализатор интерфейсов китайских автомагнитол"))
+        assertTrue(geminiZhReq.contains("zh-CN"))
+
+        val openAiZhReq = ArscTranslatorEngine.buildOpenAiRequestJson(
+            model = "gpt-4o-mini",
+            batchJsonText = "{\"0\":\"测试\"}",
+            sourceLanguage = ArscSourceLanguage.ZH_CN
+        )
+        assertTrue(openAiZhReq.contains("профессиональный локализатор интерфейсов китайских автомагнитол"))
+
+        val gtxUrl = ArscTranslatorEngine.buildGoogleGtxUrl("测试", ArscSourceLanguage.ZH_CN)
+        assertTrue(gtxUrl.contains("sl=zh-CN&tl=ru"))
+
+        val myMemUrl = ArscTranslatorEngine.buildMyMemoryUrl("测试", "测试", ArscSourceLanguage.ZH_CN)
+        assertTrue(myMemUrl.contains("langpair=zh-CN%7Cru"))
+
+        assertEquals(
+            "Режим: Авто, без пробок(трасса).",
+            ArscTranslatorEngine.normalizeChinesePunctuation("Режим：Авто，без пробок（трасса）。")
+        )
+        assertEquals(
+            "Режим: Авто, без пробок (трасса).",
+            ArscTranslatorEngine.normalizeChinesePunctuation("Режим： Авто， без пробок （трасса）。")
+        )
+
+        // 4. Short 2-4 char Chinese -> Long >127 byte & >127 char Russian ARSC rebuild (UTF-8 + UTF-16)
+        val longRussian1 = "Внимание: навигационный модуль автомагнитолы выполняет пересчёт оптимального маршрута с учётом дорожных пробок и платных участков дороги в реальном времени."
+        val longRussian2 = "Подробное предупреждение о превышении допустимой скорости движения на выбранном участке автомагистрали с автоматическим голосовым оповещением водителя (%s)."
+        assertTrue(longRussian1.length > 127)
+        assertTrue(longRussian1.toByteArray(StandardCharsets.UTF_8).size > 200)
+
+        val origStrings = listOf("设置", "路线", "提示%s")
+        val tailBytes = byteArrayOf(0x00, 0x02, 0x20, 0x01, 0x10, 0x00, 0x00, 0x00)
+
+        val utf8Orig = buildSyntheticArsc(origStrings, isUtf8 = true, includeStyleOnFirst = false, tailBytes = tailBytes)
+        val utf8Rebuilt = ArscTranslatorEngine.rebuildResourcesArsc(
+            utf8Orig,
+            mapOf(0 to "Настройки", 1 to longRussian1, 2 to longRussian2)
+        )
+        assertEquals(0, utf8Rebuilt.size % 4)
+        val utf8Parsed = ArscTranslatorEngine.parseResourcesArsc(utf8Rebuilt)
+        assertEquals("Настройки", utf8Parsed.entries[0].original)
+        assertEquals(longRussian1, utf8Parsed.entries[1].original)
+        assertEquals(longRussian2, utf8Parsed.entries[2].original)
+        assertTrue(utf8Rebuilt.takeLast(tailBytes.size).toByteArray().contentEquals(tailBytes))
+
+        val utf16Orig = buildSyntheticArsc(origStrings, isUtf8 = false, includeStyleOnFirst = false, tailBytes = tailBytes)
+        val utf16Rebuilt = ArscTranslatorEngine.rebuildResourcesArsc(
+            utf16Orig,
+            mapOf(0 to "Настройки", 1 to longRussian1, 2 to longRussian2)
+        )
+        assertEquals(0, utf16Rebuilt.size % 4)
+        val utf16Parsed = ArscTranslatorEngine.parseResourcesArsc(utf16Rebuilt)
+        assertEquals("Настройки", utf16Parsed.entries[0].original)
+        assertEquals(longRussian1, utf16Parsed.entries[1].original)
+        assertEquals(longRussian2, utf16Parsed.entries[2].original)
+        assertTrue(utf16Rebuilt.takeLast(tailBytes.size).toByteArray().contentEquals(tailBytes))
     }
 
     // ==================== DebloatAnalyzer Tests ====================
