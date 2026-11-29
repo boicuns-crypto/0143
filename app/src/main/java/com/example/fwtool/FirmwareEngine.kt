@@ -85,6 +85,24 @@ data class PreBuildSummary(
     val oversizedParts: List<ManifestPart>
 )
 
+data class DesaCrcResult(
+    val checkedOffset: Long,
+    val crcUpdated: Boolean,
+    val endian: String?,
+    val origComputedHex: String,
+    val origStoredHex: String,
+    val newWrittenHex: String?,
+    val warningMessage: String?
+)
+
+data class WorkspaceRepackOutcome(
+    val isDesa: Boolean,
+    val sizeChangedInDesa: Boolean,
+    val patchedCount: Int,
+    val outSizeBytes: Long,
+    val desaCrcResult: DesaCrcResult?
+)
+
 data class WorkspaceSnapshot(
     val analysis: AnalysisResult,
     val manifestText: String,
@@ -881,125 +899,283 @@ object FirmwareEngine {
         )
     }
 
-    fun repackToUri(context: Context, outputUri: Uri): String {
+    fun replaceWorkspacePartFromFile(context: Context, partName: String, sourceFile: File): String {
+        require(isValidPartName(partName)) { "Недопустимое имя раздела: $partName" }
+        require(sourceFile.exists() && sourceFile.length() > 0L) {
+            "Файл для замены секции $partName не найден"
+        }
+        val isDesa = isDesaWorkspace(context)
+        val partsDir = File(workDir(context), "parts").apply { mkdirs() }
+        val targetPart = File(partsDir, partName)
+        val tmpPart = File(partsDir, "$partName.replace_tmp")
+        val buffer = ByteArray(STREAM_BUFFER_SIZE)
+        try {
+            if (isDesa) {
+                require(sourceFile.length() <= 0xFFFFFFFFL) {
+                    "Размер секции DESA превышает 4 ГБ"
+                }
+            }
+            if (targetPart.exists()) targetPart.delete()
+            if (!sourceFile.renameTo(targetPart)) {
+                sourceFile.inputStream().use { input ->
+                    tmpPart.outputStream().use { out ->
+                        copyStreamWithBuffer(input, out, buffer)
+                    }
+                }
+                if (!tmpPart.renameTo(targetPart)) {
+                    tmpPart.inputStream().use { src ->
+                        targetPart.outputStream().use { dst ->
+                            copyStreamWithBuffer(src, dst, buffer)
+                        }
+                    }
+                }
+            }
+        } finally {
+            if (tmpPart.exists()) tmpPart.delete()
+        }
+        syncManifestModificationFlags(context)
+        return "Секция $partName обновлена (${targetPart.length()} байт)"
+    }
+
+    fun repackWorkspaceToTempFile(
+        context: Context,
+        tmpFile: File,
+        onProgress: (Float) -> Unit = {}
+    ): WorkspaceRepackOutcome {
         val dir = workDir(context)
         val origFile = File(dir, "original.bin")
         val manifestFile = File(dir, "manifest.json")
         val partsDir = File(dir, "parts")
         require(origFile.exists() && manifestFile.exists()) { "Сначала откройте .bin файл" }
 
+        tmpFile.parentFile?.mkdirs()
+        if (tmpFile.exists()) tmpFile.delete()
+
         val manifest = JSONObject(manifestFile.readText())
         val parts = manifest.getJSONArray("parts")
-        val tmpFile = File(dir, "repacked_tmp.bin")
         val buffer = ByteArray(STREAM_BUFFER_SIZE)
-        var patchedCount = 0
-
         val desa = parseDesaInfoIfPresent(origFile)
         val isDesa = desa != null
+        val sizeChangedInDesa = desa != null && hasAnyDesaSizeChanged(parts, partsDir)
+        var patchedCount = 0
+        var desaCrcResult: DesaCrcResult? = null
 
-        try {
-            val sizeChangedInDesa = desa != null && hasAnyDesaSizeChanged(parts, partsDir)
-
-            if (desa != null && sizeChangedInDesa) {
-                patchedCount = repackDesaSequential(
-                    origFile = origFile,
-                    tmpFile = tmpFile,
-                    parts = parts,
-                    partsDir = partsDir,
-                    desaInfo = desa,
-                    buffer = buffer
-                )
-            } else {
-                // Потоково копируем original.bin во временный файл repacked_tmp.bin
-                origFile.inputStream().use { input ->
-                    tmpFile.outputStream().use { output ->
-                        copyStreamWithBuffer(input, output, buffer)
+        if (desa != null && sizeChangedInDesa) {
+            patchedCount = repackDesaSequential(
+                origFile = origFile,
+                tmpFile = tmpFile,
+                parts = parts,
+                partsDir = partsDir,
+                desaInfo = desa,
+                buffer = buffer,
+                onProgress = onProgress
+            )
+            RandomAccessFile(tmpFile, "rw").use { raf ->
+                desaCrcResult = verifyAndUpdateDesaHeaderCrc32(origFile, raf, desa)
+            }
+        } else {
+            val totalLen = origFile.length().coerceAtLeast(1L)
+            var copied = 0L
+            origFile.inputStream().use { input ->
+                tmpFile.outputStream().use { output ->
+                    while (true) {
+                        val r = input.read(buffer)
+                        if (r <= 0) break
+                        output.write(buffer, 0, r)
+                        copied += r.toLong()
+                        onProgress((copied.toFloat() / totalLen.toFloat()).coerceIn(0f, 0.8f))
                     }
                 }
+            }
 
-                // Открываем repacked_tmp.bin через RandomAccessFile("rw") и точечно вшиваем разделы
-                RandomAccessFile(tmpFile, "rw").use { raf ->
-                    val imageLength = raf.length()
-                    for (i in 0 until parts.length()) {
-                        val part = parts.getJSONObject(i)
-                        val name = part.getString("name")
-                        require(isValidPartName(name)) { "Недопустимое имя раздела: $name" }
-                        val offset = part.getLong("offset")
-                        val maxSize = part.getLong("size")
-                        val padByte = (part.optInt("pad_byte", 0) and 0xFF).toByte()
-                        val partFile = File(partsDir, name)
-                        if (!partFile.exists()) continue
+            RandomAccessFile(tmpFile, "rw").use { raf ->
+                val imageLength = raf.length()
+                for (i in 0 until parts.length()) {
+                    val part = parts.getJSONObject(i)
+                    val name = part.getString("name")
+                    require(isValidPartName(name)) { "Недопустимое имя раздела: $name" }
+                    val offset = part.getLong("offset")
+                    val maxSize = part.getLong("size")
+                    val padByte = (part.optInt("pad_byte", 0) and 0xFF).toByte()
+                    val partFile = File(partsDir, name)
+                    if (!partFile.exists()) continue
 
-                        val partSize = partFile.length()
-                        require(partSize <= maxSize) {
-                            "Раздел $name больше исходного слота ($partSize > $maxSize)"
-                        }
-                        require(offset >= 0L && maxSize > 0L && offset + maxSize <= imageLength) {
-                            "Слот $name выходит за пределы образа"
-                        }
-
-                        raf.seek(offset)
-                        var written = 0L
-                        partFile.inputStream().use { partIn ->
-                            while (true) {
-                                val read = partIn.read(buffer)
-                                if (read <= 0) break
-                                raf.write(buffer, 0, read)
-                                written += read.toLong()
-                            }
-                        }
-
-                        // Добиваем остаток слота pad-байтом (для не-DESA или если размер совпал, но меньше слота)
-                        var padRemaining = maxSize - written
-                        if (padRemaining > 0L) {
-                            val fillLen = minOf(padRemaining, buffer.size.toLong()).toInt()
-                            Arrays.fill(buffer, 0, fillLen, padByte)
-                            while (padRemaining > 0L) {
-                                val chunk = minOf(padRemaining, fillLen.toLong()).toInt()
-                                raf.write(buffer, 0, chunk)
-                                padRemaining -= chunk.toLong()
-                            }
-                        }
-                        patchedCount++
+                    val partSize = partFile.length()
+                    require(partSize <= maxSize) {
+                        "Раздел $name больше исходного слота ($partSize > $maxSize)"
+                    }
+                    require(offset >= 0L && maxSize > 0L && offset + maxSize <= imageLength) {
+                        "Слот $name выходит за пределы образа"
                     }
 
-                    // TODO: Пересчёт контрольных сумм под конкретную магнитолу
+                    raf.seek(offset)
+                    var written = 0L
+                    partFile.inputStream().use { partIn ->
+                        while (true) {
+                            val read = partIn.read(buffer)
+                            if (read <= 0) break
+                            raf.write(buffer, 0, read)
+                            written += read.toLong()
+                        }
+                    }
+
+                    var padRemaining = maxSize - written
+                    if (padRemaining > 0L) {
+                        val fillLen = minOf(padRemaining, buffer.size.toLong()).toInt()
+                        Arrays.fill(buffer, 0, fillLen, padByte)
+                        while (padRemaining > 0L) {
+                            val chunk = minOf(padRemaining, fillLen.toLong()).toInt()
+                            raf.write(buffer, 0, chunk)
+                            padRemaining -= chunk.toLong()
+                        }
+                    }
+                    patchedCount++
+                }
+
+                if (desa != null) {
+                    desaCrcResult = verifyAndUpdateDesaHeaderCrc32(origFile, raf, desa)
+                } else {
                     recalculateChecksums(raf)
                 }
             }
+            onProgress(1f)
+        }
 
-            // Потоково выгружаем repacked_tmp.bin в выбранный пользователем выходной Uri
-            val digest = MessageDigest.getInstance("SHA-256")
-            val crc32 = CRC32()
-            var outSize = 0L
+        return WorkspaceRepackOutcome(
+            isDesa = isDesa,
+            sizeChangedInDesa = sizeChangedInDesa,
+            patchedCount = patchedCount,
+            outSizeBytes = tmpFile.length(),
+            desaCrcResult = desaCrcResult
+        )
+    }
 
-            tmpFile.inputStream().use { tmpIn ->
-                context.contentResolver.openOutputStream(outputUri)?.use { out ->
-                    while (true) {
-                        val read = tmpIn.read(buffer)
-                        if (read <= 0) break
-                        out.write(buffer, 0, read)
-                        digest.update(buffer, 0, read)
-                        crc32.update(buffer, 0, read)
-                        outSize += read.toLong()
-                    }
-                } ?: error("Не удалось записать выходной файл")
-            }
+    fun exportFileToUriWithProgress(
+        context: Context,
+        sourceFile: File,
+        outputUri: Uri,
+        onProgress: (Float) -> Unit = {}
+    ): Triple<Long, String, String> {
+        require(sourceFile.exists()) { "Файл не найден: ${sourceFile.name}" }
+        val buffer = ByteArray(STREAM_BUFFER_SIZE)
+        val digest = MessageDigest.getInstance("SHA-256")
+        val crc32 = CRC32()
+        val totalSize = sourceFile.length().coerceAtLeast(1L)
+        var outSize = 0L
 
-            val crcHex = "0x%08X".format(Locale.US, crc32.value)
-            val sha256 = digest.digest().joinToString("") { "%02x".format(Locale.US, it) }
+        sourceFile.inputStream().use { tmpIn ->
+            context.contentResolver.openOutputStream(outputUri)?.use { out ->
+                while (true) {
+                    val read = tmpIn.read(buffer)
+                    if (read <= 0) break
+                    out.write(buffer, 0, read)
+                    digest.update(buffer, 0, read)
+                    crc32.update(buffer, 0, read)
+                    outSize += read.toLong()
+                    onProgress((outSize.toFloat() / totalSize.toFloat()).coerceIn(0f, 1f))
+                }
+            } ?: error("Не удалось записать выходной файл")
+        }
+
+        val crcHex = "0x%08X".format(Locale.US, crc32.value)
+        val sha256 = digest.digest().joinToString("") { "%02x".format(Locale.US, it) }
+        return Triple(outSize, crcHex, sha256)
+    }
+
+    fun verifyAndUpdateDesaHeaderCrc32(
+        origFile: File,
+        targetRaf: RandomAccessFile,
+        desaInfo: DesaInfo
+    ): DesaCrcResult? {
+        val tableEnd = DESA_HEADER_SIZE + desaInfo.partCount * DESA_ENTRY_SIZE
+        if (tableEnd <= 0L || tableEnd > 65536L) return null
+        if (origFile.length() < tableEnd + 4L || targetRaf.length() < tableEnd + 4L) return null
+
+        val headerLen = tableEnd.toInt()
+        val origSlice = ByteArray(headerLen + 4)
+        RandomAccessFile(origFile, "r").use { origRaf ->
+            origRaf.seek(0L)
+            origRaf.readFully(origSlice)
+        }
+        val origCrc = CRC32().apply { update(origSlice, 0, headerLen) }.value
+        val storedLe = readUInt32LE(origSlice, headerLen)
+        val storedBe = readUInt32BE(origSlice, headerLen)
+        val storedBytesHex = origSlice.sliceArray(headerLen until headerLen + 4)
+            .joinToString(" ") { "%02X".format(Locale.US, it) }
+        val origComputedHex = "0x%08X".format(Locale.US, origCrc)
+
+        val endian: String? = when (origCrc) {
+            storedLe -> "LE"
+            storedBe -> "BE"
+            else -> null
+        }
+
+        if (endian == null) {
+            val warn = "Предупреждение DESA: CRC32(0x0000..0x%04X)=$origComputedHex не совпал с байтами " +
+                "в original.bin ($storedBytesHex) — алгоритм контрольной суммы отличается, поле 0x%04X оставлено без изменений."
+            return DesaCrcResult(
+                checkedOffset = tableEnd,
+                crcUpdated = false,
+                endian = null,
+                origComputedHex = origComputedHex,
+                origStoredHex = storedBytesHex,
+                newWrittenHex = null,
+                warningMessage = warn.format(Locale.US, tableEnd - 1L, tableEnd)
+            )
+        }
+
+        val targetHeader = ByteArray(headerLen)
+        targetRaf.seek(0L)
+        targetRaf.readFully(targetHeader)
+        val newCrc = CRC32().apply { update(targetHeader) }.value
+        val u32Buf = ByteArray(4)
+        if (endian == "LE") {
+            writeUInt32LE(u32Buf, newCrc)
+        } else {
+            writeUInt32BE(u32Buf, newCrc)
+        }
+        targetRaf.seek(tableEnd)
+        targetRaf.write(u32Buf)
+
+        return DesaCrcResult(
+            checkedOffset = tableEnd,
+            crcUpdated = true,
+            endian = endian,
+            origComputedHex = origComputedHex,
+            origStoredHex = storedBytesHex,
+            newWrittenHex = "0x%08X".format(Locale.US, newCrc),
+            warningMessage = null
+        )
+    }
+
+    fun repackToUri(context: Context, outputUri: Uri): String {
+        val dir = workDir(context)
+        val tmpFile = File(dir, "repacked_tmp.bin")
+        try {
+            val outcome = repackWorkspaceToTempFile(context, tmpFile)
+            val (outSize, crcHex, sha256) = exportFileToUriWithProgress(context, tmpFile, outputUri)
             return buildString {
-                if (isDesa) {
+                if (outcome.isDesa) {
                     appendLine(
-                        if (sizeChangedInDesa) {
+                        if (outcome.sizeChangedInDesa) {
                             "Контейнер DESA пересобран последовательно (таблица offset/size обновлена)"
                         } else {
                             "Контейнер DESA собран (размеры секций сохранены)"
                         }
                     )
+                    outcome.desaCrcResult?.let { crcRes ->
+                        if (crcRes.crcUpdated) {
+                            appendLine(
+                                "CRC32 заголовка DESA (0x%04X, ${crcRes.endian}) обновлён: ${crcRes.newWrittenHex}"
+                                    .format(Locale.US, crcRes.checkedOffset)
+                            )
+                        } else if (!crcRes.warningMessage.isNullOrBlank()) {
+                            appendLine(crcRes.warningMessage)
+                        }
+                    }
                 }
                 appendLine("Собрано: $outSize байт")
-                appendLine("Вшито разделов: $patchedCount")
+                appendLine("Вшито разделов: ${outcome.patchedCount}")
                 appendLine("CRC32:  $crcHex")
                 append("SHA256: ${sha256.take(24)}...")
             }
@@ -1030,7 +1206,8 @@ object FirmwareEngine {
         parts: JSONArray,
         partsDir: File,
         desaInfo: DesaInfo,
-        buffer: ByteArray
+        buffer: ByteArray,
+        onProgress: (Float) -> Unit = {}
     ): Int {
         val origFileLen = origFile.length()
         val tableEnd = DESA_HEADER_SIZE + desaInfo.partCount * DESA_ENTRY_SIZE
@@ -1042,6 +1219,14 @@ object FirmwareEngine {
         val headerCopySize = minOf(maxOf(tableEnd, minSectionOffset), origFileLen)
         val updatedOffsets = ArrayList<Pair<Long, Long>>(parts.length())
         var patchedCount = 0
+
+        val totalEstimatedBytes = (0 until parts.length()).sumOf { i ->
+            val p = parts.optJSONObject(i) ?: return@sumOf 0L
+            val name = p.optString("name", "")
+            val pf = if (isValidPartName(name)) File(partsDir, name) else null
+            if (pf != null && pf.exists()) pf.length() else p.optLong("size", 0L)
+        }.coerceAtLeast(1L)
+        var writtenTotal = 0L
 
         RandomAccessFile(origFile, "r").use { origRaf ->
             tmpFile.outputStream().use { tmpOut ->
@@ -1061,13 +1246,29 @@ object FirmwareEngine {
                     val writtenSize: Long = if (partFile.exists()) {
                         val fileSize = partFile.length()
                         partFile.inputStream().use { partIn ->
-                            copyStreamWithBuffer(partIn, tmpOut, buffer)
+                            while (true) {
+                                val r = partIn.read(buffer)
+                                if (r <= 0) break
+                                tmpOut.write(buffer, 0, r)
+                                writtenTotal += r.toLong()
+                                onProgress((writtenTotal.toFloat() / totalEstimatedBytes.toFloat()).coerceIn(0f, 0.98f))
+                            }
                         }
                         patchedCount++
                         fileSize
                     } else {
                         val copyLen = minOf(origSize, (origFileLen - origOffset).coerceAtLeast(0L))
-                        copyRangeFromRaf(origRaf, origOffset, copyLen, tmpOut, buffer)
+                        origRaf.seek(origOffset)
+                        var rem = copyLen
+                        while (rem > 0L) {
+                            val toRead = minOf(rem, buffer.size.toLong()).toInt()
+                            val r = origRaf.read(buffer, 0, toRead)
+                            if (r <= 0) break
+                            tmpOut.write(buffer, 0, r)
+                            rem -= r.toLong()
+                            writtenTotal += r.toLong()
+                            onProgress((writtenTotal.toFloat() / totalEstimatedBytes.toFloat()).coerceIn(0f, 0.98f))
+                        }
                         copyLen
                     }
 
@@ -1094,10 +1295,8 @@ object FirmwareEngine {
                 raf.seek(entryBase + 12L)
                 raf.write(u32Buf)
             }
-
-            // TODO: Пересчёт контрольных сумм под конкретную магнитолу
-            recalculateChecksums(raf)
         }
+        onProgress(1f)
 
         return patchedCount
     }
@@ -2163,11 +2362,26 @@ object FirmwareEngine {
         return b0 or (b1 shl 8) or (b2 shl 16) or (b3 shl 24)
     }
 
+    private fun readUInt32BE(buf: ByteArray, offset: Int): Long {
+        val b0 = buf[offset].toLong() and 0xFFL
+        val b1 = buf[offset + 1].toLong() and 0xFFL
+        val b2 = buf[offset + 2].toLong() and 0xFFL
+        val b3 = buf[offset + 3].toLong() and 0xFFL
+        return (b0 shl 24) or (b1 shl 16) or (b2 shl 8) or b3
+    }
+
     private fun writeUInt32LE(buf: ByteArray, value: Long) {
         buf[0] = (value and 0xFFL).toByte()
         buf[1] = ((value ushr 8) and 0xFFL).toByte()
         buf[2] = ((value ushr 16) and 0xFFL).toByte()
         buf[3] = ((value ushr 24) and 0xFFL).toByte()
+    }
+
+    private fun writeUInt32BE(buf: ByteArray, value: Long) {
+        buf[0] = ((value ushr 24) and 0xFFL).toByte()
+        buf[1] = ((value ushr 16) and 0xFFL).toByte()
+        buf[2] = ((value ushr 8) and 0xFFL).toByte()
+        buf[3] = (value and 0xFFL).toByte()
     }
 
     private fun copyRangeFromRaf(

@@ -164,6 +164,14 @@
     <string name="safe_disable_shell_btn">Отключить через Shell (Локально)</string>
     <string name="safe_disable_script_btn">Сохранить скрипт отключения и отката (.sh)</string>
     <string name="safe_disable_backup_btn">Сохранить бэкап в workspace/backups/</string>
+    <string name="safe_disable_in_img_btn">Отключить в прошивке (.apk → .bak)</string>
+    <string name="safe_enable_in_img_btn">Вернуть в прошивку (.bak → .apk)</string>
+    <string name="safe_disable_in_img_badge">ОТКЛЮЧЕНО В ОБРАЗЕ (.bak)</string>
+    <string name="img_patched_bar_title">Образ изменён (правок: %1$d)</string>
+    <string name="img_save_patched_btn">Сохранить .img</string>
+    <string name="img_auto_repack_bin_btn">Авто-упаковать в прошивку (.bin)</string>
+    <string name="auto_repack_title">Авто-упаковка прошивки (.bin)</string>
+    <string name="auto_repack_save_btn">Сохранить update_patched.bin</string>
     <string name="disabled_journal_title">Отключённые программы</string>
     <string name="disabled_journal_enable_btn">Включить обратно</string>
     <string name="disabled_journal_open_android_btn">Открыть в Android</string>

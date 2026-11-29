@@ -54,6 +54,9 @@ data class ApkSessionData(
     val sourceKind: ApkSourceKind,
     val parentPart: ManifestPart? = null,
     val parentZipEntry: ZipSectionEntry? = null,
+    val ext4ImgFile: File? = null,
+    val ext4Superblock: Ext4Superblock? = null,
+    val ext4Entry: Ext4Entry? = null,
     val passport: ApkPassportInfo,
     val allEntries: List<ZipSectionEntry>,
     val resourceEntries: List<ApkResourceEntry>,
@@ -120,7 +123,10 @@ object ApkEngine {
             context = context,
             workingFile = workingFile,
             displayName = entry.name,
-            sourceKind = ApkSourceKind.EXT4_IMAGE_ENTRY
+            sourceKind = ApkSourceKind.EXT4_IMAGE_ENTRY,
+            ext4ImgFile = imgFile,
+            ext4Superblock = superblock,
+            ext4Entry = entry
         )
     }
 
@@ -246,6 +252,9 @@ object ApkEngine {
             sourceKind = previous.sourceKind,
             parentPart = previous.parentPart,
             parentZipEntry = previous.parentZipEntry,
+            ext4ImgFile = previous.ext4ImgFile,
+            ext4Superblock = previous.ext4Superblock,
+            ext4Entry = previous.ext4Entry,
             signResult = signResult
         )
     }
@@ -257,6 +266,9 @@ object ApkEngine {
         sourceKind: ApkSourceKind,
         parentPart: ManifestPart? = null,
         parentZipEntry: ZipSectionEntry? = null,
+        ext4ImgFile: File? = null,
+        ext4Superblock: Ext4Superblock? = null,
+        ext4Entry: Ext4Entry? = null,
         signResult: ApkSignResult? = null
     ): ApkSessionData {
         val allEntries = ZipSectionReader.listEntriesFromPartFile(workingFile)
@@ -271,6 +283,9 @@ object ApkEngine {
             sourceKind = sourceKind,
             parentPart = parentPart,
             parentZipEntry = parentZipEntry,
+            ext4ImgFile = ext4ImgFile,
+            ext4Superblock = ext4Superblock,
+            ext4Entry = ext4Entry,
             passport = passport,
             allEntries = allEntries,
             resourceEntries = resources,

@@ -37,6 +37,7 @@ import com.example.fwtool.PayloadEngine
 import com.example.fwtool.PayloadExtractionResult
 import com.example.fwtool.PayloadManifestInfo
 import com.example.fwtool.PayloadPartition
+import com.example.fwtool.PayloadRepackEngine
 import com.example.fwtool.PreBuildSummary
 import com.example.fwtool.RamdiskCpioEntry
 import com.example.fwtool.SafeDisableEngine
@@ -149,6 +150,7 @@ data class PayloadViewerState(
     val sourceTitle: String,
     val payloadFile: File,
     val manifestInfo: PayloadManifestInfo,
+    val sourceDesaZipPart: ManifestPart? = null,
     val selectedCategoryFilter: PartCategory? = null,
     val extractingPartitionName: String? = null,
     val extractProgress: Float? = null,
@@ -224,6 +226,7 @@ data class FirmwareUiState(
     val safeDisableDialog: SafeDisableDialogState? = null,
     val disabledAppsJournal: DisabledAppsJournalState = DisabledAppsJournalState(),
     val disabledAppRecords: List<DisabledAppRecord> = emptyList(),
+    val autoRepack: AutoRepackState? = null,
     val payloadExtractPartitionName: String? = null,
     val payloadExtractProgress: Float? = null,
     val payloadLastResult: PayloadExtractionResult? = null,
@@ -243,6 +246,7 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
     }
     private var arscTranslateJob: Job? = null
     private val arscCancelRequested = AtomicBoolean(false)
+    private val ext4PatchesByFile = LinkedHashMap<String, List<Ext4PatchRecord>>()
 
     init {
         restoreWorkspaceIfPresent()
@@ -1068,7 +1072,9 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                 FirmwareEngine.clearWorkspace(app)
                 runCatching { File(app.cacheDir, "img_viewer").deleteRecursively() }
                 runCatching { File(app.cacheDir, "debloat_probe").deleteRecursively() }
+                runCatching { File(app.cacheDir, "auto_repack").deleteRecursively() }
             }
+            ext4PatchesByFile.clear()
             _uiState.update {
                 FirmwareUiState(
                     isDarkTheme = it.isDarkTheme,
@@ -1930,6 +1936,7 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                 FirmwareEngine.clearNestedArchiveCache(app)
             }
             result.onSuccess { (tempPayloadFile, info) ->
+                val srcDesaPart = if (viewer.stack.size == 1 && level.sourceFile == null) viewer.part else null
                 _uiState.update {
                     it.copy(
                         isBusy = false,
@@ -1938,7 +1945,8 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                         payloadViewer = PayloadViewerState(
                             sourceTitle = "${entry.displayName} (${viewer.part.name})",
                             payloadFile = tempPayloadFile,
-                            manifestInfo = info
+                            manifestInfo = info,
+                            sourceDesaZipPart = srcDesaPart
                         ),
                         logText = "Открыт CrAU payload.bin (${entry.displayName}): v${info.fileFormatVersion}, " +
                             "блок ${info.blockSize} Б, разделов ${info.partitions.size}",
@@ -3290,7 +3298,13 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
         if (cachedImg.exists() && cachedImg.length() > 0L &&
             (partition.sizeBytes <= 0L || cachedImg.length() == partition.sizeBytes)
         ) {
-            loadImgFileIntoViewer(cachedImg, partition.imgFileName)
+            loadImgFileIntoViewer(
+                imgFile = cachedImg,
+                title = partition.imgFileName,
+                sourcePayloadFile = payloadFile,
+                sourcePayloadPartitionName = partition.name,
+                sourceDesaZipPart = activeViewer?.sourceDesaZipPart
+            )
             return
         }
 
@@ -3364,7 +3378,13 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                         )
                     }
                 }
-                loadImgFileIntoViewer(cachedImg, partition.imgFileName)
+                loadImgFileIntoViewer(
+                    imgFile = cachedImg,
+                    title = partition.imgFileName,
+                    sourcePayloadFile = payloadFile,
+                    sourcePayloadPartitionName = partition.name,
+                    sourceDesaZipPart = activeViewer?.sourceDesaZipPart
+                )
             }.onFailure { err ->
                 runCatching { if (cachedImg.exists()) cachedImg.delete() }
                 val msg = "Ошибка распаковки ${partition.imgFileName}: ${err.message}"
@@ -3469,14 +3489,25 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
         loadImgFileIntoViewer(orig, title)
     }
 
-    fun loadImgFileIntoViewer(imgFile: File, title: String) {
+    fun loadImgFileIntoViewer(
+        imgFile: File,
+        title: String,
+        sourcePayloadFile: File? = null,
+        sourcePayloadPartitionName: String? = null,
+        sourceDesaZipPart: ManifestPart? = null
+    ) {
+        val savedPatches = ext4PatchesByFile[imgFile.absolutePath].orEmpty()
         _uiState.update {
             it.copy(
                 imgViewer = ImgViewerState(
                     imgFile = imgFile,
                     title = title,
                     isLoading = true,
-                    busyMessage = "Анализ формата образа (.img)…"
+                    busyMessage = "Анализ формата образа (.img)…",
+                    sourcePayloadFile = sourcePayloadFile,
+                    sourcePayloadPartitionName = sourcePayloadPartitionName,
+                    sourceDesaZipPart = sourceDesaZipPart,
+                    patchedEntries = savedPatches
                 )
             )
         }
@@ -3689,7 +3720,7 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
 
         when {
             entry.isDir -> navigateExt4Path(entry.fullPath)
-            entry.isApk -> openApkFromExt4Entry(entry)
+            entry.isApkOrBak -> openApkFromExt4Entry(entry)
             entry.isBootAnimationZip -> {
                 _uiState.update { state ->
                     val cur = state.imgViewer ?: return@update state
@@ -4363,10 +4394,12 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
         val session = _uiState.value.apkEditor?.session ?: return
         val passport = session.passport
         val app = getApplication<Application>()
+        val ext4Entry = session.ext4Entry
         val assessment = SafeDisableEngine.assessSafety(
             packageName = passport.packageName,
             sharedUserId = passport.sharedUserId,
-            fileName = session.displayName
+            fileName = session.displayName,
+            fullPath = ext4Entry?.fullPath.orEmpty()
         )
         val isFromImg = session.sourceKind == ApkSourceKind.EXT4_IMAGE_ENTRY
         val existingBackup = if (isFromImg && SafeDisableEngine.hasWorkspaceBackup(app, passport.packageName)) {
@@ -4383,6 +4416,11 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                     assessment = assessment,
                     isFromImg = isFromImg,
                     sourceApkFile = session.workingApkFile,
+                    ext4Entry = ext4Entry,
+                    ext4ImgFile = session.ext4ImgFile,
+                    ext4Superblock = session.ext4Superblock,
+                    ext4FullPath = ext4Entry?.fullPath,
+                    isDisabledInImg = ext4Entry?.isBak == true,
                     backupSavedPath = existingBackup
                 )
             )
@@ -4414,9 +4452,178 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                     ext4Entry = appItem.ext4Entry,
                     ext4ImgFile = deb.imgFile,
                     ext4Superblock = deb.superblock,
+                    ext4FullPath = appItem.ext4Entry.fullPath,
+                    isDisabledInImg = appItem.ext4Entry.isBak,
                     backupSavedPath = existingBackup
                 )
             )
+        }
+    }
+
+    fun toggleCurrentApkInExt4() {
+        val dlg = _uiState.value.safeDisableDialog ?: return
+        val imgFile = dlg.ext4ImgFile ?: return
+        val fullPath = dlg.ext4FullPath ?: return
+        if (dlg.isBusy) return
+        val disable = !dlg.isDisabledInImg
+        if (disable && dlg.assessment.isCriticalBlocked) return
+
+        _uiState.update { state ->
+            state.copy(
+                safeDisableDialog = state.safeDisableDialog?.copy(
+                    isBusy = true,
+                    busyMessage = if (disable) {
+                        "Точечное переименование .apk → .bak в EXT4…"
+                    } else {
+                        "Точечный возврат .bak → .apk в EXT4…"
+                    },
+                    statusMessage = null,
+                    errorMessage = null
+                )
+            )
+        }
+
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val toggleRes = Ext4Engine.toggleApkInExt4(imgFile, fullPath, disable)
+                    val curViewer = _uiState.value.imgViewer
+                    val activeSb = dlg.ext4Superblock ?: curViewer?.ext4Superblock
+                    val updatedEntry = activeSb?.let { sb ->
+                        Ext4Engine.resolveEntry(imgFile, sb, toggleRes.newFullPath)
+                    }
+                    val refreshedDirEntries = if (curViewer != null &&
+                        curViewer.imgFile.absolutePath == imgFile.absolutePath &&
+                        curViewer.ext4Superblock != null
+                    ) {
+                        Ext4Engine.listDirectory(imgFile, curViewer.ext4Superblock, curViewer.ext4CurrentPath)
+                    } else {
+                        null
+                    }
+                    val refreshedAllApks = if (curViewer != null &&
+                        curViewer.imgFile.absolutePath == imgFile.absolutePath &&
+                        curViewer.ext4Superblock != null &&
+                        curViewer.allFoundApks.isNotEmpty()
+                    ) {
+                        Ext4Engine.findAllApks(imgFile, curViewer.ext4Superblock, includeBak = true)
+                    } else {
+                        null
+                    }
+                    Triple(toggleRes, updatedEntry, refreshedDirEntries to refreshedAllApks)
+                }
+            }
+
+            res.onSuccess { (toggleRes, updatedEntry, refreshedLists) ->
+                val key = imgFile.absolutePath
+                val prevPatches = ext4PatchesByFile[key].orEmpty()
+                val existingSame = prevPatches.firstOrNull {
+                    it.currentPath.equals(toggleRes.oldFullPath, ignoreCase = true) ||
+                        it.originalPath.equals(toggleRes.oldFullPath, ignoreCase = true)
+                }
+                val nextPatches = prevPatches.filterNot {
+                    it.currentPath.equals(toggleRes.oldFullPath, ignoreCase = true) ||
+                        it.originalPath.equals(toggleRes.oldFullPath, ignoreCase = true)
+                }.toMutableList()
+                if (existingSame != null && existingSame.isDisabled != toggleRes.isDisabled &&
+                    existingSame.originalPath.equals(toggleRes.newFullPath, ignoreCase = true)
+                ) {
+                    // Вернули обратно в исходное состояние в рамках этой сессии
+                } else {
+                    nextPatches.add(
+                        Ext4PatchRecord(
+                            originalPath = existingSame?.originalPath ?: toggleRes.oldFullPath,
+                            currentPath = toggleRes.newFullPath,
+                            isDisabled = toggleRes.isDisabled,
+                            patchedByteOffset = toggleRes.patchedByteOffset,
+                            summary = "${toggleRes.oldFullPath} → ${toggleRes.newFileName}"
+                        )
+                    )
+                }
+                ext4PatchesByFile[key] = nextPatches
+
+                _uiState.update { state ->
+                    val curViewer = state.imgViewer
+                    val nextViewer = if (curViewer != null && curViewer.imgFile.absolutePath == key) {
+                        curViewer.copy(
+                            ext4Entries = refreshedLists.first ?: curViewer.ext4Entries,
+                            allFoundApks = refreshedLists.second ?: curViewer.allFoundApks,
+                            patchedEntries = nextPatches
+                        )
+                    } else {
+                        curViewer
+                    }
+
+                    val curDeb = state.debloater
+                    val nextDeb = if (curDeb != null && curDeb.imgFile.absolutePath == key && updatedEntry != null) {
+                        val updatedApps = curDeb.apps.map { item ->
+                            if (item.ext4Entry.fullPath.equals(toggleRes.oldFullPath, ignoreCase = true)) {
+                                item.copy(ext4Entry = updatedEntry)
+                            } else {
+                                item
+                            }
+                        }
+                        val nextSelected = curDeb.selectedPaths.map { p ->
+                            if (p.equals(toggleRes.oldFullPath, ignoreCase = true)) toggleRes.newFullPath else p
+                        }.toSet()
+                        val nextUnlocked = curDeb.unlockedCriticalPaths.map { p ->
+                            if (p.equals(toggleRes.oldFullPath, ignoreCase = true)) toggleRes.newFullPath else p
+                        }.toSet()
+                        curDeb.copy(
+                            apps = updatedApps,
+                            selectedPaths = nextSelected,
+                            unlockedCriticalPaths = nextUnlocked
+                        )
+                    } else {
+                        curDeb
+                    }
+
+                    val curApkEd = state.apkEditor
+                    val nextApkEd = if (curApkEd?.session != null &&
+                        curApkEd.session.ext4ImgFile?.absolutePath == key &&
+                        curApkEd.session.ext4Entry?.fullPath.equals(toggleRes.oldFullPath, ignoreCase = true) &&
+                        updatedEntry != null
+                    ) {
+                        curApkEd.copy(
+                            session = curApkEd.session.copy(
+                                displayName = updatedEntry.name,
+                                ext4Entry = updatedEntry
+                            )
+                        )
+                    } else {
+                        curApkEd
+                    }
+
+                    state.copy(
+                        imgViewer = nextViewer,
+                        debloater = nextDeb,
+                        apkEditor = nextApkEd,
+                        safeDisableDialog = state.safeDisableDialog?.copy(
+                            isBusy = false,
+                            busyMessage = null,
+                            ext4Entry = updatedEntry ?: state.safeDisableDialog.ext4Entry,
+                            ext4FullPath = toggleRes.newFullPath,
+                            isDisabledInImg = toggleRes.isDisabled,
+                            imgPatchStatusText = toggleRes.message,
+                            statusMessage = toggleRes.message,
+                            errorMessage = null
+                        ),
+                        logText = "${toggleRes.message} (${toggleRes.newFullPath}, offset=0x${toggleRes.patchedByteOffset.toString(16)})",
+                        snackbarMessage = toggleRes.message
+                    )
+                }
+            }.onFailure { err ->
+                val msg = "Ошибка правки EXT4: ${err.message}"
+                _uiState.update { state ->
+                    state.copy(
+                        safeDisableDialog = state.safeDisableDialog?.copy(
+                            isBusy = false,
+                            busyMessage = null,
+                            errorMessage = msg
+                        ),
+                        snackbarMessage = msg
+                    )
+                }
+            }
         }
     }
 
@@ -4692,6 +4899,357 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
 
     fun showMessage(msg: String) {
         _uiState.update { it.copy(snackbarMessage = msg) }
+    }
+
+    // ==================== Сохранение .img и Авто-упаковка (Auto-Repack) ====================
+
+    fun exportPatchedImgToUri(outputUri: Uri) {
+        val viewer = _uiState.value.imgViewer ?: return
+        if (viewer.isActionBusy) return
+        _uiState.update { state ->
+            val cur = state.imgViewer ?: return@update state
+            state.copy(
+                imgViewer = cur.copy(
+                    isActionBusy = true,
+                    busyMessage = "Сохранение ${viewer.title} (0%)…"
+                )
+            )
+        }
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    Ext4Engine.exportImgFileToUri(app, viewer.imgFile, outputUri) { frac ->
+                        _uiState.update { state ->
+                            val cur = state.imgViewer ?: return@update state
+                            state.copy(
+                                imgViewer = cur.copy(
+                                    busyMessage = "Сохранение ${viewer.title} (${(frac * 100).toInt()}%)…"
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+            res.onSuccess { bytes ->
+                val msg = "[OK] Изменённый образ сохранён: ${viewer.title} ($bytes байт)"
+                _uiState.update { state ->
+                    val cur = state.imgViewer ?: return@update state
+                    state.copy(
+                        imgViewer = cur.copy(isActionBusy = false, busyMessage = null),
+                        logText = msg,
+                        snackbarMessage = msg
+                    )
+                }
+            }.onFailure { err ->
+                val msg = "Ошибка сохранения .img: ${err.message}"
+                _uiState.update { state ->
+                    val cur = state.imgViewer ?: return@update state
+                    state.copy(
+                        imgViewer = cur.copy(isActionBusy = false, busyMessage = null),
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun startAutoRepackToBin() {
+        val viewer = _uiState.value.imgViewer ?: return
+        if (_uiState.value.autoRepack?.isRunning == true) return
+        if (viewer.patchedEntries.isEmpty()) {
+            showMessage("Нет правок в EXT4-образе для сборки")
+            return
+        }
+        val origPayload = viewer.sourcePayloadFile
+        val partName = viewer.sourcePayloadPartitionName
+        if (origPayload == null || partName.isNullOrBlank()) {
+            _uiState.update {
+                it.copy(
+                    autoRepack = AutoRepackState(
+                        isRunning = false,
+                        currentStage = 1,
+                        stageTitle = "Требуется исходный payload.bin / DESA",
+                        appliedEdits = viewer.patchedEntries.map { p -> p.summary },
+                        errorMessage = "Этот .img открыт как отдельный файл без исходного CrAU payload.bin. " +
+                            "Используйте кнопку «Сохранить .img» или откройте раздел через DESA / payload.bin."
+                    )
+                )
+            }
+            return
+        }
+
+        val editsSummary = viewer.patchedEntries.map { it.summary }
+        val modifiedOffsets = viewer.patchedEntries.map { it.patchedByteOffset }.toSet()
+        val desaPart = viewer.sourceDesaZipPart
+
+        _uiState.update {
+            it.copy(
+                autoRepack = AutoRepackState(
+                    isRunning = true,
+                    currentStage = 1,
+                    stageTitle = "Этап 1/4: Проверка свободного места и пересборка payload.bin…",
+                    progress = 0f,
+                    detailMessage = "Проверка наличия 2.5 ГБ свободного места…",
+                    appliedEdits = editsSummary
+                )
+            )
+        }
+
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val repackDir = File(app.cacheDir, "auto_repack").apply { mkdirs() }
+            var currentStage = 1
+
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    repackDir.listFiles()?.forEach { runCatching { it.delete() } }
+                    PayloadRepackEngine.checkFreeSpaceForAutoRepack(app.filesDir)
+
+                    val newPayloadTmp = File(repackDir, "payload_repacked.bin")
+                    val props = PayloadRepackEngine.repackPartitionIntoPayload(
+                        origPayload = origPayload,
+                        patchedImg = viewer.imgFile,
+                        partitionName = partName,
+                        modifiedBlockOffsets = modifiedOffsets,
+                        outPayload = newPayloadTmp
+                    ) { detail, frac ->
+                        _uiState.update { state ->
+                            val cur = state.autoRepack ?: return@update state
+                            state.copy(
+                                autoRepack = cur.copy(
+                                    currentStage = 1,
+                                    stageTitle = "Этап 1/4: Пересборка payload.bin…",
+                                    progress = frac,
+                                    detailMessage = detail
+                                )
+                            )
+                        }
+                    }
+
+                    val hasDesa = desaPart != null && FirmwareEngine.isDesaWorkspace(app)
+                    if (!hasDesa) {
+                        return@runCatching Triple(newPayloadTmp, props, true to null as String?)
+                    }
+
+                    currentStage = 2
+                    _uiState.update { state ->
+                        val cur = state.autoRepack ?: return@update state
+                        state.copy(
+                            autoRepack = cur.copy(
+                                currentStage = 2,
+                                stageTitle = "Этап 2/4: Обновление ${desaPart!!.name}…",
+                                progress = 0f,
+                                detailMessage = "Извлечение исходного OTA ZIP…"
+                            )
+                        )
+                    }
+                    val origZip = FirmwareEngine.ensurePartExtractedToWorkspace(app, desaPart!!)
+                    val newZipTmp = File(repackDir, "${desaPart.name}.repack_tmp")
+                    PayloadRepackEngine.repackOtaZip(
+                        origZip = origZip,
+                        newPayload = newPayloadTmp,
+                        props = props,
+                        outZip = newZipTmp
+                    ) { detail, frac ->
+                        _uiState.update { state ->
+                            val cur = state.autoRepack ?: return@update state
+                            state.copy(
+                                autoRepack = cur.copy(
+                                    currentStage = 2,
+                                    stageTitle = "Этап 2/4: Упаковка ${desaPart.name} (STORE)…",
+                                    progress = frac,
+                                    detailMessage = detail
+                                )
+                            )
+                        }
+                    }
+                    runCatching { if (newPayloadTmp.exists()) newPayloadTmp.delete() }
+                    FirmwareEngine.replaceWorkspacePartFromFile(app, desaPart.name, newZipTmp)
+                    runCatching { if (newZipTmp.exists()) newZipTmp.delete() }
+
+                    currentStage = 3
+                    _uiState.update { state ->
+                        val cur = state.autoRepack ?: return@update state
+                        state.copy(
+                            autoRepack = cur.copy(
+                                currentStage = 3,
+                                stageTitle = "Этап 3/4: Сборка итогового DESA .bin…",
+                                progress = 0f,
+                                detailMessage = "Запись секций и обновление таблицы смещений DESA…"
+                            )
+                        )
+                    }
+                    val outBinTmp = File(repackDir, "update_patched.bin")
+                    val outcome = FirmwareEngine.repackWorkspaceToTempFile(app, outBinTmp) { frac ->
+                        _uiState.update { state ->
+                            val cur = state.autoRepack ?: return@update state
+                            state.copy(
+                                autoRepack = cur.copy(
+                                    currentStage = 3,
+                                    stageTitle = "Этап 3/4: Сборка DESA .bin (${(frac * 100).toInt()}%)…",
+                                    progress = frac,
+                                    detailMessage = "Потоковая запись контейнера DESA…"
+                                )
+                            )
+                        }
+                    }
+                    Triple(outBinTmp, props, false to outcome.desaCrcResult?.warningMessage)
+                }
+            }
+
+            result.onSuccess { (readyFile, props, modeAndWarn) ->
+                val isPayloadOnly = modeAndWarn.first
+                val desaWarn = modeAndWarn.second
+                val suggestedName = if (isPayloadOnly) "payload_patched.bin" else "update_patched.bin"
+                val refreshedParts = withContext(Dispatchers.IO) {
+                    runCatching { FirmwareEngine.readManifestParts(app) }.getOrNull()
+                }
+                val refreshedManifest = withContext(Dispatchers.IO) {
+                    runCatching { File(FirmwareEngine.workDir(app), "manifest.json").readText() }.getOrNull()
+                }
+                _uiState.update { state ->
+                    state.copy(
+                        parts = refreshedParts ?: state.parts,
+                        manifestDraft = refreshedManifest ?: state.manifestDraft,
+                        autoRepack = state.autoRepack?.copy(
+                            isRunning = false,
+                            currentStage = 4,
+                            stageTitle = "Этап 4/4: Выберите место сохранения $suggestedName",
+                            progress = null,
+                            detailMessage = null,
+                            readyTempBinFile = readyFile,
+                            readyIsPayloadOnly = isPayloadOnly,
+                            shouldLaunchSavePicker = true,
+                            suggestedOutputFileName = suggestedName,
+                            payloadProps = props,
+                            desaCrcWarning = desaWarn,
+                            errorMessage = null
+                        ),
+                        logText = buildString {
+                            appendLine("[OK] Авто-сборка подготовлена: $suggestedName (${readyFile.length()} байт)")
+                            appendLine("Изменения: ${editsSummary.joinToString("; ")}")
+                            append(props.toPropertiesText().trimEnd())
+                            if (!desaWarn.isNullOrBlank()) {
+                                appendLine()
+                                append(desaWarn)
+                            }
+                        }
+                    )
+                }
+            }.onFailure { err ->
+                runCatching { repackDir.listFiles()?.forEach { it.delete() } }
+                val msg = err.message ?: "Ошибка авто-сборки прошивки"
+                _uiState.update { state ->
+                    state.copy(
+                        autoRepack = state.autoRepack?.copy(
+                            isRunning = false,
+                            currentStage = currentStage,
+                            stageTitle = "Ошибка на этапе $currentStage/4",
+                            progress = null,
+                            detailMessage = null,
+                            errorMessage = msg
+                        ),
+                        logText = "Ошибка авто-сборки: $msg",
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun consumeAutoRepackSavePickerTrigger() {
+        _uiState.update { state ->
+            state.copy(
+                autoRepack = state.autoRepack?.copy(shouldLaunchSavePicker = false)
+            )
+        }
+    }
+
+    fun saveAutoRepackedBinToUri(outputUri: Uri) {
+        val ar = _uiState.value.autoRepack ?: return
+        val tmpFile = ar.readyTempBinFile ?: return
+        if (ar.isRunning) return
+
+        _uiState.update { state ->
+            state.copy(
+                autoRepack = state.autoRepack?.copy(
+                    isRunning = true,
+                    currentStage = 4,
+                    stageTitle = "Этап 4/4: Сохранение ${ar.suggestedOutputFileName}…",
+                    progress = 0f,
+                    detailMessage = "Потоковая запись на устройство…"
+                )
+            )
+        }
+
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val out = FirmwareEngine.exportFileToUriWithProgress(app, tmpFile, outputUri) { frac ->
+                        _uiState.update { state ->
+                            val cur = state.autoRepack ?: return@update state
+                            state.copy(
+                                autoRepack = cur.copy(
+                                    progress = frac,
+                                    detailMessage = "Сохранение ${ar.suggestedOutputFileName} (${(frac * 100).toInt()}%)…"
+                                )
+                            )
+                        }
+                    }
+                    runCatching { if (tmpFile.exists()) tmpFile.delete() }
+                    out
+                }
+            }
+
+            res.onSuccess { (bytes, crcHex, sha256) ->
+                val msg = "[OK] Собрано и сохранено: ${ar.suggestedOutputFileName} ($bytes байт, CRC32=$crcHex)"
+                _uiState.update { state ->
+                    state.copy(
+                        autoRepack = state.autoRepack?.copy(
+                            isRunning = false,
+                            currentStage = 4,
+                            stageTitle = "Готово: ${ar.suggestedOutputFileName} сохранён",
+                            progress = null,
+                            detailMessage = null,
+                            readyTempBinFile = null,
+                            savedBytes = bytes,
+                            savedDone = true,
+                            errorMessage = null
+                        ),
+                        logText = "$msg\nSHA256: $sha256",
+                        snackbarMessage = msg
+                    )
+                }
+            }.onFailure { err ->
+                val msg = "Ошибка сохранения файла: ${err.message}"
+                _uiState.update { state ->
+                    state.copy(
+                        autoRepack = state.autoRepack?.copy(
+                            isRunning = false,
+                            stageTitle = "Ошибка сохранения",
+                            progress = null,
+                            detailMessage = null,
+                            errorMessage = msg
+                        ),
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun closeAutoRepackDialog() {
+        val ar = _uiState.value.autoRepack ?: return
+        if (ar.isRunning) return
+        val tmp = ar.readyTempBinFile
+        _uiState.update { it.copy(autoRepack = null) }
+        if (tmp != null) {
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching { if (tmp.exists()) tmp.delete() }
+            }
+        }
     }
 
     private fun formatAnalysisLog(

@@ -104,6 +104,8 @@ fun ImgViewerDialog(
     onLoadBootRamdiskEntries: () -> Unit,
     onOpenRamdiskEntry: (RamdiskCpioEntry) -> Unit,
     onExportRamdiskEntry: (RamdiskCpioEntry) -> Unit,
+    onSavePatchedImg: () -> Unit = {},
+    onAutoRepackBin: () -> Unit = {},
     onCopyText: (String) -> Unit,
     onCloseTextPreview: () -> Unit,
     onCloseImagePreview: () -> Unit,
@@ -246,7 +248,9 @@ fun ImgViewerDialog(
                             onOpenDebloater = onOpenDebloater,
                             onOpenEntry = onOpenExt4Entry,
                             onEditApk = onEditExt4Apk,
-                            onExportEntry = onExportExt4Entry
+                            onExportEntry = onExportExt4Entry,
+                            onSavePatchedImg = onSavePatchedImg,
+                            onAutoRepackBin = onAutoRepackBin
                         )
                     }
 
@@ -302,7 +306,9 @@ private fun Ext4ExplorerContent(
     onOpenDebloater: () -> Unit,
     onOpenEntry: (Ext4Entry) -> Unit,
     onEditApk: (Ext4Entry) -> Unit,
-    onExportEntry: (Ext4Entry) -> Unit
+    onExportEntry: (Ext4Entry) -> Unit,
+    onSavePatchedImg: () -> Unit,
+    onAutoRepackBin: () -> Unit
 ) {
     var searchQuery by remember(state.ext4CurrentPath, state.showingAllApks) { mutableStateOf("") }
     val sourceItems = if (state.showingAllApks) state.allFoundApks else state.ext4Entries
@@ -538,6 +544,91 @@ private fun Ext4ExplorerContent(
                 }
             }
         }
+
+        if (state.patchedEntries.isNotEmpty()) {
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                shape = MaterialTheme.shapes.medium,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("ext4_patched_bottom_bar")
+            ) {
+                Column(
+                    modifier = Modifier.padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.img_patched_bar_title, state.patchedEntries.size),
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    state.patchedEntries.lastOrNull()?.let { lastPatch ->
+                        Text(
+                            text = lastPatch.summary,
+                            fontFamily = JetBrainsMonoFontFamily,
+                            fontSize = 10.5.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onSavePatchedImg,
+                            enabled = !state.isActionBusy,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("ext4_save_patched_img_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Download,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = stringResource(R.string.img_save_patched_btn),
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        Button(
+                            onClick = onAutoRepackBin,
+                            enabled = !state.isActionBusy,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                            modifier = Modifier
+                                .weight(1.35f)
+                                .heightIn(min = 48.dp)
+                                .testTag("ext4_auto_repack_bin_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Memory,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = stringResource(R.string.img_auto_repack_bin_btn),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -554,7 +645,7 @@ private fun Ext4EntryCard(
     val icon = when {
         entry.isDir -> Icons.Rounded.Folder
         entry.isSymlink -> Icons.Rounded.Link
-        entry.isApk -> Icons.Rounded.Android
+        entry.isApkOrBak -> Icons.Rounded.Android
         entry.isImageCandidate -> Icons.Rounded.Image
         entry.isBootAnimationZip -> Icons.Rounded.FolderZip
         entry.isTextCandidate -> Icons.AutoMirrored.Rounded.Article
@@ -562,6 +653,7 @@ private fun Ext4EntryCard(
     }
     val iconTint = when {
         entry.isDir -> MaterialTheme.colorScheme.secondary
+        entry.isBak -> MaterialTheme.colorScheme.error
         entry.isApk -> MaterialTheme.colorScheme.tertiary
         else -> MaterialTheme.colorScheme.primary
     }
@@ -572,7 +664,7 @@ private fun Ext4EntryCard(
             .clip(MaterialTheme.shapes.small)
             .background(MaterialTheme.colorScheme.surface)
             .clickable(enabled = !isBusy && !entry.isSymlink) {
-                if (entry.isApk) onEditApk() else onOpen()
+                if (entry.isApkOrBak) onEditApk() else onOpen()
             }
             .padding(12.dp)
             .testTag("ext4_entry_$index"),
@@ -594,7 +686,7 @@ private fun Ext4EntryCard(
                     text = if (showFullPath) entry.fullPath else entry.name,
                     fontFamily = JetBrainsMonoFontFamily,
                     fontSize = 12.sp,
-                    fontWeight = if (entry.isDir || entry.isApk) FontWeight.SemiBold else FontWeight.Normal,
+                    fontWeight = if (entry.isDir || entry.isApkOrBak) FontWeight.SemiBold else FontWeight.Normal,
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
@@ -602,13 +694,14 @@ private fun Ext4EntryCard(
                 val typeText = when {
                     entry.isDir -> "Папка"
                     entry.isSymlink -> "Симлинк"
+                    entry.isBak -> "${formatByteSize(entry.size)} • ОТКЛЮЧЁН (.bak)"
                     else -> formatByteSize(entry.size)
                 }
                 Text(
                     text = "${entry.permissionsString} • $typeText",
                     fontFamily = JetBrainsMonoFontFamily,
                     fontSize = 10.5.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = if (entry.isBak) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         }
@@ -618,7 +711,7 @@ private fun Ext4EntryCard(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                if (entry.isApk) {
+                if (entry.isApkOrBak) {
                     FilledTonalButton(
                         onClick = onEditApk,
                         enabled = !isBusy,
@@ -634,7 +727,7 @@ private fun Ext4EntryCard(
                             modifier = Modifier.size(16.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Редактировать", fontSize = 12.sp)
+                        Text(if (entry.isBak) "Открыть (.bak)" else "Редактировать", fontSize = 12.sp)
                     }
                 }
                 OutlinedButton(

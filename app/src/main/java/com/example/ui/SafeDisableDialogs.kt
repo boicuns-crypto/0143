@@ -82,6 +82,7 @@ fun SafeDisableDialog(
     state: SafeDisableDialogState,
     isDarkTheme: Boolean,
     onBackupToWorkspace: () -> Unit,
+    onToggleInImg: () -> Unit = {},
     onOpenSystemDisable: () -> Unit,
     onDisableViaShell: () -> Unit,
     onExportScript: () -> Unit,
@@ -222,6 +223,50 @@ fun SafeDisableDialog(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+
+                        if (state.isFromImg && !state.ext4FullPath.isNullOrBlank()) {
+                            Text(
+                                text = state.ext4FullPath,
+                                fontFamily = JetBrainsMonoFontFamily,
+                                fontSize = 10.5.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
+                if (state.isFromImg && state.isDisabledInImg) {
+                    Surface(
+                        color = if (isDarkTheme) Color(0xFF422006) else Color(0xFFFEF3C7),
+                        shape = MaterialTheme.shapes.small,
+                        border = BorderStroke(
+                            1.dp,
+                            if (isDarkTheme) Color(0xFFF59E0B) else Color(0xFFD97706)
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("safe_disable_in_img_badge")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.RestartAlt,
+                                contentDescription = null,
+                                tint = if (isDarkTheme) Color(0xFFFCD34D) else Color(0xFF92400E),
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = stringResource(R.string.safe_disable_in_img_badge),
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = if (isDarkTheme) Color(0xFFFCD34D) else Color(0xFF92400E)
+                            )
+                        }
                     }
                 }
 
@@ -409,6 +454,60 @@ fun SafeDisableDialog(
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+
+                // 0. Точечное отключение прямо в .img (.apk <-> .bak)
+                if (state.isFromImg && state.ext4ImgFile != null && !state.ext4FullPath.isNullOrBlank()) {
+                    val canToggleInImg = !state.isBusy && (!isBlocked || state.isDisabledInImg)
+                    if (state.isDisabledInImg) {
+                        FilledTonalButton(
+                            onClick = onToggleInImg,
+                            enabled = canToggleInImg,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("safe_disable_toggle_in_img_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.RestartAlt,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = stringResource(R.string.safe_enable_in_img_btn),
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    } else {
+                        Button(
+                            onClick = onToggleInImg,
+                            enabled = canToggleInImg,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.tertiary,
+                                contentColor = MaterialTheme.colorScheme.onTertiary
+                            ),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("safe_disable_toggle_in_img_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Block,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = stringResource(R.string.safe_disable_in_img_btn),
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
 
                 // 1. Системное «Отключить»
                 Button(

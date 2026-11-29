@@ -8,9 +8,19 @@ import com.example.fwtool.DebloatAppItem
 import com.example.fwtool.DebloatRisk
 import com.example.fwtool.Ext4Entry
 import com.example.fwtool.Ext4Superblock
+import com.example.fwtool.ManifestPart
+import com.example.fwtool.PayloadProps
 import com.example.fwtool.RamdiskCpioEntry
 import com.example.fwtool.ZipSectionEntry
 import java.io.File
+
+data class Ext4PatchRecord(
+    val originalPath: String,
+    val currentPath: String,
+    val isDisabled: Boolean,
+    val patchedByteOffset: Long,
+    val summary: String
+)
 
 data class ImgTextPreviewState(
     val title: String,
@@ -50,7 +60,29 @@ data class ImgViewerState(
     val textPreview: ImgTextPreviewState? = null,
     val imagePreview: ImgImagePreviewState? = null,
     val bootAnimPreview: ImgBootAnimationPreviewState? = null,
+    val sourcePayloadFile: File? = null,
+    val sourcePayloadPartitionName: String? = null,
+    val sourceDesaZipPart: ManifestPart? = null,
+    val patchedEntries: List<Ext4PatchRecord> = emptyList(),
     val error: String? = null
+)
+
+data class AutoRepackState(
+    val isRunning: Boolean = false,
+    val currentStage: Int = 0, // 1..4
+    val stageTitle: String = "",
+    val progress: Float? = null,
+    val detailMessage: String? = null,
+    val readyTempBinFile: File? = null,
+    val readyIsPayloadOnly: Boolean = false,
+    val shouldLaunchSavePicker: Boolean = false,
+    val suggestedOutputFileName: String = "update_patched.bin",
+    val appliedEdits: List<String> = emptyList(),
+    val payloadProps: PayloadProps? = null,
+    val desaCrcWarning: String? = null,
+    val savedBytes: Long? = null,
+    val savedDone: Boolean = false,
+    val errorMessage: String? = null
 )
 
 data class DebloaterState(
@@ -93,6 +125,9 @@ data class SafeDisableDialogState(
     val ext4Entry: Ext4Entry? = null,
     val ext4ImgFile: File? = null,
     val ext4Superblock: Ext4Superblock? = null,
+    val ext4FullPath: String? = null,
+    val isDisabledInImg: Boolean = false,
+    val imgPatchStatusText: String? = null,
     val backupSavedPath: String? = null,
     val isBusy: Boolean = false,
     val busyMessage: String? = null,

@@ -91,7 +91,11 @@ object DebloatAnalyzer {
         onProgress: (fraction: Float?, message: String) -> Unit
     ): List<DebloatAppItem> {
         onProgress(null, "Поиск APK в системных каталогах…")
-        val apkEntries = Ext4Engine.findDebloatCandidateApks(imgFile, superblock) { dir, found ->
+        val apkEntries = Ext4Engine.findDebloatCandidateApks(
+            imgFile = imgFile,
+            superblock = superblock,
+            includeBak = true
+        ) { dir, found ->
             onProgress(null, "Сканирую $dir (найдено APK: $found)…")
         }
         if (apkEntries.isEmpty()) return emptyList()

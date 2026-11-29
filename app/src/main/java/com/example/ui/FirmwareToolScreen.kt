@@ -351,6 +351,18 @@ fun FirmwareToolScreen(
         if (uri != null) viewModel.exportSafeDisableScriptToUri(uri)
     }
 
+    val exportPatchedImgLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        if (uri != null) viewModel.exportPatchedImgToUri(uri)
+    }
+
+    val saveAutoRepackedBinLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        if (uri != null) viewModel.saveAutoRepackedBinToUri(uri)
+    }
+
     val copyToClipboard: (String) -> Unit = { text ->
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboard.setPrimaryClip(ClipData.newPlainText("Firmware Bin Tool", text))
@@ -735,6 +747,16 @@ fun FirmwareToolScreen(
                         pendingExportRamdiskEntry = entry
                         exportRamdiskEntryLauncher.launch(entry.displayName.ifBlank { "ramdisk_file" })
                     },
+                    onSavePatchedImg = {
+                        val base = imgViewerState.title.ifBlank { "patched.img" }
+                        val suggested = if (base.endsWith(".img", ignoreCase = true)) {
+                            "${base.dropLast(4)}_patched.img"
+                        } else {
+                            "${base}_patched.img"
+                        }
+                        exportPatchedImgLauncher.launch(suggested)
+                    },
+                    onAutoRepackBin = viewModel::startAutoRepackToBin,
                     onCopyText = copyToClipboard,
                     onCloseTextPreview = viewModel::closeImgTextPreview,
                     onCloseImagePreview = viewModel::closeImgImagePreview,
@@ -832,6 +854,7 @@ fun FirmwareToolScreen(
                 state = safeDisableState,
                 isDarkTheme = state.isDarkTheme,
                 onBackupToWorkspace = viewModel::backupApkInSafeDisableDialog,
+                onToggleInImg = viewModel::toggleCurrentApkInExt4,
                 onOpenSystemDisable = viewModel::openSystemDisableForCurrentApp,
                 onDisableViaShell = viewModel::disableCurrentAppViaShell,
                 onExportScript = {
@@ -841,6 +864,18 @@ fun FirmwareToolScreen(
                     exportSafeDisableScriptLauncher.launch("disable_$pkg.sh")
                 },
                 onDismiss = viewModel::closeSafeDisableDialog
+            )
+        }
+
+        state.autoRepack?.let { autoRepackState ->
+            AutoRepackDialog(
+                state = autoRepackState,
+                isDarkTheme = state.isDarkTheme,
+                onConsumeSavePickerTrigger = viewModel::consumeAutoRepackSavePickerTrigger,
+                onRequestSavePicker = {
+                    saveAutoRepackedBinLauncher.launch(autoRepackState.suggestedOutputFileName)
+                },
+                onDismiss = viewModel::closeAutoRepackDialog
             )
         }
 

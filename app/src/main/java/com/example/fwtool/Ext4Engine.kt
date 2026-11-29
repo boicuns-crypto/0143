@@ -24,10 +24,29 @@ data class Ext4Superblock(
     val descSize: Int,
     val is64Bit: Boolean,
     val volumeName: String,
-    val imageSizeBytes: Long
+    val imageSizeBytes: Long,
+    val featureRoCompat: Long = 0L
 ) {
     val bgdtOffset: Long
         get() = if (blockSize == 1024L) 2048L else blockSize
+
+    val hasMetadataCsum: Boolean
+        get() = (featureRoCompat and 0x0400L) != 0L
+}
+
+data class Ext4ToggleResult(
+    val oldFullPath: String,
+    val newFullPath: String,
+    val oldFileName: String,
+    val newFileName: String,
+    val isDisabled: Boolean,
+    val patchedByteOffset: Long,
+    val blockSize: Long,
+    val metadataCsumWarning: Boolean,
+    val message: String
+) {
+    val patchedBlockStartOffset: Long
+        get() = if (blockSize > 0L) (patchedByteOffset / blockSize) * blockSize else patchedByteOffset
 }
 
 data class Ext4Inode(
@@ -63,6 +82,12 @@ data class Ext4Entry(
 
     val isApk: Boolean
         get() = !isDir && !isSymlink && name.endsWith(".apk", ignoreCase = true)
+
+    val isBak: Boolean
+        get() = !isDir && !isSymlink && name.endsWith(".bak", ignoreCase = true)
+
+    val isApkOrBak: Boolean
+        get() = isApk || isBak
 
     val isTextCandidate: Boolean
         get() {
@@ -167,6 +192,7 @@ object Ext4Engine {
         val revLevel = readU32LE(sb, 0x4C)
         val inodeSize = if (revLevel >= 1L) readU16LE(sb, 0x58).coerceAtLeast(128) else 128
         val featureIncompat = readU32LE(sb, 0x60)
+        val featureRoCompat = readU32LE(sb, 0x64)
         val is64Bit = (featureIncompat and 0x80L) != 0L
         val rawDescSize = readU16LE(sb, 0xFE)
         val descSize = if (is64Bit) rawDescSize.coerceAtLeast(64) else 32
@@ -184,7 +210,8 @@ object Ext4Engine {
             descSize = descSize,
             is64Bit = is64Bit,
             volumeName = volumeName,
-            imageSizeBytes = raf.length()
+            imageSizeBytes = raf.length(),
+            featureRoCompat = featureRoCompat
         )
     }
 
@@ -242,6 +269,7 @@ object Ext4Engine {
         imgFile: File,
         superblock: Ext4Superblock,
         roots: List<String> = listOf("/app", "/priv-app", "/system", "/vendor", "/product", "/preinstall"),
+        includeBak: Boolean = false,
         onProgress: ((String, Int) -> Unit)? = null
     ): List<Ext4Entry> {
         return RandomAccessFile(imgFile, "r").use { raf ->
@@ -254,13 +282,14 @@ object Ext4Engine {
             } else {
                 listOf("/" to EXT4_ROOT_INODE)
             }
-            collectApksBfs(raf, superblock, startQueue, onProgress)
+            collectApksBfs(raf, superblock, startQueue, includeBak, onProgress)
         }
     }
 
     fun findDebloatCandidateApks(
         imgFile: File,
         superblock: Ext4Superblock,
+        includeBak: Boolean = false,
         onDirScanned: ((String, Int) -> Unit)? = null
     ): List<Ext4Entry> {
         return RandomAccessFile(imgFile, "r").use { raf ->
@@ -273,7 +302,7 @@ object Ext4Engine {
             } else {
                 listOf("/" to EXT4_ROOT_INODE)
             }
-            collectApksBfs(raf, superblock, effectiveRoots, onDirScanned)
+            collectApksBfs(raf, superblock, effectiveRoots, includeBak, onDirScanned)
         }
     }
 
@@ -281,6 +310,7 @@ object Ext4Engine {
         raf: RandomAccessFile,
         sb: Ext4Superblock,
         startRoots: List<Pair<String, Long>>,
+        includeBak: Boolean,
         onProgress: ((String, Int) -> Unit)?
     ): List<Ext4Entry> {
         val queue = ArrayDeque<Pair<String, Long>>()
@@ -313,7 +343,7 @@ object Ext4Engine {
                     if (visitedInodes.add(child.inodeNumber)) {
                         queue.add(child.fullPath to child.inodeNumber)
                     }
-                } else if (child.isApk) {
+                } else if (child.isApk || (includeBak && child.isBak)) {
                     if (seenPaths.add(child.fullPath)) {
                         foundApks.add(child)
                     }
@@ -353,6 +383,149 @@ object Ext4Engine {
             context.contentResolver.openOutputStream(outputUri)?.use { out ->
                 streamInodeData(raf, superblock, inode, out, maxBytes = inode.size)
             } ?: error("Не удалось открыть файл для экспорта ${entry.name}")
+        }
+    }
+
+    fun exportImgFileToUri(
+        context: Context,
+        imgFile: File,
+        outputUri: Uri,
+        onProgress: (Float) -> Unit = {}
+    ): Long {
+        require(imgFile.exists()) { "Файл образа .img не найден" }
+        val totalSize = imgFile.length().coerceAtLeast(1L)
+        val buffer = ByteArray(FirmwareEngine.STREAM_BUFFER_SIZE)
+        var written = 0L
+        imgFile.inputStream().use { input ->
+            context.contentResolver.openOutputStream(outputUri)?.use { out ->
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read <= 0) break
+                    out.write(buffer, 0, read)
+                    written += read.toLong()
+                    onProgress((written.toFloat() / totalSize.toFloat()).coerceIn(0f, 1f))
+                }
+            } ?: error("Не удалось открыть файл для сохранения .img")
+        }
+        return written
+    }
+
+    /**
+     * Точечно переименовывает файл в ext4_dir_entry_2 на диске: последние 3 байта имени
+     * `.apk` <-> `.bak` без изменения длины имени и без пересборки всей ФС.
+     */
+    fun toggleApkInExt4(
+        imgFile: File,
+        fullPath: String,
+        disable: Boolean
+    ): Ext4ToggleResult {
+        require(imgFile.exists() && imgFile.canWrite()) {
+            "Образ ${imgFile.name} недоступен для записи"
+        }
+        val normPath = normalizePath(fullPath)
+        require(normPath != "/" && normPath.contains('/')) {
+            "Некорректный путь в EXT4: $fullPath"
+        }
+        val parentPath = normPath.substringBeforeLast('/').ifEmpty { "/" }
+        val requestedName = normPath.substringAfterLast('/')
+        require(requestedName.length >= 5) {
+            "Имя файла слишком короткое для замены расширения: $requestedName"
+        }
+
+        val targetExt = if (disable) "bak" else "apk"
+        val expectedOldExts = if (disable) listOf("apk") else listOf("bak")
+        val searchCandidates = buildList {
+            add(requestedName)
+            if (!disable && requestedName.endsWith(".apk", ignoreCase = true)) {
+                add(requestedName.dropLast(3) + "bak")
+            } else if (disable && requestedName.endsWith(".bak", ignoreCase = true)) {
+                add(requestedName.dropLast(3) + "apk")
+            }
+        }.distinct()
+
+        return RandomAccessFile(imgFile, "rw").use { raf ->
+            val sb = parseSuperblock(raf)
+            val parentInodeNum = resolvePathInode(raf, sb, parentPath)
+                ?: error("Родительская папка не найдена в EXT4: $parentPath")
+            val parentInode = readInode(raf, sb, parentInodeNum)
+            require(parentInode.isDir) { "Путь не является каталогом: $parentPath" }
+
+            val blockSizeInt = sb.blockSize.toInt().coerceIn(512, 65536)
+            val totalDirBlocks = ((minOf(parentInode.size, MAX_DIR_READ_BYTES) + sb.blockSize - 1L) / sb.blockSize)
+                .coerceAtLeast(1L)
+            val runs = if (parentInode.usesExtents) {
+                collectExtentRuns(raf, sb, parentInode.iBlock)
+            } else {
+                collectClassicRuns(raf, sb, parentInode.iBlock, totalDirBlocks)
+            }
+
+            val blockBuf = ByteArray(blockSizeInt)
+            for (run in runs) {
+                if (run.isZero || run.physicalBlock == 0L) continue
+                for (blkIdx in 0 until run.blockCount) {
+                    val physBlock = run.physicalBlock + blkIdx
+                    val blockDiskOffset = physBlock * sb.blockSize
+                    if (blockDiskOffset < 0L || blockDiskOffset + blockSizeInt > sb.imageSizeBytes) continue
+
+                    raf.seek(blockDiskOffset)
+                    raf.readFully(blockBuf)
+
+                    var pos = 0
+                    while (pos + 8 <= blockSizeInt) {
+                        val inodeNum = readU32LE(blockBuf, pos)
+                        val recLen = readU16LE(blockBuf, pos + 4)
+                        val nameLen = blockBuf[pos + 6].toInt() and 0xFF
+                        val fileType = blockBuf[pos + 7].toInt() and 0xFF
+                        if (recLen < 8 || pos + recLen > blockSizeInt) break
+
+                        if (inodeNum != 0L && fileType != 0xDE && nameLen >= 4 && pos + 8 + nameLen <= pos + recLen) {
+                            val entryName = String(blockBuf, pos + 8, nameLen, StandardCharsets.UTF_8)
+                            val matched = searchCandidates.any { it.equals(entryName, ignoreCase = true) }
+                            if (matched) {
+                                val suffix = entryName.takeLast(3).lowercase(Locale.US)
+                                require(suffix in expectedOldExts) {
+                                    if (disable) {
+                                        "Файл $entryName уже имеет расширение .$suffix (ожидалось .apk)"
+                                    } else {
+                                        "Файл $entryName уже имеет расширение .$suffix (ожидалось .bak)"
+                                    }
+                                }
+                                val extDiskOffset = blockDiskOffset + pos.toLong() + 8L + (nameLen - 3).toLong()
+                                raf.seek(extDiskOffset)
+                                raf.write(targetExt.toByteArray(StandardCharsets.US_ASCII))
+
+                                val newName = entryName.dropLast(3) + targetExt
+                                val oldFullPath = if (parentPath == "/") "/$entryName" else "$parentPath/$entryName"
+                                val newFullPath = if (parentPath == "/") "/$newName" else "$parentPath/$newName"
+                                val csumWarn = sb.hasMetadataCsum
+                                val baseMsg = if (disable) {
+                                    "[OK] Файл переименован в .bak внутри ${imgFile.name}"
+                                } else {
+                                    "[OK] Файл возвращён в .apk внутри ${imgFile.name}"
+                                }
+                                val finalMsg = if (csumWarn) {
+                                    "$baseMsg\nВнимание: в суперблоке EXT4 активен флаг METADATA_CSUM (0x0400) — рекомендуется пересчёт контрольных сумм блоков каталога."
+                                } else {
+                                    baseMsg
+                                }
+                                return@use Ext4ToggleResult(
+                                    oldFullPath = oldFullPath,
+                                    newFullPath = newFullPath,
+                                    oldFileName = entryName,
+                                    newFileName = newName,
+                                    isDisabled = disable,
+                                    patchedByteOffset = extDiskOffset,
+                                    blockSize = sb.blockSize,
+                                    metadataCsumWarning = csumWarn,
+                                    message = finalMsg
+                                )
+                            }
+                        }
+                        pos += recLen
+                    }
+                }
+            }
+            error("Запись $requestedName не найдена в каталоге $parentPath")
         }
     }
 

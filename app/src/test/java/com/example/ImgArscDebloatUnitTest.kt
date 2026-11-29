@@ -12,18 +12,28 @@ import com.example.fwtool.DebloatRisk
 import com.example.fwtool.DisabledAppRecord
 import com.example.fwtool.Ext4Engine
 import com.example.fwtool.Ext4Entry
+import com.example.fwtool.FirmwareEngine
+import com.example.fwtool.PayloadEngine
+import com.example.fwtool.PayloadRepackEngine
 import com.example.fwtool.SafeDisableEngine
 import com.example.fwtool.ZipSectionReader
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import org.tukaani.xz.LZMA2Options
+import org.tukaani.xz.XZ
+import org.tukaani.xz.XZOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.RandomAccessFile
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.util.zip.CRC32
 import java.util.zip.GZIPOutputStream
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
@@ -819,5 +829,403 @@ class ImgArscDebloatUnitTest {
         buf[off + 1] = ((v ushr 8) and 0xFFL).toByte()
         buf[off + 2] = ((v ushr 16) and 0xFFL).toByte()
         buf[off + 3] = ((v ushr 24) and 0xFFL).toByte()
+    }
+
+    // ==================== EXT4 Toggle & Auto-Repack Tests ====================
+
+    @Test
+    fun ext4Engine_toggleApkInExt4_renamesInPlacePreservesDataAndDetectsMetadataCsum() {
+        val imgFile = tmpDir.newFile("system_toggle.img")
+        val apkFakePayload = byteArrayOf(0x50, 0x4B, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00) +
+            "CLASSES_DEX_MOCK_DATA_12345".toByteArray(StandardCharsets.US_ASCII)
+        buildSyntheticExt4Image(
+            outFile = imgFile,
+            volumeName = "system",
+            buildPropBytes = "ro.build.id=TEST\n".toByteArray(StandardCharsets.UTF_8),
+            apkBytes = apkFakePayload
+        )
+
+        val resDisable = Ext4Engine.toggleApkInExt4(imgFile, "/system/app/AmapAuto/AmapAuto.apk", disable = true)
+        assertTrue(resDisable.isDisabled)
+        assertFalse(resDisable.metadataCsumWarning)
+        assertEquals("/system/app/AmapAuto/AmapAuto.apk", resDisable.oldFullPath)
+        assertEquals("/system/app/AmapAuto/AmapAuto.bak", resDisable.newFullPath)
+        assertEquals("AmapAuto.bak", resDisable.newFileName)
+
+        val sb = Ext4Engine.parseSuperblock(imgFile)
+        val dirEntries = Ext4Engine.listDirectory(imgFile, sb, "/system/app/AmapAuto")
+        val bakEntry = dirEntries.firstOrNull { it.name == "AmapAuto.bak" }
+        assertNotNull(bakEntry)
+        assertTrue(bakEntry!!.isBak)
+        assertFalse(bakEntry.isApk)
+        assertTrue(bakEntry.isApkOrBak)
+
+        assertEquals(0, Ext4Engine.findAllApks(imgFile, sb, includeBak = false).size)
+        assertEquals(1, Ext4Engine.findAllApks(imgFile, sb, includeBak = true).size)
+
+        val extractedBak = tmpDir.newFile("extracted_bak.apk")
+        Ext4Engine.extractEntryToTempFile(imgFile, sb, bakEntry, extractedBak)
+        assertTrue(extractedBak.readBytes().contentEquals(apkFakePayload))
+
+        val resEnable = Ext4Engine.toggleApkInExt4(imgFile, "/system/app/AmapAuto/AmapAuto.bak", disable = false)
+        assertFalse(resEnable.isDisabled)
+        assertEquals("/system/app/AmapAuto/AmapAuto.apk", resEnable.newFullPath)
+        assertEquals(1, Ext4Engine.findAllApks(imgFile, sb, includeBak = false).size)
+
+        // Устанавливаем флаг METADATA_CSUM (0x0400) в суперблоке на смещении 0x464
+        RandomAccessFile(imgFile, "rw").use { raf ->
+            raf.seek(0x464L)
+            raf.write(byteArrayOf(0x00, 0x04, 0x00, 0x00))
+        }
+        val resWarn = Ext4Engine.toggleApkInExt4(imgFile, "/system/app/AmapAuto/AmapAuto.apk", disable = true)
+        assertTrue(resWarn.metadataCsumWarning)
+        assertTrue(resWarn.message.contains("METADATA_CSUM"))
+    }
+
+    @Test
+    fun payloadRepackEngine_repacksModifiedExt4AndOtaZip_withExactStoreOffsets() {
+        val systemImg = tmpDir.newFile("system_payload.img")
+        val apkBytes = byteArrayOf(0x50, 0x4B, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00) +
+            "AMAP_AUTO_APK_CONTENT".toByteArray(StandardCharsets.US_ASCII)
+        buildSyntheticExt4Image(
+            outFile = systemImg,
+            volumeName = "system",
+            buildPropBytes = "ro.product.model=TestHU\n".toByteArray(StandardCharsets.UTF_8),
+            apkBytes = apkBytes
+        )
+
+        val bootImg = tmpDir.newFile("boot_payload.img")
+        val bootBytes = ByteArray(16 * 1024) { idx -> ((idx * 31 + 7) and 0xFF).toByte() }
+        bootImg.writeBytes(bootBytes)
+
+        val origPayload = tmpDir.newFile("orig_payload.bin")
+        buildSyntheticCrAuPayload(
+            outFile = origPayload,
+            bootBytes = bootBytes,
+            systemBytes = systemImg.readBytes()
+        )
+
+        val origZip = tmpDir.newFile("orig_ota.zip")
+        val origMetaText = "ota-required-cache=0\n" +
+            "ota-streaming-property-files=payload_metadata.bin:0:0,payload.bin:0:0,payload_properties.txt:0:0,care_map.txt:0:0,compatibility.zip:0:0\n" +
+            "post-timestamp=1700000000\n"
+        buildSyntheticOtaZip(
+            outZip = origZip,
+            payloadFile = origPayload,
+            metadataText = origMetaText
+        )
+
+        // Точечно отключаем APK внутри system.img
+        val toggleRes = Ext4Engine.toggleApkInExt4(systemImg, "/system/app/AmapAuto/AmapAuto.apk", disable = true)
+        assertTrue(toggleRes.isDisabled)
+
+        // 1. Точечная пересборка payload.bin
+        val repackedPayload = tmpDir.newFile("repacked_payload.bin")
+        val props = PayloadRepackEngine.repackPartitionIntoPayload(
+            origPayload = origPayload,
+            patchedImg = systemImg,
+            partitionName = "system",
+            modifiedBlockOffsets = setOf(toggleRes.patchedByteOffset),
+            outPayload = repackedPayload
+        )
+        assertEquals(repackedPayload.length(), props.fileSize)
+        assertTrue(props.metadataSize > 24L)
+
+        val reparsed = PayloadEngine.parseManifestIfPresent(repackedPayload)
+        assertNotNull(reparsed)
+        assertEquals(0, reparsed!!.metadataSignatureSize)
+        assertEquals(2, reparsed.partitions.size)
+
+        val sysPart = reparsed.partitions.first { it.name == "system" }
+        val bootPart = reparsed.partitions.first { it.name == "boot" }
+
+        val extractedSystem = tmpDir.newFile("restored_system.img")
+        val sysExtractRes = PayloadEngine.extractPartitionToFile(
+            payloadFile = repackedPayload,
+            dataOffset = reparsed.dataOffset,
+            partition = sysPart,
+            blockSize = reparsed.blockSize,
+            outImgFile = extractedSystem
+        )
+        assertEquals(true, sysExtractRes.sha256Matched)
+        assertTrue(extractedSystem.readBytes().contentEquals(systemImg.readBytes()))
+
+        val extractedBoot = tmpDir.newFile("restored_boot.img")
+        val bootExtractRes = PayloadEngine.extractPartitionToFile(
+            payloadFile = repackedPayload,
+            dataOffset = reparsed.dataOffset,
+            partition = bootPart,
+            blockSize = reparsed.blockSize,
+            outImgFile = extractedBoot
+        )
+        assertEquals(true, bootExtractRes.sha256Matched)
+        assertTrue(extractedBoot.readBytes().contentEquals(bootBytes))
+
+        // 2. Пересборка OTA ZIP (STORE) + проверка точных смещений в metadata
+        val repackedZip = tmpDir.newFile("repacked_ota.zip")
+        PayloadRepackEngine.repackOtaZip(
+            origZip = origZip,
+            newPayload = repackedPayload,
+            props = props,
+            outZip = repackedZip
+        )
+
+        ZipFile(repackedZip).use { zf ->
+            val pEntry = zf.getEntry("payload.bin")
+            val propEntry = zf.getEntry("payload_properties.txt")
+            val metaEntry = zf.getEntry("META-INF/com/android/metadata")
+            assertNotNull(pEntry)
+            assertNotNull(propEntry)
+            assertNotNull(metaEntry)
+            assertEquals(ZipEntry.STORED, pEntry!!.method)
+            assertEquals(ZipEntry.STORED, propEntry!!.method)
+            assertEquals(ZipEntry.STORED, metaEntry!!.method)
+
+            val actualPropText = zf.getInputStream(propEntry).readBytes().toString(StandardCharsets.UTF_8)
+            assertEquals(props.toPropertiesText(), actualPropText)
+
+            val actualMetaText = zf.getInputStream(metaEntry).readBytes().toString(StandardCharsets.UTF_8)
+            val streamLine = actualMetaText.lines().first { it.startsWith("ota-streaming-property-files=") }
+            val tokens = streamLine.substringAfter("ota-streaming-property-files=")
+                .split(',')
+                .associate { tok ->
+                    val parts = tok.split(':')
+                    parts[0] to (parts[1].toLong() to parts[2].toLong())
+                }
+
+            val (pOff, pLen) = tokens.getValue("payload.bin")
+            assertEquals(repackedPayload.length(), pLen)
+            val (pmOff, pmLen) = tokens.getValue("payload_metadata.bin")
+            assertEquals(pOff, pmOff)
+            assertEquals(props.metadataSize, pmLen)
+            val (prOff, prLen) = tokens.getValue("payload_properties.txt")
+            assertEquals(props.toPropertiesText().length.toLong(), prLen)
+
+            RandomAccessFile(repackedZip, "r").use { raf ->
+                val pMagic = ByteArray(4)
+                raf.seek(pOff)
+                raf.readFully(pMagic)
+                assertEquals("CrAU", String(pMagic, StandardCharsets.US_ASCII))
+
+                val prBytes = ByteArray(prLen.toInt())
+                raf.seek(prOff)
+                raf.readFully(prBytes)
+                assertEquals(props.toPropertiesText(), String(prBytes, StandardCharsets.UTF_8))
+            }
+        }
+    }
+
+    @Test
+    fun firmwareEngine_verifyAndUpdateDesaHeaderCrc32_updatesMatchingAndWarnsOnMismatch() {
+        val part0 = "PART0_DATA".toByteArray(StandardCharsets.US_ASCII)
+        val part1 = "PART1_DATA_LONGER".toByteArray(StandardCharsets.US_ASCII)
+        val tableEnd = 12 + 2 * 16 // 44 (0x2C)
+
+        fun buildDesaFile(out: File, p0Off: Long, p0Len: Long, p1Off: Long, p1Len: Long, crcOverride: Long?) {
+            val buf = ByteArray(tableEnd + 4 + part0.size + part1.size)
+            System.arraycopy("DESA".toByteArray(StandardCharsets.US_ASCII), 0, buf, 0, 4)
+            putU32LE(buf, 4, 2L) // partCount = 2
+            putU32LE(buf, 8, 1L) // version = 1
+            // Entry 0
+            putU32LE(buf, 12, 0L)
+            putU32LE(buf, 16, 0L)
+            putU32LE(buf, 20, p0Off)
+            putU32LE(buf, 24, p0Len)
+            // Entry 1
+            putU32LE(buf, 28, 1L)
+            putU32LE(buf, 32, 0L)
+            putU32LE(buf, 36, p1Off)
+            putU32LE(buf, 40, p1Len)
+            val crcVal = crcOverride ?: CRC32().apply { update(buf, 0, tableEnd) }.value
+            putU32LE(buf, tableEnd, crcVal)
+            System.arraycopy(part0, 0, buf, tableEnd + 4, part0.size)
+            System.arraycopy(part1, 0, buf, tableEnd + 4 + part0.size, part1.size)
+            out.writeBytes(buf)
+        }
+
+        // Case A: matching CRC32(0x0000..0x2B) -> automatically updated on target
+        val origMatch = tmpDir.newFile("desa_orig_match.bin")
+        val targetMatch = tmpDir.newFile("desa_target_match.bin")
+        val p0Off = (tableEnd + 4).toLong()
+        val p1Off = p0Off + part0.size
+        buildDesaFile(origMatch, p0Off, part0.size.toLong(), p1Off, part1.size.toLong(), crcOverride = null)
+        buildDesaFile(targetMatch, p0Off, part0.size.toLong() + 128L, p1Off + 128L, part1.size.toLong(), crcOverride = 0L)
+
+        val desaInfo = FirmwareEngine.parseDesaInfoIfPresent(origMatch)
+        assertNotNull(desaInfo)
+        val resUpdated = RandomAccessFile(targetMatch, "rw").use { raf ->
+            FirmwareEngine.verifyAndUpdateDesaHeaderCrc32(origMatch, raf, desaInfo!!)
+        }
+        assertNotNull(resUpdated)
+        assertTrue(resUpdated!!.crcUpdated)
+        assertEquals("LE", resUpdated.endian)
+        assertNull(resUpdated.warningMessage)
+
+        val targetBytes = targetMatch.readBytes()
+        val expectedNewCrc = CRC32().apply { update(targetBytes, 0, tableEnd) }.value
+        val actualWrittenCrc = (targetBytes[tableEnd].toLong() and 0xFFL) or
+            ((targetBytes[tableEnd + 1].toLong() and 0xFFL) shl 8) or
+            ((targetBytes[tableEnd + 2].toLong() and 0xFFL) shl 16) or
+            ((targetBytes[tableEnd + 3].toLong() and 0xFFL) shl 24)
+        assertEquals(expectedNewCrc, actualWrittenCrc)
+
+        // Case B: non-matching CRC -> leaves bytes untouched and returns warning
+        val origMismatch = tmpDir.newFile("desa_orig_mismatch.bin")
+        val targetMismatch = tmpDir.newFile("desa_target_mismatch.bin")
+        val sentinel = 0xDEADBEEFL
+        buildDesaFile(origMismatch, p0Off, part0.size.toLong(), p1Off, part1.size.toLong(), crcOverride = sentinel)
+        buildDesaFile(targetMismatch, p0Off, part0.size.toLong() + 64L, p1Off + 64L, part1.size.toLong(), crcOverride = sentinel)
+
+        val desaMismatch = FirmwareEngine.parseDesaInfoIfPresent(origMismatch)!!
+        val resWarn = RandomAccessFile(targetMismatch, "rw").use { raf ->
+            FirmwareEngine.verifyAndUpdateDesaHeaderCrc32(origMismatch, raf, desaMismatch)
+        }
+        assertNotNull(resWarn)
+        assertFalse(resWarn!!.crcUpdated)
+        assertNotNull(resWarn.warningMessage)
+
+        val mismatchBytes = targetMismatch.readBytes()
+        val keptVal = (mismatchBytes[tableEnd].toLong() and 0xFFL) or
+            ((mismatchBytes[tableEnd + 1].toLong() and 0xFFL) shl 8) or
+            ((mismatchBytes[tableEnd + 2].toLong() and 0xFFL) shl 16) or
+            ((mismatchBytes[tableEnd + 3].toLong() and 0xFFL) shl 24)
+        assertEquals(sentinel, keptVal)
+    }
+
+    private fun buildSyntheticCrAuPayload(
+        outFile: File,
+        bootBytes: ByteArray,
+        systemBytes: ByteArray
+    ) {
+        val blockSize = 4096
+        val opsStream = ByteArrayOutputStream()
+
+        fun pbVarint(out: ByteArrayOutputStream, v: Long) {
+            var x = v
+            while (true) {
+                if ((x and 0x7FL.inv()) == 0L) {
+                    out.write(x.toInt())
+                    return
+                }
+                out.write(((x.toInt() and 0x7F) or 0x80))
+                x = x ushr 7
+            }
+        }
+
+        fun pbTag(out: ByteArrayOutputStream, field: Int, wire: Int) {
+            pbVarint(out, ((field shl 3) or wire).toLong())
+        }
+
+        fun pbBytes(out: ByteArrayOutputStream, field: Int, data: ByteArray) {
+            pbTag(out, field, 2)
+            pbVarint(out, data.size.toLong())
+            out.write(data)
+        }
+
+        fun encodeExtent(startBlock: Long, numBlocks: Long): ByteArray {
+            val b = ByteArrayOutputStream()
+            pbTag(b, 1, 0); pbVarint(b, startBlock)
+            pbTag(b, 2, 0); pbVarint(b, numBlocks)
+            return b.toByteArray()
+        }
+
+        fun encodePartitionInfo(data: ByteArray): ByteArray {
+            val b = ByteArrayOutputStream()
+            pbTag(b, 1, 0); pbVarint(b, data.size.toLong())
+            pbBytes(b, 2, MessageDigest.getInstance("SHA-256").digest(data))
+            return b.toByteArray()
+        }
+
+        fun encodeInstallOp(type: Int, dataOffset: Long, dataBytes: ByteArray, startBlock: Long, numBlocks: Long): ByteArray {
+            val b = ByteArrayOutputStream()
+            pbTag(b, 1, 0); pbVarint(b, type.toLong())
+            pbTag(b, 2, 0); pbVarint(b, dataOffset)
+            pbTag(b, 3, 0); pbVarint(b, dataBytes.size.toLong())
+            pbBytes(b, 6, encodeExtent(startBlock, numBlocks))
+            pbBytes(b, 8, MessageDigest.getInstance("SHA-256").digest(dataBytes))
+            return b.toByteArray()
+        }
+
+        // Partition 1: boot (1 REPLACE op)
+        val bootOff = opsStream.size().toLong()
+        opsStream.write(bootBytes)
+        val bootOp = encodeInstallOp(0, bootOff, bootBytes, 0L, (bootBytes.size / blockSize).toLong())
+        val bootPartPb = ByteArrayOutputStream().apply {
+            pbBytes(this, 1, "boot".toByteArray(StandardCharsets.UTF_8))
+            pbBytes(this, 7, encodePartitionInfo(bootBytes))
+            pbBytes(this, 8, bootOp)
+        }.toByteArray()
+
+        // Partition 2: system (4 REPLACE_XZ ops across 32 blocks, 8 blocks each)
+        val sysBlocks = systemBytes.size / blockSize
+        val chunkBlocks = 8
+        val sysOps = mutableListOf<ByteArray>()
+        var blk = 0
+        while (blk < sysBlocks) {
+            val count = minOf(chunkBlocks, sysBlocks - blk)
+            val rawChunk = systemBytes.copyOfRange(blk * blockSize, (blk + count) * blockSize)
+            val xzChunk = ByteArrayOutputStream().use { baos ->
+                XZOutputStream(baos, LZMA2Options(2), XZ.CHECK_CRC32).use { xz -> xz.write(rawChunk) }
+                baos.toByteArray()
+            }
+            val opOff = opsStream.size().toLong()
+            opsStream.write(xzChunk)
+            sysOps.add(encodeInstallOp(8, opOff, xzChunk, blk.toLong(), count.toLong()))
+            blk += count
+        }
+        val sysPartPb = ByteArrayOutputStream().apply {
+            pbBytes(this, 1, "system".toByteArray(StandardCharsets.UTF_8))
+            pbBytes(this, 7, encodePartitionInfo(systemBytes))
+            sysOps.forEach { pbBytes(this, 8, it) }
+        }.toByteArray()
+
+        val manifestBytes = ByteArrayOutputStream().apply {
+            pbTag(this, 3, 0); pbVarint(this, blockSize.toLong())
+            pbTag(this, 12, 0); pbVarint(this, 2L) // minor_version
+            pbBytes(this, 13, bootPartPb)
+            pbBytes(this, 13, sysPartPb)
+        }.toByteArray()
+
+        val header = ByteArray(24)
+        System.arraycopy("CrAU".toByteArray(StandardCharsets.US_ASCII), 0, header, 0, 4)
+        fun putU64BE(off: Int, v: Long) {
+            for (i in 0 until 8) header[off + i] = ((v ushr (56 - i * 8)) and 0xFFL).toByte()
+        }
+        putU64BE(4, 2L)
+        putU64BE(12, manifestBytes.size.toLong())
+        // metadata_signature_size = 0 at offset 20..23
+
+        outFile.outputStream().use { out ->
+            out.write(header)
+            out.write(manifestBytes)
+            opsStream.writeTo(out)
+        }
+    }
+
+    private fun buildSyntheticOtaZip(
+        outZip: File,
+        payloadFile: File,
+        metadataText: String
+    ) {
+        fun putStored(zos: ZipOutputStream, name: String, data: ByteArray) {
+            val crc = CRC32().apply { update(data) }.value
+            val ze = ZipEntry(name).apply {
+                method = ZipEntry.STORED
+                size = data.size.toLong()
+                compressedSize = data.size.toLong()
+                this.crc = crc
+            }
+            zos.putNextEntry(ze)
+            zos.write(data)
+            zos.closeEntry()
+        }
+
+        ZipOutputStream(outZip.outputStream()).use { zos ->
+            putStored(zos, "payload.bin", payloadFile.readBytes())
+            putStored(zos, "payload_properties.txt", "FILE_HASH=old\nFILE_SIZE=1\n".toByteArray())
+            putStored(zos, "care_map.txt", "system\n1,0,32\n".toByteArray())
+            putStored(zos, "compatibility.zip", byteArrayOf(0x50, 0x4B, 0x05, 0x06) + ByteArray(18))
+            putStored(zos, "META-INF/com/android/metadata", metadataText.toByteArray(StandardCharsets.UTF_8))
+        }
     }
 }
