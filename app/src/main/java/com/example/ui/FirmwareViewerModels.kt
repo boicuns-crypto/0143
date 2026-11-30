@@ -7,6 +7,7 @@ import com.example.fwtool.BatchImportResult
 import com.example.fwtool.BootImgHeaderInfo
 import com.example.fwtool.DebloatAppItem
 import com.example.fwtool.DebloatRisk
+import com.example.fwtool.DesaSignatureReport
 import com.example.fwtool.Ext4Entry
 import com.example.fwtool.Ext4Superblock
 import com.example.fwtool.ManifestPart
@@ -85,6 +86,8 @@ data class AutoRepackState(
     val appliedEdits: List<String> = emptyList(),
     val payloadProps: PayloadProps? = null,
     val desaCrcWarning: String? = null,
+    val desaCrcFormulaLog: String? = null,
+    val desaSignatureReport: DesaSignatureReport? = null,
     val savedBytes: Long? = null,
     val savedDone: Boolean = false,
     val errorMessage: String? = null

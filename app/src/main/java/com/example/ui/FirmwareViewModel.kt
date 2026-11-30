@@ -24,6 +24,8 @@ import com.example.fwtool.DebloatAnalyzer
 import com.example.fwtool.DebloatAppItem
 import com.example.fwtool.DebloatRisk
 import com.example.fwtool.DeepScanHit
+import com.example.fwtool.DesaSignatureReport
+import com.example.fwtool.DesayPacker
 import com.example.fwtool.DisabledAppRecord
 import com.example.fwtool.EntryPreviewData
 import com.example.fwtool.Ext4Engine
@@ -38,10 +40,12 @@ import com.example.fwtool.PayloadEngine
 import com.example.fwtool.PayloadExtractionResult
 import com.example.fwtool.PayloadManifestInfo
 import com.example.fwtool.PayloadPartition
+import com.example.fwtool.PayloadProps
 import com.example.fwtool.PayloadRepackEngine
 import com.example.fwtool.PreBuildSummary
 import com.example.fwtool.RamdiskCpioEntry
 import com.example.fwtool.SafeDisableEngine
+import com.example.fwtool.WorkspaceRepackOutcome
 import com.example.fwtool.WrongZipPasswordException
 import com.example.fwtool.ZipArchiveHelper
 import com.example.fwtool.ZipEntryInfo
@@ -5377,7 +5381,11 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
 
                     val hasDesa = desaPart != null && FirmwareEngine.isDesaWorkspace(app)
                     if (!hasDesa) {
-                        return@runCatching Triple(newPayloadTmp, props, true to null as String?)
+                        return@runCatching Triple<File, PayloadProps, WorkspaceRepackOutcome?>(
+                            newPayloadTmp,
+                            props,
+                            null
+                        )
                     }
 
                     currentStage = 2
@@ -5424,7 +5432,7 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                                 currentStage = 3,
                                 stageTitle = "Этап 3/4: Сборка итогового DESA .bin…",
                                 progress = 0f,
-                                detailMessage = "Запись секций и обновление таблицы смещений DESA…"
+                                detailMessage = "Запись секций, проверка подписи и контрольной суммы DESA…"
                             )
                         )
                     }
@@ -5442,13 +5450,15 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                             )
                         }
                     }
-                    Triple(outBinTmp, props, false to outcome.desaCrcResult?.warningMessage)
+                    Triple<File, PayloadProps, WorkspaceRepackOutcome?>(outBinTmp, props, outcome)
                 }
             }
 
-            result.onSuccess { (readyFile, props, modeAndWarn) ->
-                val isPayloadOnly = modeAndWarn.first
-                val desaWarn = modeAndWarn.second
+            result.onSuccess { (readyFile, props, desaOutcome) ->
+                val isPayloadOnly = desaOutcome == null
+                val desaWarn = desaOutcome?.desaCrcResult?.warningMessage
+                val desaFormulaLog = desaOutcome?.desaCrcResult?.formulaLog
+                val desaSigReport = desaOutcome?.desaSignatureReport
                 val suggestedName = if (isPayloadOnly) "payload_patched.bin" else "update_patched.bin"
                 val refreshedParts = withContext(Dispatchers.IO) {
                     runCatching { FirmwareEngine.readManifestParts(app) }.getOrNull()
@@ -5472,16 +5482,23 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                             suggestedOutputFileName = suggestedName,
                             payloadProps = props,
                             desaCrcWarning = desaWarn,
+                            desaCrcFormulaLog = desaFormulaLog,
+                            desaSignatureReport = desaSigReport,
                             errorMessage = null
                         ),
                         logText = buildString {
                             appendLine("[OK] Авто-сборка подготовлена: $suggestedName (${readyFile.length()} байт)")
                             appendLine("Изменения: ${editsSummary.joinToString("; ")}")
-                            append(props.toPropertiesText().trimEnd())
-                            if (!desaWarn.isNullOrBlank()) {
-                                appendLine()
-                                append(desaWarn)
+                            if (!desaFormulaLog.isNullOrBlank()) {
+                                appendLine(desaFormulaLog)
                             }
+                            if (!desaWarn.isNullOrBlank()) {
+                                appendLine(desaWarn)
+                            }
+                            if (desaSigReport != null && desaSigReport.hasPart0Signature) {
+                                appendLine(desaSigReport.diagnosticMessage)
+                            }
+                            append(props.toPropertiesText().trimEnd())
                         }
                     )
                 }
@@ -5499,6 +5516,115 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                             errorMessage = msg
                         ),
                         logText = "Ошибка авто-сборки: $msg",
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun importTestkeyPk8FromUri(uri: Uri) {
+        val ar = _uiState.value.autoRepack
+        if (ar?.isRunning == true) return
+
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val keyBytes = app.contentResolver.openInputStream(uri)?.use { input ->
+                        input.readBytes()
+                    } ?: error("Не удалось прочитать файл testkey.pk8")
+                    val saveMsg = DesayPacker.validateAndSaveTestkeyPk8(app, keyBytes).getOrThrow()
+
+                    // Если AutoRepack ожидает сохранения готового DESA .bin, сразу переподписываем и пересобираем
+                    val currentAr = _uiState.value.autoRepack
+                    if (currentAr != null && !currentAr.readyIsPayloadOnly && !currentAr.savedDone &&
+                        FirmwareEngine.isDesaWorkspace(app)
+                    ) {
+                        _uiState.update { state ->
+                            state.copy(
+                                autoRepack = state.autoRepack?.copy(
+                                    isRunning = true,
+                                    currentStage = 3,
+                                    stageTitle = "Переподпись desa_part_0.zip ключом testkey.pk8…",
+                                    progress = 0f,
+                                    detailMessage = "Обновление подписи sign и контрольной суммы DESA…",
+                                    errorMessage = null
+                                )
+                            )
+                        }
+                        val repackDir = File(app.cacheDir, "auto_repack").apply { mkdirs() }
+                        val outBinTmp = File(repackDir, "update_patched.bin")
+                        val outcome = FirmwareEngine.repackWorkspaceToTempFile(app, outBinTmp) { frac ->
+                            _uiState.update { state ->
+                                val cur = state.autoRepack ?: return@update state
+                                state.copy(
+                                    autoRepack = cur.copy(
+                                        progress = frac,
+                                        detailMessage = "Пересборка DESA .bin (${(frac * 100).toInt()}%)…"
+                                    )
+                                )
+                            }
+                        }
+                        saveMsg to (outBinTmp to outcome)
+                    } else {
+                        saveMsg to null
+                    }
+                }
+            }
+
+            result.onSuccess { (saveMsg, rebuilt) ->
+                if (rebuilt != null) {
+                    val (outBinTmp, outcome) = rebuilt
+                    val refreshedParts = withContext(Dispatchers.IO) {
+                        runCatching { FirmwareEngine.readManifestParts(app) }.getOrNull()
+                    }
+                    val refreshedManifest = withContext(Dispatchers.IO) {
+                        runCatching { File(FirmwareEngine.workDir(app), "manifest.json").readText() }.getOrNull()
+                    }
+                    val statusBanner = outcome.desaSignatureReport?.statusBanner ?: saveMsg
+                    _uiState.update { state ->
+                        state.copy(
+                            parts = refreshedParts ?: state.parts,
+                            manifestDraft = refreshedManifest ?: state.manifestDraft,
+                            autoRepack = state.autoRepack?.copy(
+                                isRunning = false,
+                                currentStage = 4,
+                                stageTitle = "Этап 4/4: Готово к сохранению ${state.autoRepack.suggestedOutputFileName}",
+                                progress = null,
+                                detailMessage = null,
+                                readyTempBinFile = outBinTmp,
+                                desaCrcWarning = outcome.desaCrcResult?.warningMessage,
+                                desaCrcFormulaLog = outcome.desaCrcResult?.formulaLog,
+                                desaSignatureReport = outcome.desaSignatureReport,
+                                errorMessage = null
+                            ),
+                            logText = buildString {
+                                appendLine(saveMsg)
+                                outcome.desaCrcResult?.formulaLog?.let { appendLine(it) }
+                                outcome.desaSignatureReport?.diagnosticMessage?.let { append(it) }
+                            },
+                            snackbarMessage = statusBanner
+                        )
+                    }
+                } else {
+                    _uiState.update { state ->
+                        state.copy(
+                            logText = saveMsg,
+                            snackbarMessage = saveMsg
+                        )
+                    }
+                }
+            }.onFailure { err ->
+                val msg = err.message ?: "Ошибка импорта ключа testkey.pk8"
+                _uiState.update { state ->
+                    state.copy(
+                        autoRepack = state.autoRepack?.copy(
+                            isRunning = false,
+                            progress = null,
+                            detailMessage = null,
+                            errorMessage = msg
+                        ),
                         snackbarMessage = msg
                     )
                 }

@@ -888,4 +888,297 @@ class ExampleUnitTest {
             tmpDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `desayPacker crc32Mpeg2 matches standard test vector`() {
+        val vector = "123456789".toByteArray(java.nio.charset.StandardCharsets.US_ASCII)
+        assertEquals(0x0376E6E7L, com.example.fwtool.DesayPacker.computeCrc32Mpeg2(vector))
+    }
+
+    @Test
+    fun `desayPacker auto-detects and reapplies DESA checksum across ranges algorithms endianness and body fallback`() {
+        val tmpDir = kotlin.io.path.createTempDirectory("desay_crc_test").toFile()
+        try {
+            fun buildFivePartDesa(
+                checksumWriter: (header92: ByteArray, body: ByteArray) -> Pair<Long, Boolean>
+            ): Triple<java.io.File, java.io.File, com.example.fwtool.DesaInfo> {
+                val body = ByteArray(256) { idx -> ((idx * 17 + 3) and 0xFF).toByte() }
+                val header96 = ByteArray(96)
+                "DESA".toByteArray().copyInto(header96, 0)
+                putUInt32LE(header96, 4, 5L) // partCount = 5 -> tableEnd = 0x5C (92)
+                putUInt32LE(header96, 8, 2L) // version
+                for (i in 0 until 5) {
+                    val base = 0x0C + i * 16
+                    putUInt32LE(header96, base + 0, (i + 1).toLong())
+                    putUInt32LE(header96, base + 4, 0x10L)
+                    putUInt32LE(header96, base + 8, 96L + i * 32L)
+                    putUInt32LE(header96, base + 12, 32L)
+                }
+                val (chkVal, isBe) = checksumWriter(header96.copyOfRange(0, 92), body)
+                if (isBe) {
+                    header96[92] = ((chkVal ushr 24) and 0xFF).toByte()
+                    header96[93] = ((chkVal ushr 16) and 0xFF).toByte()
+                    header96[94] = ((chkVal ushr 8) and 0xFF).toByte()
+                    header96[95] = (chkVal and 0xFF).toByte()
+                } else {
+                    putUInt32LE(header96, 92, chkVal)
+                }
+
+                val orig = java.io.File(tmpDir, "orig_${System.nanoTime()}.bin")
+                orig.outputStream().use {
+                    it.write(header96)
+                    it.write(body)
+                }
+                // Modified target: change part 3 size from 32 -> 64 and mutate body byte
+                val target = java.io.File(tmpDir, "target_${System.nanoTime()}.bin")
+                val modHeader96 = header96.copyOf()
+                putUInt32LE(modHeader96, 0x0C + 3 * 16 + 12, 64L)
+                val modBody = body.copyOf().apply { this[10] = (this[10].toInt() xor 0x55).toByte() }
+                target.outputStream().use {
+                    it.write(modHeader96)
+                    it.write(modBody)
+                }
+                val info = com.example.fwtool.FirmwareEngine.parseDesaInfoIfPresent(orig)!!
+                return Triple(orig, target, info)
+            }
+
+            // 1. CRC32(0x04..0x5B) Little-Endian
+            run {
+                val (orig, target, info) = buildFivePartDesa { h, _ ->
+                    val c = java.util.zip.CRC32().apply { update(h, 0x04, 92 - 0x04) }.value
+                    c to false
+                }
+                val res = java.io.RandomAccessFile(target, "rw").use { raf ->
+                    com.example.fwtool.DesayPacker.detectAndApplyDesaChecksum(orig, raf, info)!!
+                }
+                org.junit.Assert.assertTrue(res.crcUpdated)
+                assertEquals("[OK] Найден алгоритм DESA CRC: CRC32(0x04..0x5B) Little-Endian", res.formulaLog)
+                val targetBytes = target.readBytes()
+                val expectedNew = java.util.zip.CRC32().apply { update(targetBytes, 0x04, 92 - 0x04) }.value
+                assertEquals("0x%08X".format(java.util.Locale.US, expectedNew), res.newWrittenHex)
+            }
+
+            // 2. JAMCRC(0x08..0x5B) Big-Endian
+            run {
+                val (orig, target, info) = buildFivePartDesa { h, _ ->
+                    val c = java.util.zip.CRC32().apply { update(h, 0x08, 92 - 0x08) }.value xor 0xFFFFFFFFL
+                    c to true
+                }
+                val res = java.io.RandomAccessFile(target, "rw").use { raf ->
+                    com.example.fwtool.DesayPacker.detectAndApplyDesaChecksum(orig, raf, info)!!
+                }
+                org.junit.Assert.assertTrue(res.crcUpdated)
+                assertEquals("[OK] Найден алгоритм DESA CRC: JAMCRC(0x08..0x5B) Big-Endian", res.formulaLog)
+            }
+
+            // 3. CRC-32/MPEG-2(0x00..0x5B) Big-Endian
+            run {
+                val (orig, target, info) = buildFivePartDesa { h, _ ->
+                    com.example.fwtool.DesayPacker.computeCrc32Mpeg2(h, 0x00, 92) to true
+                }
+                val res = java.io.RandomAccessFile(target, "rw").use { raf ->
+                    com.example.fwtool.DesayPacker.detectAndApplyDesaChecksum(orig, raf, info)!!
+                }
+                org.junit.Assert.assertTrue(res.crcUpdated)
+                assertEquals("[OK] Найден алгоритм DESA CRC: CRC-32/MPEG-2(0x00..0x5B) Big-Endian", res.formulaLog)
+            }
+
+            // 4. Adler32(0x0C..0x5B) Little-Endian
+            run {
+                val (orig, target, info) = buildFivePartDesa { h, _ ->
+                    val a = java.util.zip.Adler32().apply { update(h, 0x0C, 92 - 0x0C) }.value
+                    a to false
+                }
+                val res = java.io.RandomAccessFile(target, "rw").use { raf ->
+                    com.example.fwtool.DesayPacker.detectAndApplyDesaChecksum(orig, raf, info)!!
+                }
+                org.junit.Assert.assertTrue(res.crcUpdated)
+                assertEquals("[OK] Найден алгоритм DESA CRC: Adler32(0x0C..0x5B) Little-Endian", res.formulaLog)
+            }
+
+            // 5. Sum8(0x10..0x5B) Little-Endian
+            run {
+                val (orig, target, info) = buildFivePartDesa { h, _ ->
+                    var s = 0L
+                    for (i in 0x10 until 92) s = (s + (h[i].toLong() and 0xFFL)) and 0xFFFFFFFFL
+                    s to false
+                }
+                val res = java.io.RandomAccessFile(target, "rw").use { raf ->
+                    com.example.fwtool.DesayPacker.detectAndApplyDesaChecksum(orig, raf, info)!!
+                }
+                org.junit.Assert.assertTrue(res.crcUpdated)
+                assertEquals("[OK] Найден алгоритм DESA CRC: Sum8(0x10..0x5B) Little-Endian", res.formulaLog)
+            }
+
+            // 6. Fallback streaming CRC32(0x0060..EOF) Little-Endian
+            run {
+                val (orig, target, info) = buildFivePartDesa { _, body ->
+                    java.util.zip.CRC32().apply { update(body) }.value to false
+                }
+                val res = java.io.RandomAccessFile(target, "rw").use { raf ->
+                    com.example.fwtool.DesayPacker.detectAndApplyDesaChecksum(orig, raf, info)!!
+                }
+                org.junit.Assert.assertTrue(res.crcUpdated)
+                assertEquals("[OK] Найден алгоритм DESA CRC: CRC32(0x0060..EOF) Little-Endian", res.formulaLog)
+                val modBody = target.readBytes().copyOfRange(96, target.length().toInt())
+                val expectedBodyCrc = java.util.zip.CRC32().apply { update(modBody) }.value
+                assertEquals("0x%08X".format(java.util.Locale.US, expectedBodyCrc), res.newWrittenHex)
+            }
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `desayPacker identifies signed targets, detects custom vs testkey cert, and updates sign in desa_part_0`() {
+        val tmpDir = kotlin.io.path.createTempDirectory("desay_sig_test").toFile()
+        try {
+            val kpg = java.security.KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }
+            val testKeyPair = kpg.generateKeyPair()
+            val otherKeyPair = kpg.generateKeyPair()
+            val privPk8File = java.io.File(tmpDir, "testkey.pk8").apply {
+                writeBytes(testKeyPair.private.encoded)
+            }
+
+            fun signBytes(data: ByteArray, priv: java.security.PrivateKey): ByteArray {
+                return java.security.Signature.getInstance("SHA256withRSA").run {
+                    initSign(priv)
+                    update(data)
+                    sign()
+                }
+            }
+
+            fun buildZipBytes(entries: List<Pair<String, ByteArray>>): ByteArray {
+                return java.io.ByteArrayOutputStream().use { baos ->
+                    java.util.zip.ZipOutputStream(baos).use { zos ->
+                        entries.forEach { (name, content) ->
+                            zos.putNextEntry(java.util.zip.ZipEntry(name))
+                            zos.write(content)
+                            zos.closeEntry()
+                        }
+                    }
+                    baos.toByteArray()
+                }
+            }
+
+            fun buildSyntheticDesaWithSignedPart3(signInsidePayload: Boolean): Triple<java.io.File, java.io.File, com.example.fwtool.DesaInfo> {
+                val payloadOrig = "CrAU_ORIG_PAYLOAD_BYTES".toByteArray()
+                val part1 = "PART_1_BOOT".toByteArray()
+                val part2 = "PART_2_RECOVERY".toByteArray()
+                val part3Orig = buildZipBytes(
+                    listOf(
+                        "payload.bin" to payloadOrig,
+                        "payload_properties.txt" to "FILE_HASH=abc\n".toByteArray()
+                    )
+                )
+                val part4 = "PART_4_FOOTER".toByteArray()
+
+                val dataToSign = if (signInsidePayload) payloadOrig else part3Orig
+                val part0Orig = buildZipBytes(
+                    listOf(
+                        "cert" to testKeyPair.public.encoded,
+                        "sign" to signBytes(dataToSign, testKeyPair.private)
+                    )
+                )
+
+                val sections = listOf(part0Orig, part1, part2, part3Orig, part4)
+                val header96 = ByteArray(96)
+                "DESA".toByteArray().copyInto(header96, 0)
+                putUInt32LE(header96, 4, 5L)
+                putUInt32LE(header96, 8, 1L)
+                var curOff = 96L
+                sections.forEachIndexed { idx, bytes ->
+                    val base = 0x0C + idx * 16
+                    putUInt32LE(header96, base + 0, (idx + 1).toLong())
+                    putUInt32LE(header96, base + 4, 0L)
+                    putUInt32LE(header96, base + 8, curOff)
+                    putUInt32LE(header96, base + 12, bytes.size.toLong())
+                    curOff += bytes.size
+                }
+
+                val origFile = java.io.File(tmpDir, "orig_${System.nanoTime()}.bin")
+                origFile.outputStream().use { out ->
+                    out.write(header96)
+                    sections.forEach { out.write(it) }
+                }
+                val partsDir = java.io.File(tmpDir, "parts_${System.nanoTime()}").apply { mkdirs() }
+                // Модифицируем desa_part_3.zip (новый payload.bin)
+                val payloadMod = "CrAU_MODIFIED_PAYLOAD_BYTES".toByteArray()
+                val part3Mod = buildZipBytes(
+                    listOf(
+                        "payload.bin" to payloadMod,
+                        "payload_properties.txt" to "FILE_HASH=def\n".toByteArray()
+                    )
+                )
+                java.io.File(partsDir, "desa_part_3.zip").writeBytes(part3Mod)
+                val info = com.example.fwtool.FirmwareEngine.parseDesaInfoIfPresent(origFile)!!
+                return Triple(origFile, partsDir, info)
+            }
+
+            // Case A: sign covers payload.bin inside desa_part_3.zip -> matched + re-signed
+            run {
+                val (origFile, partsDir, info) = buildSyntheticDesaWithSignedPart3(signInsidePayload = true)
+                val testModulus = (testKeyPair.public as java.security.interfaces.RSAPublicKey).modulus
+                val report = com.example.fwtool.DesayPacker.inspectAndUpdateDesaSignature(
+                    context = null,
+                    origFile = origFile,
+                    partsDir = partsDir,
+                    desaInfo = info,
+                    overrideTestkeyPk8File = privPk8File,
+                    extraTestkeyPublicModulus = testModulus
+                )
+                org.junit.Assert.assertTrue(report.hasPart0Signature)
+                org.junit.Assert.assertTrue(report.isAospTestkey)
+                assertEquals("Сертификат: AOSP testkey (совпадает)", report.certStatusLabel)
+                assertEquals(com.example.fwtool.DesaSignedTarget.PAYLOAD_BIN_IN_PART_3, report.matchedTarget)
+                org.junit.Assert.assertTrue(report.signUpdated)
+                assertEquals("[OK] Подпись desa_part_0.zip (sign) успешно обновлена ключом testkey", report.statusBanner)
+
+                // Проверяем, что обновлённый sign в workspace/parts/desa_part_0.zip реально верифицирует новый payload.bin
+                val updatedPart0 = java.io.File(partsDir, "desa_part_0.zip")
+                val part0Entries = com.example.fwtool.ZipSectionReader.listEntriesFromPartFile(updatedPart0)
+                val signEntry = part0Entries.first { it.fileName == "sign" }
+                val newSignBytes = java.io.RandomAccessFile(updatedPart0, "r").use { raf ->
+                    com.example.fwtool.ZipSectionReader.readEntryBytesLimitedFromRaf(
+                        raf,
+                        0L,
+                        updatedPart0.length(),
+                        signEntry,
+                        1024
+                    )
+                }
+                val verified = java.security.Signature.getInstance("SHA256withRSA").run {
+                    initVerify(testKeyPair.public)
+                    update("CrAU_MODIFIED_PAYLOAD_BYTES".toByteArray())
+                    verify(newSignBytes)
+                }
+                org.junit.Assert.assertTrue(verified)
+            }
+
+            // Case B: sign covers desa_part_3.zip целиком + custom vendor cert (modulus != AOSP reference)
+            run {
+                val (origFile, partsDir, info) = buildSyntheticDesaWithSignedPart3(signInsidePayload = false)
+                val otherModulus = (otherKeyPair.public as java.security.interfaces.RSAPublicKey).modulus
+                val report = com.example.fwtool.DesayPacker.inspectAndUpdateDesaSignature(
+                    context = null,
+                    origFile = origFile,
+                    partsDir = partsDir,
+                    desaInfo = info,
+                    overrideTestkeyPk8File = privPk8File,
+                    extraTestkeyPublicModulus = otherModulus
+                )
+                org.junit.Assert.assertTrue(report.hasPart0Signature)
+                org.junit.Assert.assertFalse(report.isAospTestkey)
+                assertEquals("Сертификат: кастомный ключ производителя", report.certStatusLabel)
+                assertEquals(com.example.fwtool.DesaSignedTarget.PART_3_ZIP, report.matchedTarget)
+                org.junit.Assert.assertFalse(report.signUpdated)
+            }
+
+            // Case C: AOSP cert constants format check
+            assertEquals(64, com.example.fwtool.DesayPacker.AOSP_TESTKEY_CERT_SHA256.length)
+            assertEquals(40, com.example.fwtool.DesayPacker.AOSP_TESTKEY_CERT_SHA1.length)
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
 }

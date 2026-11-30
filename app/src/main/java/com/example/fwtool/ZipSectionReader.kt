@@ -612,7 +612,7 @@ object ZipSectionReader {
         }
     }
 
-    private fun <T> openEntryInputStream(
+    internal fun <T> openEntryInputStream(
         sourceFile: File,
         baseOffset: Long,
         sectionSize: Long,
@@ -624,7 +624,7 @@ object ZipSectionReader {
         }
     }
 
-    private fun <T> openEntryInputStreamFromRaf(
+    internal fun <T> openEntryInputStreamFromRaf(
         raf: RandomAccessFile,
         baseOffset: Long,
         sectionSize: Long,

@@ -376,6 +376,12 @@ fun FirmwareToolScreen(
         if (uri != null) viewModel.saveAutoRepackedBinToUri(uri)
     }
 
+    val importTestkeyPk8Launcher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) viewModel.importTestkeyPk8FromUri(uri)
+    }
+
     val copyToClipboard: (String) -> Unit = { text ->
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboard.setPrimaryClip(ClipData.newPlainText("Firmware Bin Tool", text))
@@ -895,6 +901,9 @@ fun FirmwareToolScreen(
                 onConsumeSavePickerTrigger = viewModel::consumeAutoRepackSavePickerTrigger,
                 onRequestSavePicker = {
                     saveAutoRepackedBinLauncher.launch(autoRepackState.suggestedOutputFileName)
+                },
+                onImportTestkeyPk8 = {
+                    importTestkeyPk8Launcher.launch(arrayOf("*/*"))
                 },
                 onDismiss = viewModel::closeAutoRepackDialog
             )

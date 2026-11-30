@@ -24,6 +24,7 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Save
+import androidx.compose.material.icons.rounded.VpnKey
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -34,6 +35,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -59,6 +61,7 @@ fun AutoRepackDialog(
     isDarkTheme: Boolean,
     onConsumeSavePickerTrigger: () -> Unit,
     onRequestSavePicker: () -> Unit,
+    onImportTestkeyPk8: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     LaunchedEffect(state.shouldLaunchSavePicker) {
@@ -397,58 +400,22 @@ fun AutoRepackDialog(
                         }
                     }
 
-                    if (!state.desaCrcWarning.isNullOrBlank()) {
-                        Surface(
-                            color = MaterialTheme.colorScheme.tertiaryContainer,
-                            shape = MaterialTheme.shapes.small,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(10.dp),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.Top
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.WarningAmber,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onTertiaryContainer,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Text(
-                                    text = state.desaCrcWarning,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onTertiaryContainer
-                                )
-                            }
-                        }
-                    }
+                    DesaRepackIntegrityCards(
+                        state = state,
+                        isDarkTheme = isDarkTheme,
+                        allowKeyImport = false,
+                        onImportTestkeyPk8 = onImportTestkeyPk8
+                    )
+                }
 
-                    if (!state.readyIsPayloadOnly) {
-                        Surface(
-                            color = MaterialTheme.colorScheme.secondaryContainer,
-                            shape = MaterialTheme.shapes.small,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(10.dp),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.Top
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Info,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Text(
-                                    text = "Подпись desa_part_0.zip (sign) осталась оригинальной: " +
-                                        "если загрузчик ГУ проверяет RSA-подпись OTA-пакета перед прошивкой, он может отклонить модифицированный пакет без разблокированного загрузчика или отключения проверки подписи.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer
-                                )
-                            }
-                        }
-                    }
+                // Предварительная сводка DESA CRC и подписи до нажатия «Сохранить»
+                if (!state.savedDone && !state.isRunning && state.readyTempBinFile != null) {
+                    DesaRepackIntegrityCards(
+                        state = state,
+                        isDarkTheme = isDarkTheme,
+                        allowKeyImport = true,
+                        onImportTestkeyPk8 = onImportTestkeyPk8
+                    )
                 }
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -465,6 +432,184 @@ fun AutoRepackDialog(
                             .testTag("auto_repack_dismiss_button")
                     ) {
                         Text(stringResource(R.string.action_close))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DesaRepackIntegrityCards(
+    state: AutoRepackState,
+    isDarkTheme: Boolean,
+    allowKeyImport: Boolean,
+    onImportTestkeyPk8: () -> Unit
+) {
+    if (!state.desaCrcFormulaLog.isNullOrBlank()) {
+        Surface(
+            color = if (isDarkTheme) Color(0xFF064E3B) else Color(0xFFD1FAE5),
+            shape = MaterialTheme.shapes.small,
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("auto_repack_desa_crc_ok")
+        ) {
+            Row(
+                modifier = Modifier.padding(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.Top
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.CheckCircle,
+                    contentDescription = null,
+                    tint = if (isDarkTheme) Color(0xFFA7F3D0) else Color(0xFF065F46),
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = state.desaCrcFormulaLog,
+                    fontFamily = JetBrainsMonoFontFamily,
+                    fontSize = 11.sp,
+                    color = if (isDarkTheme) Color(0xFFA7F3D0) else Color(0xFF065F46)
+                )
+            }
+        }
+    } else if (!state.desaCrcWarning.isNullOrBlank()) {
+        Surface(
+            color = MaterialTheme.colorScheme.tertiaryContainer,
+            shape = MaterialTheme.shapes.small,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier.padding(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.Top
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.WarningAmber,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = state.desaCrcWarning,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onTertiaryContainer
+                )
+            }
+        }
+    }
+
+    val sigReport = state.desaSignatureReport
+    if (!state.readyIsPayloadOnly && sigReport != null && sigReport.hasPart0Signature) {
+        if (sigReport.signUpdated && !sigReport.statusBanner.isNullOrBlank()) {
+            Surface(
+                color = if (isDarkTheme) Color(0xFF064E3B) else Color(0xFFD1FAE5),
+                shape = MaterialTheme.shapes.small,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("auto_repack_sign_updated_banner")
+            ) {
+                Row(
+                    modifier = Modifier.padding(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.Top
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.CheckCircle,
+                        contentDescription = null,
+                        tint = if (isDarkTheme) Color(0xFFA7F3D0) else Color(0xFF065F46),
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = sigReport.statusBanner,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = if (isDarkTheme) Color(0xFFA7F3D0) else Color(0xFF065F46)
+                        )
+                        Text(
+                            text = sigReport.certStatusLabel,
+                            fontFamily = JetBrainsMonoFontFamily,
+                            fontSize = 11.sp,
+                            color = if (isDarkTheme) Color(0xFFA7F3D0) else Color(0xFF065F46)
+                        )
+                        if (sigReport.targetStatusLabel.isNotBlank()) {
+                            Text(
+                                text = sigReport.targetStatusLabel,
+                                fontFamily = JetBrainsMonoFontFamily,
+                                fontSize = 11.sp,
+                                color = if (isDarkTheme) Color(0xFFA7F3D0) else Color(0xFF065F46)
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            Surface(
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                shape = MaterialTheme.shapes.small,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("auto_repack_sign_diag_banner")
+            ) {
+                Column(
+                    modifier = Modifier.padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Icon(
+                            imageVector = if (sigReport.isAospTestkey) {
+                                Icons.Rounded.VpnKey
+                            } else {
+                                Icons.Rounded.Info
+                            },
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = sigReport.certStatusLabel,
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                            if (sigReport.targetStatusLabel.isNotBlank()) {
+                                Text(
+                                    text = sigReport.targetStatusLabel,
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                            }
+                            if (sigReport.diagnosticMessage.isNotBlank()) {
+                                Text(
+                                    text = sigReport.diagnosticMessage.lines().lastOrNull().orEmpty(),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                            }
+                        }
+                    }
+                    if (allowKeyImport && sigReport.needsTestkeyPrivateKeyImport && !state.isRunning) {
+                        OutlinedButton(
+                            onClick = onImportTestkeyPk8,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("auto_repack_import_testkey_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.VpnKey,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Выбрать testkey.pk8 и переподписать")
+                        }
                     }
                 }
             }

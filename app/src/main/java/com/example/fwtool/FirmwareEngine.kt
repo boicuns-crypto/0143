@@ -92,7 +92,8 @@ data class DesaCrcResult(
     val origComputedHex: String,
     val origStoredHex: String,
     val newWrittenHex: String?,
-    val warningMessage: String?
+    val warningMessage: String?,
+    val formulaLog: String? = null
 )
 
 data class WorkspaceRepackOutcome(
@@ -100,7 +101,8 @@ data class WorkspaceRepackOutcome(
     val sizeChangedInDesa: Boolean,
     val patchedCount: Int,
     val outSizeBytes: Long,
-    val desaCrcResult: DesaCrcResult?
+    val desaCrcResult: DesaCrcResult?,
+    val desaSignatureReport: DesaSignatureReport? = null
 )
 
 data class WorkspaceSnapshot(
@@ -951,11 +953,27 @@ object FirmwareEngine {
         tmpFile.parentFile?.mkdirs()
         if (tmpFile.exists()) tmpFile.delete()
 
-        val manifest = JSONObject(manifestFile.readText())
-        val parts = manifest.getJSONArray("parts")
+        var manifest = JSONObject(manifestFile.readText())
+        var parts = manifest.getJSONArray("parts")
         val buffer = ByteArray(STREAM_BUFFER_SIZE)
         val desa = parseDesaInfoIfPresent(origFile)
         val isDesa = desa != null
+        var desaSignatureReport: DesaSignatureReport? = null
+
+        if (desa != null) {
+            desaSignatureReport = DesayPacker.inspectAndUpdateDesaSignature(
+                context = context,
+                origFile = origFile,
+                partsDir = partsDir,
+                desaInfo = desa
+            )
+            if (desaSignatureReport.signUpdated) {
+                syncManifestModificationFlags(context)
+                manifest = JSONObject(manifestFile.readText())
+                parts = manifest.getJSONArray("parts")
+            }
+        }
+
         val sizeChangedInDesa = desa != null && hasAnyDesaSizeChanged(parts, partsDir)
         var patchedCount = 0
         var desaCrcResult: DesaCrcResult? = null
@@ -1046,7 +1064,8 @@ object FirmwareEngine {
             sizeChangedInDesa = sizeChangedInDesa,
             patchedCount = patchedCount,
             outSizeBytes = tmpFile.length(),
-            desaCrcResult = desaCrcResult
+            desaCrcResult = desaCrcResult,
+            desaSignatureReport = desaSignatureReport
         )
     }
 
@@ -1086,67 +1105,7 @@ object FirmwareEngine {
         origFile: File,
         targetRaf: RandomAccessFile,
         desaInfo: DesaInfo
-    ): DesaCrcResult? {
-        val tableEnd = DESA_HEADER_SIZE + desaInfo.partCount * DESA_ENTRY_SIZE
-        if (tableEnd <= 0L || tableEnd > 65536L) return null
-        if (origFile.length() < tableEnd + 4L || targetRaf.length() < tableEnd + 4L) return null
-
-        val headerLen = tableEnd.toInt()
-        val origSlice = ByteArray(headerLen + 4)
-        RandomAccessFile(origFile, "r").use { origRaf ->
-            origRaf.seek(0L)
-            origRaf.readFully(origSlice)
-        }
-        val origCrc = CRC32().apply { update(origSlice, 0, headerLen) }.value
-        val storedLe = readUInt32LE(origSlice, headerLen)
-        val storedBe = readUInt32BE(origSlice, headerLen)
-        val storedBytesHex = origSlice.sliceArray(headerLen until headerLen + 4)
-            .joinToString(" ") { "%02X".format(Locale.US, it) }
-        val origComputedHex = "0x%08X".format(Locale.US, origCrc)
-
-        val endian: String? = when (origCrc) {
-            storedLe -> "LE"
-            storedBe -> "BE"
-            else -> null
-        }
-
-        if (endian == null) {
-            val warn = "Предупреждение DESA: CRC32(0x0000..0x%04X)=$origComputedHex не совпал с байтами " +
-                "в original.bin ($storedBytesHex) — алгоритм контрольной суммы отличается, поле 0x%04X оставлено без изменений."
-            return DesaCrcResult(
-                checkedOffset = tableEnd,
-                crcUpdated = false,
-                endian = null,
-                origComputedHex = origComputedHex,
-                origStoredHex = storedBytesHex,
-                newWrittenHex = null,
-                warningMessage = warn.format(Locale.US, tableEnd - 1L, tableEnd)
-            )
-        }
-
-        val targetHeader = ByteArray(headerLen)
-        targetRaf.seek(0L)
-        targetRaf.readFully(targetHeader)
-        val newCrc = CRC32().apply { update(targetHeader) }.value
-        val u32Buf = ByteArray(4)
-        if (endian == "LE") {
-            writeUInt32LE(u32Buf, newCrc)
-        } else {
-            writeUInt32BE(u32Buf, newCrc)
-        }
-        targetRaf.seek(tableEnd)
-        targetRaf.write(u32Buf)
-
-        return DesaCrcResult(
-            checkedOffset = tableEnd,
-            crcUpdated = true,
-            endian = endian,
-            origComputedHex = origComputedHex,
-            origStoredHex = storedBytesHex,
-            newWrittenHex = "0x%08X".format(Locale.US, newCrc),
-            warningMessage = null
-        )
-    }
+    ): DesaCrcResult? = DesayPacker.detectAndApplyDesaChecksum(origFile, targetRaf, desaInfo)
 
     fun repackToUri(context: Context, outputUri: Uri): String {
         val dir = workDir(context)
@@ -1165,12 +1124,24 @@ object FirmwareEngine {
                     )
                     outcome.desaCrcResult?.let { crcRes ->
                         if (crcRes.crcUpdated) {
+                            crcRes.formulaLog?.let { appendLine(it) }
                             appendLine(
-                                "CRC32 заголовка DESA (0x%04X, ${crcRes.endian}) обновлён: ${crcRes.newWrittenHex}"
+                                "Контрольная сумма DESA (0x%04X, ${crcRes.endian}) обновлена: ${crcRes.newWrittenHex}"
                                     .format(Locale.US, crcRes.checkedOffset)
                             )
                         } else if (!crcRes.warningMessage.isNullOrBlank()) {
                             appendLine(crcRes.warningMessage)
+                        }
+                    }
+                    outcome.desaSignatureReport?.takeIf { it.hasPart0Signature }?.let { sig ->
+                        appendLine(sig.certStatusLabel)
+                        if (sig.targetStatusLabel.isNotBlank()) {
+                            appendLine(sig.targetStatusLabel)
+                        }
+                        if (!sig.statusBanner.isNullOrBlank()) {
+                            appendLine(sig.statusBanner)
+                        } else if (sig.diagnosticMessage.isNotBlank()) {
+                            appendLine(sig.diagnosticMessage.lines().lastOrNull().orEmpty())
                         }
                     }
                 }
