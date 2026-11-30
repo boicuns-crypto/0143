@@ -1,11 +1,8 @@
 package com.example.fwtool
 
 import android.content.Context
-import android.content.pm.PackageInfo
-import android.content.pm.PackageManager
-import android.os.Build
+import androidx.compose.ui.graphics.ImageBitmap
 import java.io.File
-import java.io.RandomAccessFile
 import java.util.Locale
 
 enum class DebloatRisk(val shortLabel: String, val badgeLabel: String) {
@@ -21,7 +18,11 @@ data class DebloatAppItem(
     val sharedUserId: String?,
     val sizeBytes: Long,
     val risk: DebloatRisk,
-    val explanation: String
+    val explanation: String,
+    val displayTitle: String = appName,
+    val icon: ImageBitmap? = null,
+    val description: String = explanation,
+    val activitiesCount: Int = 0
 ) {
     val sizeMb: Double
         get() = sizeBytes / (1024.0 * 1024.0)
@@ -101,7 +102,6 @@ object DebloatAnalyzer {
         if (apkEntries.isEmpty()) return emptyList()
 
         val probeDir = File(context.cacheDir, "debloat_probe").apply { mkdirs() }
-        val pm = context.packageManager
         val results = ArrayList<DebloatAppItem>(apkEntries.size)
 
         try {
@@ -113,56 +113,38 @@ object DebloatAnalyzer {
                 try {
                     Ext4Engine.extractEntryToTempFile(imgFile, superblock, entry, tempApk)
 
-                    val pkgInfo: PackageInfo? = runCatching {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                            pm.getPackageArchiveInfo(
-                                tempApk.absolutePath,
-                                PackageManager.PackageInfoFlags.of(0L)
-                            )
-                        } else {
-                            pm.getPackageArchiveInfo(tempApk.absolutePath, 0)
-                        }
-                    }.getOrNull()
-
-                    val appInfo = pkgInfo?.applicationInfo?.apply {
-                        sourceDir = tempApk.absolutePath
-                        publicSourceDir = tempApk.absolutePath
-                    }
-
-                    val pmLabel = runCatching {
-                        appInfo?.loadLabel(pm)?.toString()?.trim()?.takeIf { it.isNotEmpty() }
-                    }.getOrNull()
-
-                    val fallback = if (pkgInfo == null || pmLabel == null) {
-                        readManifestFallback(tempApk)
+                    val inspected = ApkInspector.inspect(
+                        context = context,
+                        apkFile = tempApk,
+                        fallbackName = entry.name,
+                        includeUiPreviewGallery = false
+                    )
+                    val packageName = if (inspected.packageName == "Не определён") {
+                        entry.name.substringBeforeLast('.')
                     } else {
-                        null
+                        inspected.packageName
                     }
-
-                    val packageName = pkgInfo?.packageName?.takeIf { it.isNotBlank() }
-                        ?: fallback?.packageName
-                        ?: entry.name.substringBeforeLast('.')
-                    val appName = pmLabel
-                        ?: fallback?.appLabel
-                        ?: entry.name.substringBeforeLast('.')
-                    val sharedUserId = pkgInfo?.sharedUserId?.takeIf { it.isNotBlank() }
 
                     val (risk, explanation) = classifyApp(
                         packageName = packageName,
                         fileName = entry.name,
                         fullPath = entry.fullPath,
-                        sharedUserId = sharedUserId
+                        sharedUserId = inspected.sharedUserId
                     )
 
                     results.add(
                         DebloatAppItem(
                             ext4Entry = entry,
-                            appName = appName,
+                            appName = inspected.rawAppName,
                             packageName = packageName,
-                            sharedUserId = sharedUserId,
+                            sharedUserId = inspected.sharedUserId,
                             sizeBytes = entry.size,
                             risk = risk,
-                            explanation = explanation
+                            explanation = explanation,
+                            displayTitle = inspected.displayTitle,
+                            icon = inspected.icon,
+                            description = inspected.description,
+                            activitiesCount = inspected.activities.size
                         )
                     )
                 } finally {
@@ -274,25 +256,6 @@ object DebloatAnalyzer {
                 appendLine(path)
             }
         }
-    }
-
-    private fun readManifestFallback(apkFile: File): ApkManifestInfo? {
-        return runCatching {
-            val entries = ZipSectionReader.listEntriesFromPartFile(apkFile)
-            val manifestEntry = entries.firstOrNull {
-                it.fileName.equals("AndroidManifest.xml", ignoreCase = true)
-            } ?: return@runCatching null
-            RandomAccessFile(apkFile, "r").use { raf ->
-                val xmlBytes = ZipSectionReader.readEntryBytesLimitedFromRaf(
-                    raf = raf,
-                    baseOffset = 0L,
-                    sectionSize = apkFile.length(),
-                    entry = manifestEntry,
-                    maxBytes = 512 * 1024
-                )
-                ApkManifestParser.parse(xmlBytes)
-            }
-        }.getOrNull()
     }
 
     private fun tokenize(text: String): Set<String> {

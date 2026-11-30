@@ -1,15 +1,8 @@
 package com.example.fwtool
 
 import android.content.Context
-import android.content.pm.PackageInfo
-import android.content.pm.PackageManager
-import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.Canvas
-import android.graphics.drawable.BitmapDrawable
-import android.graphics.drawable.Drawable
 import android.net.Uri
-import android.os.Build
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import com.android.apksig.ApkVerifier
@@ -36,7 +29,13 @@ data class ApkPassportInfo(
     val permissions: List<String>,
     val icon: ImageBitmap?,
     val signatureStatus: String,
-    val sharedUserId: String? = null
+    val sharedUserId: String? = null,
+    val displayTitle: String = appName,
+    val description: String = "",
+    val permissionChips: List<ReadablePermissionChip> = emptyList(),
+    val activities: List<String> = emptyList(),
+    val isBackgroundService: Boolean = false,
+    val uiPreviews: List<ApkUiPreviewImage> = emptyList()
 )
 
 data class ApkResourceEntry(
@@ -293,96 +292,39 @@ object ApkEngine {
         )
     }
 
-    @Suppress("DEPRECATION")
     fun readApkPassport(
         context: Context,
         apkFile: File,
         fallbackName: String,
         entries: List<ZipSectionEntry>
     ): ApkPassportInfo {
-        val pm = context.packageManager
-        val pkgInfo: PackageInfo? = runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                pm.getPackageArchiveInfo(
-                    apkFile.absolutePath,
-                    PackageManager.PackageInfoFlags.of(PackageManager.GET_PERMISSIONS.toLong())
-                )
-            } else {
-                pm.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.GET_PERMISSIONS)
-            }
-        }.getOrNull()
-
-        val appInfo = pkgInfo?.applicationInfo?.apply {
-            sourceDir = apkFile.absolutePath
-            publicSourceDir = apkFile.absolutePath
-        }
-
-        val pmLabel = runCatching {
-            appInfo?.loadLabel(pm)?.toString()?.trim()?.takeIf { it.isNotEmpty() }
-        }.getOrNull()
-
-        val iconBitmap = runCatching {
-            appInfo?.loadIcon(pm)?.let { drawableToImageBitmap(it, 128) }
-        }.getOrNull()
-
-        // Резервный парсер бинарного AndroidManifest.xml, если PackageManager не смог прочитать APK
-        val manifestFallback = if (pkgInfo == null || pmLabel == null) {
-            runCatching {
-                val manifestEntry = entries.firstOrNull {
-                    it.fileName.equals("AndroidManifest.xml", ignoreCase = true)
-                }
-                if (manifestEntry != null && !manifestEntry.isEncrypted) {
-                    RandomAccessFile(apkFile, "r").use { raf ->
-                        val xmlBytes = ZipSectionReader.readEntryBytesLimitedFromRaf(
-                            raf = raf,
-                            baseOffset = 0L,
-                            sectionSize = apkFile.length(),
-                            entry = manifestEntry,
-                            maxBytes = 512 * 1024
-                        )
-                        ApkManifestParser.parse(xmlBytes)
-                    }
-                } else {
-                    null
-                }
-            }.getOrNull()
-        } else {
-            null
-        }
-
-        val packageName = pkgInfo?.packageName?.takeIf { it.isNotBlank() }
-            ?: manifestFallback?.packageName
-            ?: "Не определён"
-        val appName = pmLabel
-            ?: manifestFallback?.appLabel
-            ?: fallbackName.substringBeforeLast('.')
-        val versionName = pkgInfo?.versionName?.takeIf { it.isNotBlank() }
-            ?: manifestFallback?.versionName
-            ?: "—"
-        val versionCode = if (pkgInfo != null) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pkgInfo.longVersionCode
-            else pkgInfo.versionCode.toLong()
-        } else {
-            0L
-        }
-        val minSdk = appInfo?.minSdkVersion?.takeIf { it > 0 }
-        val targetSdk = appInfo?.targetSdkVersion?.takeIf { it > 0 }
-        val permissions = pkgInfo?.requestedPermissions?.toList().orEmpty()
-        val sharedUserId = pkgInfo?.sharedUserId?.takeIf { it.isNotBlank() }
+        val inspected = ApkInspector.inspect(
+            context = context,
+            apkFile = apkFile,
+            fallbackName = fallbackName,
+            entries = entries,
+            includeUiPreviewGallery = true
+        )
         val sigStatus = inspectApkSignatureStatus(apkFile)
 
         return ApkPassportInfo(
-            appName = appName,
-            packageName = packageName,
-            versionName = versionName,
-            versionCode = versionCode,
-            minSdk = minSdk,
-            targetSdk = targetSdk,
-            fileSize = apkFile.length(),
-            permissions = permissions,
-            icon = iconBitmap,
+            appName = inspected.rawAppName,
+            packageName = inspected.packageName,
+            versionName = inspected.versionName,
+            versionCode = inspected.versionCode,
+            minSdk = inspected.minSdk,
+            targetSdk = inspected.targetSdk,
+            fileSize = inspected.fileSize,
+            permissions = inspected.rawPermissions,
+            icon = inspected.icon,
             signatureStatus = sigStatus,
-            sharedUserId = sharedUserId
+            sharedUserId = inspected.sharedUserId,
+            displayTitle = inspected.displayTitle,
+            description = inspected.description,
+            permissionChips = inspected.permissionChips,
+            activities = inspected.activities,
+            isBackgroundService = inspected.isBackgroundService,
+            uiPreviews = inspected.uiPreviews
         )
     }
 
@@ -605,33 +547,6 @@ object ApkEngine {
         return total
     }
 
-    private fun computeInSampleSize(width: Int, height: Int, reqWidth: Int, reqHeight: Int): Int {
-        var inSampleSize = 1
-        if (height > reqHeight || width > reqWidth) {
-            val halfHeight = height / 2
-            val halfWidth = width / 2
-            while ((halfHeight / inSampleSize) >= reqHeight && (halfWidth / inSampleSize) >= reqWidth) {
-                inSampleSize *= 2
-            }
-        }
-        return inSampleSize.coerceAtLeast(1)
-    }
-
-    private fun drawableToImageBitmap(drawable: Drawable, sizePx: Int): ImageBitmap? {
-        if (drawable is BitmapDrawable && drawable.bitmap != null) {
-            val src = drawable.bitmap
-            return if (src.width <= sizePx && src.height <= sizePx) {
-                src.asImageBitmap()
-            } else {
-                Bitmap.createScaledBitmap(src, sizePx, sizePx, true).asImageBitmap()
-            }
-        }
-        val w = drawable.intrinsicWidth.takeIf { it > 0 }?.coerceAtMost(sizePx) ?: sizePx
-        val h = drawable.intrinsicHeight.takeIf { it > 0 }?.coerceAtMost(sizePx) ?: sizePx
-        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(bmp)
-        drawable.setBounds(0, 0, canvas.width, canvas.height)
-        drawable.draw(canvas)
-        return bmp.asImageBitmap()
-    }
+    private fun computeInSampleSize(width: Int, height: Int, reqWidth: Int, reqHeight: Int): Int =
+        ApkInspector.computeInSampleSize(width, height, reqWidth, reqHeight)
 }

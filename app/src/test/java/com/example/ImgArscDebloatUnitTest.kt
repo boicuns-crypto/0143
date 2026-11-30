@@ -1,5 +1,6 @@
 package com.example
 
+import com.example.fwtool.ApkInspector
 import com.example.fwtool.ArscSourceLanguage
 import com.example.fwtool.ArscStringItem
 import com.example.fwtool.ArscTranslateSettings
@@ -13,9 +14,11 @@ import com.example.fwtool.DisabledAppRecord
 import com.example.fwtool.Ext4Engine
 import com.example.fwtool.Ext4Entry
 import com.example.fwtool.FirmwareEngine
+import com.example.fwtool.KnownAutoAppsDict
 import com.example.fwtool.PayloadEngine
 import com.example.fwtool.PayloadRepackEngine
 import com.example.fwtool.SafeDisableEngine
+import com.example.fwtool.ZipSectionEntry
 import com.example.fwtool.ZipSectionReader
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -847,6 +850,9 @@ class ImgArscDebloatUnitTest {
 
         val resDisable = Ext4Engine.toggleApkInExt4(imgFile, "/system/app/AmapAuto/AmapAuto.apk", disable = true)
         assertTrue(resDisable.isDisabled)
+        assertTrue(resDisable.verifiedOnDisk)
+        assertEquals(8L, resDisable.blockNumber)
+        assertTrue(resDisable.message.contains("Проверено на диске"))
         assertFalse(resDisable.metadataCsumWarning)
         assertEquals("/system/app/AmapAuto/AmapAuto.apk", resDisable.oldFullPath)
         assertEquals("/system/app/AmapAuto/AmapAuto.bak", resDisable.newFullPath)
@@ -1227,5 +1233,102 @@ class ImgArscDebloatUnitTest {
             putStored(zos, "compatibility.zip", byteArrayOf(0x50, 0x4B, 0x05, 0x06) + ByteArray(18))
             putStored(zos, "META-INF/com/android/metadata", metadataText.toByteArray(StandardCharsets.UTF_8))
         }
+    }
+
+    // ==================== ApkInspector Tests ====================
+
+    @Test
+    fun apkInspector_dictionaryCjkFormatting_permissionChips_smartDesc_andUiPreviewFilter() {
+        // 1. Dictionary matching + CJK label combination
+        val kuwo = KnownAutoAppsDict.match(packageName = "cn.kuwo.kwmusiccar", appLabel = "酷我音乐")
+        assertNotNull(kuwo)
+        assertTrue(kuwo!!.description.contains("Kuwo Music"))
+        assertEquals("Kuwo Music (酷我音乐)", KnownAutoAppsDict.formatDisplayTitle("酷我音乐", kuwo))
+
+        val amap = KnownAutoAppsDict.match(packageName = "com.autonavi.amapauto")
+        assertNotNull(amap)
+        assertTrue(amap!!.description.contains("AutoNavi"))
+
+        val canbus = KnownAutoAppsDict.match(packageName = "com.desay.svauto.mcu")
+        assertNotNull(canbus)
+        assertTrue(canbus!!.description.contains("Desay SV"))
+
+        val cameras = KnownAutoAppsDict.match(packageName = "com.car.avm360", fileName = "AVM_360.apk")
+        assertNotNull(cameras)
+        assertTrue(cameras!!.description.contains("360"))
+
+        assertNull(KnownAutoAppsDict.match(packageName = "org.example.customtool", appLabel = "My Utility"))
+
+        // 2. Russian permission chips (7 key permissions + deduplication)
+        val chips = ApkInspector.mapPermissionsToRussianChips(
+            listOf(
+                "android.permission.ACCESS_FINE_LOCATION",
+                "android.permission.ACCESS_COARSE_LOCATION",
+                "android.permission.INTERNET",
+                "android.permission.RECORD_AUDIO",
+                "android.permission.BLUETOOTH_CONNECT",
+                "android.permission.BLUETOOTH",
+                "android.permission.CAMERA",
+                "android.permission.RECEIVE_BOOT_COMPLETED",
+                "android.permission.SYSTEM_ALERT_WINDOW"
+            )
+        )
+        assertEquals(7, chips.size)
+        assertTrue(chips.any { it.label == "📍 GPS / Геолокация" })
+        assertTrue(chips.any { it.label == "🌐 Интернет" })
+        assertTrue(chips.any { it.label == "🎤 Микрофон" })
+        assertTrue(chips.any { it.label == "📶 Bluetooth" })
+        assertTrue(chips.any { it.label == "📷 Камера" })
+        assertTrue(chips.any { it.label == "🚀 Автозапуск при старте ГУ" })
+        assertTrue(chips.any { it.label == "🪟 Поверх других окон" })
+
+        // 3. Smart fallback descriptions
+        val gpsDesc = ApkInspector.buildSmartDescription(
+            rawPermissions = listOf("android.permission.ACCESS_FINE_LOCATION", "android.permission.INTERNET"),
+            activitiesCount = 3,
+            isBackgroundService = false
+        )
+        assertTrue(gpsDesc.contains("GPS"))
+
+        val bgDesc = ApkInspector.buildSmartDescription(
+            rawPermissions = listOf("android.permission.RECEIVE_BOOT_COMPLETED"),
+            activitiesCount = 0,
+            isBackgroundService = true
+        )
+        assertTrue(bgDesc.contains("Фоновая системная служба"))
+
+        // 4. UI graphics preview candidate filtering (>= 8 KB, no .9.png, sorted desc, top 8)
+        fun fakeEntry(path: String, sizeBytes: Long) = ZipSectionEntry(
+            fileName = path,
+            compressedSize = sizeBytes,
+            uncompressedSize = sizeBytes,
+            compressionMethod = 0,
+            localHeaderOffset = 0L,
+            isEncrypted = false,
+            roleHint = "Ресурс",
+            isTextPreviewable = false
+        )
+        val candidates = ApkInspector.selectUiPreviewCandidates(
+            listOf(
+                fakeEntry("res/drawable-xhdpi/tiny_icon.png", 2048L), // < 8 KB -> skip
+                fakeEntry("res/drawable-xhdpi/btn_bg.9.png", 50_000L), // 9-patch -> skip
+                fakeEntry("META-INF/CERT.RSA", 40_000L), // not res/assets -> skip
+                fakeEntry("res/drawable-xxhdpi/bg_1.png", 12_000L),
+                fakeEntry("res/drawable-xxhdpi/bg_2.webp", 45_000L),
+                fakeEntry("res/mipmap-xxxhdpi/splash.jpg", 90_000L),
+                fakeEntry("assets/promo_1.jpeg", 25_000L),
+                fakeEntry("res/drawable/card_1.png", 10_000L),
+                fakeEntry("res/drawable/card_2.png", 18_000L),
+                fakeEntry("res/drawable/card_3.png", 30_000L),
+                fakeEntry("res/drawable/card_4.png", 60_000L),
+                fakeEntry("res/drawable/card_5.png", 15_000L),
+                fakeEntry("res/drawable/card_6.png", 8_192L)
+            )
+        )
+        assertEquals(8, candidates.size)
+        assertEquals("res/mipmap-xxxhdpi/splash.jpg", candidates[0].fileName)
+        assertEquals("res/drawable/card_4.png", candidates[1].fileName)
+        assertFalse(candidates.any { it.fileName.endsWith(".9.png") })
+        assertFalse(candidates.any { it.fileName.contains("tiny_icon") })
     }
 }

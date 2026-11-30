@@ -42,7 +42,9 @@ data class Ext4ToggleResult(
     val isDisabled: Boolean,
     val patchedByteOffset: Long,
     val blockSize: Long,
+    val blockNumber: Long,
     val metadataCsumWarning: Boolean,
+    val verifiedOnDisk: Boolean,
     val message: String
 ) {
     val patchedBlockStartOffset: Long
@@ -443,7 +445,15 @@ object Ext4Engine {
             }
         }.distinct()
 
-        return RandomAccessFile(imgFile, "rw").use { raf ->
+        var patchedOffset = -1L
+        var patchedBlockNumber = -1L
+        var patchedBlockSize = 0L
+        var oldEntryName = ""
+        var newEntryName = ""
+        var targetInodeNum = 0L
+        var csumWarn = false
+
+        RandomAccessFile(imgFile, "rw").use { raf ->
             val sb = parseSuperblock(raf)
             val parentInodeNum = resolvePathInode(raf, sb, parentPath)
                 ?: error("Родительская папка не найдена в EXT4: $parentPath")
@@ -460,7 +470,8 @@ object Ext4Engine {
             }
 
             val blockBuf = ByteArray(blockSizeInt)
-            for (run in runs) {
+            var found = false
+            outer@ for (run in runs) {
                 if (run.isZero || run.physicalBlock == 0L) continue
                 for (blkIdx in 0 until run.blockCount) {
                     val physBlock = run.physicalBlock + blkIdx
@@ -493,40 +504,67 @@ object Ext4Engine {
                                 val extDiskOffset = blockDiskOffset + pos.toLong() + 8L + (nameLen - 3).toLong()
                                 raf.seek(extDiskOffset)
                                 raf.write(targetExt.toByteArray(StandardCharsets.US_ASCII))
+                                raf.fd.sync()
 
-                                val newName = entryName.dropLast(3) + targetExt
-                                val oldFullPath = if (parentPath == "/") "/$entryName" else "$parentPath/$entryName"
-                                val newFullPath = if (parentPath == "/") "/$newName" else "$parentPath/$newName"
-                                val csumWarn = sb.hasMetadataCsum
-                                val baseMsg = if (disable) {
-                                    "[OK] Файл переименован в .bak внутри ${imgFile.name}"
-                                } else {
-                                    "[OK] Файл возвращён в .apk внутри ${imgFile.name}"
-                                }
-                                val finalMsg = if (csumWarn) {
-                                    "$baseMsg\nВнимание: в суперблоке EXT4 активен флаг METADATA_CSUM (0x0400) — рекомендуется пересчёт контрольных сумм блоков каталога."
-                                } else {
-                                    baseMsg
-                                }
-                                return@use Ext4ToggleResult(
-                                    oldFullPath = oldFullPath,
-                                    newFullPath = newFullPath,
-                                    oldFileName = entryName,
-                                    newFileName = newName,
-                                    isDisabled = disable,
-                                    patchedByteOffset = extDiskOffset,
-                                    blockSize = sb.blockSize,
-                                    metadataCsumWarning = csumWarn,
-                                    message = finalMsg
-                                )
+                                patchedOffset = extDiskOffset
+                                patchedBlockNumber = physBlock
+                                patchedBlockSize = sb.blockSize
+                                oldEntryName = entryName
+                                newEntryName = entryName.dropLast(3) + targetExt
+                                targetInodeNum = inodeNum
+                                csumWarn = sb.hasMetadataCsum
+                                found = true
+                                break@outer
                             }
                         }
                         pos += recLen
                     }
                 }
             }
-            error("Запись $requestedName не найдена в каталоге $parentPath")
+            if (!found) {
+                error("Запись $requestedName не найдена в каталоге $parentPath")
+            }
         }
+
+        // Обязательный Read-Back Check с диска через новый дескриптор RandomAccessFile("r")
+        val verifiedOnDisk = RandomAccessFile(imgFile, "r").use { verifyRaf ->
+            val verifySb = parseSuperblock(verifyRaf)
+            val parentInodeNum = resolvePathInode(verifyRaf, verifySb, parentPath) ?: return@use false
+            val parentInode = readInode(verifyRaf, verifySb, parentInodeNum)
+            val dirEntries = readDirectoryEntries(verifyRaf, verifySb, parentInode, parentPath)
+            val verifiedEntry = dirEntries.firstOrNull { entry ->
+                entry.inodeNumber == targetInodeNum && entry.name.equals(newEntryName, ignoreCase = true)
+            } ?: dirEntries.firstOrNull { entry ->
+                entry.name.equals(newEntryName, ignoreCase = true)
+            }
+            verifiedEntry != null && verifiedEntry.name.takeLast(3).equals(targetExt, ignoreCase = true)
+        }
+        if (!verifiedOnDisk) {
+            throw IllegalStateException("Ошибка записи в .img: файл не изменился")
+        }
+
+        val oldFullPath = if (parentPath == "/") "/$oldEntryName" else "$parentPath/$oldEntryName"
+        val newFullPath = if (parentPath == "/") "/$newEntryName" else "$parentPath/$newEntryName"
+        val offsetHex = "0x" + patchedOffset.toString(16).uppercase(Locale.US)
+        val baseMsg = "[OK] Проверено на диске: $oldEntryName → $newEntryName (смещение $offsetHex, блок $patchedBlockNumber)"
+        val finalMsg = if (csumWarn) {
+            "$baseMsg\nВнимание: в суперблоке EXT4 активен флаг METADATA_CSUM (0x0400) — при проблемах монтирования потребуется пересчёт контрольных сумм."
+        } else {
+            baseMsg
+        }
+        return Ext4ToggleResult(
+            oldFullPath = oldFullPath,
+            newFullPath = newFullPath,
+            oldFileName = oldEntryName,
+            newFileName = newEntryName,
+            isDisabled = disable,
+            patchedByteOffset = patchedOffset,
+            blockSize = patchedBlockSize,
+            blockNumber = patchedBlockNumber,
+            metadataCsumWarning = csumWarn,
+            verifiedOnDisk = true,
+            message = finalMsg
+        )
     }
 
     fun readTextLimited(

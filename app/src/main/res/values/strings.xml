@@ -130,6 +130,10 @@
     <string name="apk_open_in_editor">Редактор APK</string>
     <string name="apk_permissions_title">Разрешения приложения</string>
     <string name="apk_permissions_empty">Разрешения не запрашиваются</string>
+    <string name="apk_ui_preview_title">Графика интерфейса (предпросмотр)</string>
+    <string name="apk_ui_preview_empty">Крупная графика интерфейса не найдена</string>
+    <string name="apk_screens_title">Экраны и функции</string>
+    <string name="apk_background_service_badge">Фоновая служба (без экрана)</string>
     <string name="apk_resources_empty">Графика и текстовые ресурсы в res/ и assets/ не найдены</string>
     <string name="apk_modified_need_resign">APK изменён — переподпишите (v1 + v2) перед сохранением</string>
 

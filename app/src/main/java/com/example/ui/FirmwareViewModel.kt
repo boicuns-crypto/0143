@@ -55,6 +55,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.util.Locale
@@ -3283,6 +3285,55 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
 
     // ==================== Просмотрщик .img (EXT4 + Android Boot) ====================
 
+    private fun workspaceImgDir(app: Application): File =
+        File(FirmwareEngine.workDir(app), "img").apply { mkdirs() }
+
+    private fun patchSidecarFile(imgFile: File): File =
+        File(imgFile.parentFile ?: imgFile.absoluteFile.parentFile, "${imgFile.name}.patches.json")
+
+    private fun loadPatchRecordsForImg(imgFile: File): List<Ext4PatchRecord> {
+        val sidecar = patchSidecarFile(imgFile)
+        if (!sidecar.exists()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(sidecar.readText(StandardCharsets.UTF_8))
+            buildList(arr.length()) {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.getJSONObject(i)
+                    add(
+                        Ext4PatchRecord(
+                            originalPath = obj.getString("originalPath"),
+                            currentPath = obj.getString("currentPath"),
+                            isDisabled = obj.getBoolean("isDisabled"),
+                            patchedByteOffset = obj.getLong("patchedByteOffset"),
+                            summary = obj.getString("summary")
+                        )
+                    )
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun savePatchRecordsForImg(imgFile: File, records: List<Ext4PatchRecord>) {
+        val sidecar = patchSidecarFile(imgFile)
+        if (records.isEmpty()) {
+            if (sidecar.exists()) runCatching { sidecar.delete() }
+            return
+        }
+        val arr = JSONArray()
+        records.forEach { rec ->
+            arr.put(
+                JSONObject().apply {
+                    put("originalPath", rec.originalPath)
+                    put("currentPath", rec.currentPath)
+                    put("isDisabled", rec.isDisabled)
+                    put("patchedByteOffset", rec.patchedByteOffset)
+                    put("summary", rec.summary)
+                }
+            )
+        }
+        sidecar.writeText(arr.toString(), StandardCharsets.UTF_8)
+    }
+
     fun openPayloadPartitionImg(partition: PayloadPartition) {
         val activeViewer = _uiState.value.payloadViewer
         val app = getApplication<Application>()
@@ -3292,14 +3343,13 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
 
         val safePartName = partition.name.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "part" }
         val payloadKey = "${payloadFile.nameWithoutExtension.take(16)}_${payloadFile.length()}"
-        val imgCacheDir = File(app.cacheDir, "img_viewer").apply { mkdirs() }
-        val cachedImg = File(imgCacheDir, "${payloadKey}_${safePartName}.img")
+        val workingImg = File(workspaceImgDir(app), "${payloadKey}_${safePartName}.img")
 
-        if (cachedImg.exists() && cachedImg.length() > 0L &&
-            (partition.sizeBytes <= 0L || cachedImg.length() == partition.sizeBytes)
+        if (workingImg.exists() && workingImg.length() > 0L &&
+            (partition.sizeBytes <= 0L || workingImg.length() == partition.sizeBytes)
         ) {
             loadImgFileIntoViewer(
-                imgFile = cachedImg,
+                imgFile = workingImg,
                 title = partition.imgFileName,
                 sourcePayloadFile = payloadFile,
                 sourcePayloadPartitionName = partition.name,
@@ -3339,7 +3389,7 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                         dataOffset = manifestInfo.dataOffset,
                         partition = partition,
                         blockSize = manifestInfo.blockSize,
-                        outImgFile = cachedImg
+                        outImgFile = workingImg
                     ) { fraction ->
                         _uiState.update { state ->
                             if (state.payloadViewer != null) {
@@ -3379,14 +3429,14 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                     }
                 }
                 loadImgFileIntoViewer(
-                    imgFile = cachedImg,
+                    imgFile = workingImg,
                     title = partition.imgFileName,
                     sourcePayloadFile = payloadFile,
                     sourcePayloadPartitionName = partition.name,
                     sourceDesaZipPart = activeViewer?.sourceDesaZipPart
                 )
             }.onFailure { err ->
-                runCatching { if (cachedImg.exists()) cachedImg.delete() }
+                runCatching { if (workingImg.exists()) workingImg.delete() }
                 val msg = "Ошибка распаковки ${partition.imgFileName}: ${err.message}"
                 _uiState.update { state ->
                     if (state.payloadViewer != null) {
@@ -3430,9 +3480,11 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                     val displayName = FirmwareEngine.resolveDisplayName(app, uri)
                     val safeName = displayName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
                         .ifBlank { "standalone.img" }
-                    val imgDir = File(app.cacheDir, "img_viewer").apply { mkdirs() }
+                    val imgDir = workspaceImgDir(app)
                     val destFile = File(imgDir, "standalone_$safeName")
                     if (destFile.exists()) destFile.delete()
+                    val sidecar = patchSidecarFile(destFile)
+                    if (sidecar.exists()) sidecar.delete()
 
                     val buffer = ByteArray(FirmwareEngine.STREAM_BUFFER_SIZE)
                     val totalSize = runCatching {
@@ -3485,8 +3537,57 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
             showMessage("Файл образа не найден в рабочей области")
             return
         }
+        if (_uiState.value.isBusy) return
         val title = _uiState.value.analysis?.fileName ?: orig.name
-        loadImgFileIntoViewer(orig, title)
+        val safeName = title.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "workspace.img" }
+        val workingImg = File(workspaceImgDir(app), "workspace_${orig.length()}_$safeName")
+        if (workingImg.exists() && workingImg.length() == orig.length()) {
+            loadImgFileIntoViewer(workingImg, title)
+            return
+        }
+
+        _uiState.update {
+            it.copy(
+                isBusy = true,
+                progress = 0f,
+                progressMessage = "Подготовка редактируемой копии $title…",
+                errorMessage = null
+            )
+        }
+        viewModelScope.launch {
+            val copyRes = withContext(Dispatchers.IO) {
+                runCatching {
+                    val total = orig.length().coerceAtLeast(1L)
+                    val buffer = ByteArray(FirmwareEngine.STREAM_BUFFER_SIZE)
+                    var copied = 0L
+                    orig.inputStream().use { input ->
+                        workingImg.outputStream().use { out ->
+                            while (true) {
+                                val r = input.read(buffer)
+                                if (r <= 0) break
+                                out.write(buffer, 0, r)
+                                copied += r.toLong()
+                                updateProgress(
+                                    (copied.toFloat() / total.toFloat()).coerceIn(0f, 1f),
+                                    "Копирование в workspace/img (${(copied * 100 / total)}%)…"
+                                )
+                            }
+                        }
+                    }
+                    workingImg
+                }
+            }
+            copyRes.onSuccess { readyFile ->
+                _uiState.update { it.copy(isBusy = false, progress = null, progressMessage = null) }
+                loadImgFileIntoViewer(readyFile, title)
+            }.onFailure { err ->
+                runCatching { if (workingImg.exists()) workingImg.delete() }
+                val msg = "Ошибка подготовки образа: ${err.message}"
+                _uiState.update {
+                    it.copy(isBusy = false, progress = null, progressMessage = null, errorMessage = msg)
+                }
+            }
+        }
     }
 
     fun loadImgFileIntoViewer(
@@ -3496,7 +3597,7 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
         sourcePayloadPartitionName: String? = null,
         sourceDesaZipPart: ManifestPart? = null
     ) {
-        val savedPatches = ext4PatchesByFile[imgFile.absolutePath].orEmpty()
+        val inMemoryPatches = ext4PatchesByFile[imgFile.absolutePath]
         _uiState.update {
             it.copy(
                 imgViewer = ImgViewerState(
@@ -3507,23 +3608,24 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                     sourcePayloadFile = sourcePayloadFile,
                     sourcePayloadPartitionName = sourcePayloadPartitionName,
                     sourceDesaZipPart = sourceDesaZipPart,
-                    patchedEntries = savedPatches
+                    patchedEntries = inMemoryPatches.orEmpty()
                 )
             )
         }
         viewModelScope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
+                    val persistedPatches = inMemoryPatches ?: loadPatchRecordsForImg(imgFile)
                     when {
                         Ext4Engine.isExt4Image(imgFile) -> {
                             val sb = Ext4Engine.parseSuperblock(imgFile)
                             val rootEntries = Ext4Engine.listDirectory(imgFile, sb, "/")
                             val quickPaths = Ext4Engine.findExistingQuickPaths(imgFile, sb)
-                            Triple(sb, rootEntries to quickPaths, null)
+                            Triple(sb, (rootEntries to quickPaths) to persistedPatches, null)
                         }
                         BootImgEngine.isBootImage(imgFile) -> {
                             val bootHeader = BootImgEngine.parseHeader(imgFile)
-                            Triple(null, emptyList<Ext4Entry>() to emptyList<String>(), bootHeader)
+                            Triple(null, (emptyList<Ext4Entry>() to emptyList<String>()) to persistedPatches, bootHeader)
                         }
                         Ext4Engine.isSparseImage(imgFile) -> {
                             error(
@@ -3537,7 +3639,12 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                     }
                 }
             }
-            result.onSuccess { (sb, entriesAndQuick, bootHeader) ->
+            result.onSuccess { (sb, entriesQuickPatches, bootHeader) ->
+                val entriesAndQuick = entriesQuickPatches.first
+                val persistedPatches = entriesQuickPatches.second
+                if (persistedPatches.isNotEmpty()) {
+                    ext4PatchesByFile[imgFile.absolutePath] = persistedPatches
+                }
                 _uiState.update { state ->
                     val cur = state.imgViewer ?: return@update state
                     state.copy(
@@ -3553,6 +3660,7 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                             bootHeader = bootHeader,
                             ramdiskLoaded = false,
                             ramdiskEntries = emptyList(),
+                            patchedEntries = persistedPatches,
                             error = null
                         ),
                         logText = when {
@@ -3672,7 +3780,7 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
-                    Ext4Engine.findAllApks(viewer.imgFile, sb) { dir, found ->
+                    Ext4Engine.findAllApks(viewer.imgFile, sb, includeBak = true) { dir, found ->
                         _uiState.update { state ->
                             val cur = state.imgViewer ?: return@update state
                             state.copy(
@@ -4483,10 +4591,42 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
             )
         }
 
+        val prevPatchesSnapshot = ext4PatchesByFile[imgFile.absolutePath] ?: emptyList()
+
         viewModelScope.launch {
             val res = withContext(Dispatchers.IO) {
                 runCatching {
                     val toggleRes = Ext4Engine.toggleApkInExt4(imgFile, fullPath, disable)
+                    val basePatches = if (prevPatchesSnapshot.isNotEmpty()) {
+                        prevPatchesSnapshot
+                    } else {
+                        loadPatchRecordsForImg(imgFile)
+                    }
+                    val existingSame = basePatches.firstOrNull {
+                        it.currentPath.equals(toggleRes.oldFullPath, ignoreCase = true) ||
+                            it.originalPath.equals(toggleRes.oldFullPath, ignoreCase = true)
+                    }
+                    val nextPatches = basePatches.filterNot {
+                        it.currentPath.equals(toggleRes.oldFullPath, ignoreCase = true) ||
+                            it.originalPath.equals(toggleRes.oldFullPath, ignoreCase = true)
+                    }.toMutableList()
+                    if (existingSame != null && existingSame.isDisabled != toggleRes.isDisabled &&
+                        existingSame.originalPath.equals(toggleRes.newFullPath, ignoreCase = true)
+                    ) {
+                        // Вернули обратно в исходное состояние
+                    } else {
+                        nextPatches.add(
+                            Ext4PatchRecord(
+                                originalPath = existingSame?.originalPath ?: toggleRes.oldFullPath,
+                                currentPath = toggleRes.newFullPath,
+                                isDisabled = toggleRes.isDisabled,
+                                patchedByteOffset = toggleRes.patchedByteOffset,
+                                summary = "${toggleRes.oldFullPath} → ${toggleRes.newFileName}"
+                            )
+                        )
+                    }
+                    savePatchRecordsForImg(imgFile, nextPatches)
+
                     val curViewer = _uiState.value.imgViewer
                     val activeSb = dlg.ext4Superblock ?: curViewer?.ext4Superblock
                     val updatedEntry = activeSb?.let { sb ->
@@ -4509,36 +4649,14 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                     } else {
                         null
                     }
-                    Triple(toggleRes, updatedEntry, refreshedDirEntries to refreshedAllApks)
+                    Triple(toggleRes, updatedEntry, (refreshedDirEntries to refreshedAllApks) to nextPatches)
                 }
             }
 
-            res.onSuccess { (toggleRes, updatedEntry, refreshedLists) ->
+            res.onSuccess { (toggleRes, updatedEntry, listsAndPatches) ->
+                val refreshedLists = listsAndPatches.first
+                val nextPatches = listsAndPatches.second
                 val key = imgFile.absolutePath
-                val prevPatches = ext4PatchesByFile[key].orEmpty()
-                val existingSame = prevPatches.firstOrNull {
-                    it.currentPath.equals(toggleRes.oldFullPath, ignoreCase = true) ||
-                        it.originalPath.equals(toggleRes.oldFullPath, ignoreCase = true)
-                }
-                val nextPatches = prevPatches.filterNot {
-                    it.currentPath.equals(toggleRes.oldFullPath, ignoreCase = true) ||
-                        it.originalPath.equals(toggleRes.oldFullPath, ignoreCase = true)
-                }.toMutableList()
-                if (existingSame != null && existingSame.isDisabled != toggleRes.isDisabled &&
-                    existingSame.originalPath.equals(toggleRes.newFullPath, ignoreCase = true)
-                ) {
-                    // Вернули обратно в исходное состояние в рамках этой сессии
-                } else {
-                    nextPatches.add(
-                        Ext4PatchRecord(
-                            originalPath = existingSame?.originalPath ?: toggleRes.oldFullPath,
-                            currentPath = toggleRes.newFullPath,
-                            isDisabled = toggleRes.isDisabled,
-                            patchedByteOffset = toggleRes.patchedByteOffset,
-                            summary = "${toggleRes.oldFullPath} → ${toggleRes.newFileName}"
-                        )
-                    )
-                }
                 ext4PatchesByFile[key] = nextPatches
 
                 _uiState.update { state ->
