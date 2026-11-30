@@ -125,7 +125,7 @@ fun ApkEditorDialog(
     onAutoTranslateArsc: (List<ArscStringItem>) -> Unit = {},
     onStopAutoTranslateArsc: () -> Unit = {},
     onUpdateArscSettings: (ArscTranslateSettings) -> Unit = {},
-    onExportArscDictionary: () -> Unit = {},
+    onExportArscDictionary: (List<ArscStringItem>) -> Unit = {},
     onImportArscDictionary: () -> Unit = {},
     onApplyArscTranslations: () -> Unit = {},
     onOpenSafeDisable: () -> Unit = {},

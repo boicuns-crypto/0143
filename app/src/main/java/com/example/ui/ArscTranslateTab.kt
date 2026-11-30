@@ -84,7 +84,7 @@ fun ApkTranslateTabContent(
     onAutoTranslateVisible: (List<ArscStringItem>) -> Unit,
     onStopAutoTranslate: () -> Unit,
     onUpdateTranslateSettings: (ArscTranslateSettings) -> Unit,
-    onExportDictionaryJson: () -> Unit,
+    onExportDictionaryJson: (List<ArscStringItem>) -> Unit,
     onImportDictionaryJson: () -> Unit,
     onApplyTranslations: () -> Unit,
     onCopyText: (String) -> Unit
@@ -143,16 +143,13 @@ fun ApkTranslateTabContent(
         state.onlyChinese,
         searchQuery
     ) {
-        val q = searchQuery.trim().lowercase(Locale.US)
-        state.items.filter { item ->
-            if (item.original.isBlank()) return@filter false
-            if (state.onlyUiStrings && item.isTechnical) return@filter false
-            if (state.onlyChinese && !item.hasChinese) return@filter false
-            if (state.onlyUntranslated && item.hasCyrillic) return@filter false
-            if (q.isEmpty()) true
-            else item.original.lowercase(Locale.US).contains(q) ||
-                item.translation.lowercase(Locale.US).contains(q)
-        }
+        ArscTranslatorEngine.filterItemsForDisplayAndExport(
+            items = state.items,
+            onlyUiStrings = state.onlyUiStrings,
+            onlyChinese = state.onlyChinese,
+            onlyUntranslated = state.onlyUntranslated,
+            searchQuery = searchQuery
+        )
     }
     val chineseCount = remember(state.items) {
         state.items.count { it.hasChinese }
@@ -408,8 +405,8 @@ fun ApkTranslateTabContent(
                 )
             }
             OutlinedButton(
-                onClick = onExportDictionaryJson,
-                enabled = !isBusy && !state.isTranslating && state.items.isNotEmpty(),
+                onClick = { onExportDictionaryJson(filtered) },
+                enabled = !isBusy && !state.isTranslating && filtered.isNotEmpty(),
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
                 modifier = Modifier
                     .weight(0.95f)

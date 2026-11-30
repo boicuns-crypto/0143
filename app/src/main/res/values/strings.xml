@@ -151,6 +151,8 @@
     <string name="img_viewer_title">Просмотрщик образа (.img)</string>
     <string name="img_ext4_find_apks">Найти все APK</string>
     <string name="img_ext4_debloat">Анализ программ (Debloat)</string>
+    <string name="img_ext4_batch_export">Пакетный экспорт (Аудит + Перевод)</string>
+    <string name="img_ext4_batch_import">Пакетный импорт</string>
     <string name="img_boot_export_kernel">Экспорт kernel</string>
     <string name="img_boot_export_ramdisk">Экспорт ramdisk</string>
     <string name="img_boot_view_ramdisk">Просмотр ramdisk</string>

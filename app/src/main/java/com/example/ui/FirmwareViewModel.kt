@@ -18,6 +18,7 @@ import com.example.fwtool.ArscStringItem
 import com.example.fwtool.ArscTranslateEngineMode
 import com.example.fwtool.ArscTranslateSettings
 import com.example.fwtool.ArscTranslatorEngine
+import com.example.fwtool.BatchAuditEngine
 import com.example.fwtool.BootImgEngine
 import com.example.fwtool.DebloatAnalyzer
 import com.example.fwtool.DebloatAppItem
@@ -248,6 +249,7 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
     }
     private var arscTranslateJob: Job? = null
     private val arscCancelRequested = AtomicBoolean(false)
+    private var pendingArscExportItems: List<ArscStringItem>? = null
     private val ext4PatchesByFile = LinkedHashMap<String, List<Ext4PatchRecord>>()
 
     init {
@@ -3150,23 +3152,40 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun prepareExportArscDictionary(filteredItems: List<ArscStringItem>) {
+        pendingArscExportItems = filteredItems
+    }
+
     fun exportArscDictionaryToUri(outputUri: Uri) {
         val editor = _uiState.value.apkEditor ?: return
-        val items = editor.arscTranslator.items
-        if (items.isEmpty()) return
+        val arscState = editor.arscTranslator
+        val itemsToExport = pendingArscExportItems?.also { pendingArscExportItems = null }
+            ?: ArscTranslatorEngine.filterItemsForDisplayAndExport(
+                items = arscState.items,
+                onlyUiStrings = arscState.onlyUiStrings,
+                onlyChinese = arscState.onlyChinese,
+                onlyUntranslated = arscState.onlyUntranslated
+            )
+        if (itemsToExport.isEmpty()) {
+            showMessage("Нет строк для экспорта по выбранным фильтрам")
+            return
+        }
         viewModelScope.launch {
             val app = getApplication<Application>()
             val result = withContext(Dispatchers.IO) {
                 runCatching {
-                    val json = ArscTranslatorEngine.exportDictionaryJson(items)
+                    val json = ArscTranslatorEngine.exportDictionaryJson(
+                        items = itemsToExport,
+                        respectPreFiltered = true
+                    )
                     app.contentResolver.openOutputStream(outputUri)?.use { out ->
                         out.write(json.toByteArray(StandardCharsets.UTF_8))
                     } ?: error("Не удалось записать словарь JSON")
-                    json.length
+                    itemsToExport.size to json.length
                 }
             }
-            result.onSuccess { bytes ->
-                showMessage("Словарь JSON сохранён ($bytes байт)")
+            result.onSuccess { (count, bytes) ->
+                showMessage("Экспортировано строк: $count ($bytes байт)")
             }.onFailure { err ->
                 showMessage("Ошибка экспорта словаря: ${err.message}")
             }
@@ -3818,6 +3837,217 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                     )
                 }
             }
+        }
+    }
+
+    fun exportExt4BatchAuditToUri(outputUri: Uri) {
+        val viewer = _uiState.value.imgViewer ?: return
+        val sb = viewer.ext4Superblock ?: return
+        if (viewer.isLoading || viewer.isActionBusy || viewer.batchAuditBusy) return
+
+        _uiState.update { state ->
+            val cur = state.imgViewer ?: return@update state
+            state.copy(
+                imgViewer = cur.copy(
+                    batchAuditBusy = true,
+                    batchAuditProgress = null,
+                    batchAuditMessage = "Подготовка пакетного экспорта (Аудит + Перевод)…",
+                    error = null
+                )
+            )
+        }
+
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    BatchAuditEngine.exportBatchAuditToUri(
+                        context = app,
+                        imgFile = viewer.imgFile,
+                        superblock = sb,
+                        imageName = viewer.title,
+                        outputUri = outputUri
+                    ) { fraction, message ->
+                        _uiState.update { state ->
+                            val cur = state.imgViewer ?: return@update state
+                            state.copy(
+                                imgViewer = cur.copy(
+                                    batchAuditProgress = fraction,
+                                    batchAuditMessage = message
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+
+            res.onSuccess { stats ->
+                val summary = "Пакетный экспорт завершён: ${stats.appsCount} APK " +
+                    "(CRITICAL: ${stats.criticalCount}), ${stats.stringsCount} строк UI"
+                _uiState.update { state ->
+                    val cur = state.imgViewer ?: return@update state
+                    state.copy(
+                        imgViewer = cur.copy(
+                            batchAuditBusy = false,
+                            batchAuditProgress = null,
+                            batchAuditMessage = null,
+                            error = null
+                        ),
+                        logText = "$summary\nРазмер JSON: ${stats.outputBytes} Б",
+                        snackbarMessage = summary
+                    )
+                }
+            }.onFailure { err ->
+                val msg = "Ошибка пакетного экспорта: ${err.message}"
+                _uiState.update { state ->
+                    val cur = state.imgViewer ?: return@update state
+                    state.copy(
+                        imgViewer = cur.copy(
+                            batchAuditBusy = false,
+                            batchAuditProgress = null,
+                            batchAuditMessage = null,
+                            error = msg
+                        ),
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun importExt4BatchAuditFromUri(inputUri: Uri) {
+        val viewer = _uiState.value.imgViewer ?: return
+        val sb = viewer.ext4Superblock ?: return
+        if (viewer.isLoading || viewer.isActionBusy || viewer.batchAuditBusy) return
+
+        _uiState.update { state ->
+            val cur = state.imgViewer ?: return@update state
+            state.copy(
+                imgViewer = cur.copy(
+                    batchAuditBusy = true,
+                    batchAuditProgress = 0.02f,
+                    batchAuditMessage = "Чтение firmware_batch_audit.json…",
+                    error = null
+                )
+            )
+        }
+
+        val prevPatchesSnapshot = ext4PatchesByFile[viewer.imgFile.absolutePath] ?: emptyList()
+
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val jsonText = app.contentResolver.openInputStream(inputUri)?.use { stream ->
+                        stream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+                    } ?: error("Не удалось открыть выбранный JSON-файл")
+                    val doc = BatchAuditEngine.parseBatchAuditJson(jsonText)
+                    val importResult = BatchAuditEngine.applyBatchImportToExt4(
+                        context = app,
+                        imgFile = viewer.imgFile,
+                        superblock = sb,
+                        doc = doc
+                    ) { fraction, message ->
+                        _uiState.update { state ->
+                            val cur = state.imgViewer ?: return@update state
+                            state.copy(
+                                imgViewer = cur.copy(
+                                    batchAuditProgress = fraction,
+                                    batchAuditMessage = message
+                                )
+                            )
+                        }
+                    }
+
+                    val basePatches = (if (prevPatchesSnapshot.isNotEmpty()) {
+                        prevPatchesSnapshot
+                    } else {
+                        loadPatchRecordsForImg(viewer.imgFile)
+                    }).toMutableList()
+
+                    for (patch in importResult.patches) {
+                        val existingSame = basePatches.firstOrNull {
+                            it.currentPath.equals(patch.originalPath, ignoreCase = true) ||
+                                it.originalPath.equals(patch.originalPath, ignoreCase = true)
+                        }
+                        basePatches.removeAll {
+                            it.currentPath.equals(patch.originalPath, ignoreCase = true) ||
+                                it.originalPath.equals(patch.originalPath, ignoreCase = true)
+                        }
+                        if (existingSame != null && existingSame.isDisabled != patch.isDisabled &&
+                            existingSame.originalPath.equals(patch.currentPath, ignoreCase = true)
+                        ) {
+                            // Вернули обратно в исходное состояние
+                        } else {
+                            basePatches.add(
+                                Ext4PatchRecord(
+                                    originalPath = existingSame?.originalPath ?: patch.originalPath,
+                                    currentPath = patch.currentPath,
+                                    isDisabled = patch.isDisabled,
+                                    patchedByteOffset = patch.patchedByteOffset,
+                                    summary = patch.summary
+                                )
+                            )
+                        }
+                    }
+                    savePatchRecordsForImg(viewer.imgFile, basePatches)
+
+                    val refreshedDirEntries = Ext4Engine.listDirectory(viewer.imgFile, sb, viewer.ext4CurrentPath)
+                    val refreshedAllApks = if (viewer.allFoundApks.isNotEmpty()) {
+                        Ext4Engine.findAllApks(viewer.imgFile, sb, includeBak = true)
+                    } else {
+                        null
+                    }
+                    Triple(importResult, basePatches, refreshedDirEntries to refreshedAllApks)
+                }
+            }
+
+            res.onSuccess { (importResult, nextPatches, refreshedLists) ->
+                ext4PatchesByFile[viewer.imgFile.absolutePath] = nextPatches
+                val msg = "Импорт завершён: отключено ${importResult.disabledCount}, " +
+                    "включено ${importResult.enabledCount}, переведено APK: ${importResult.translatedApkCount}"
+                _uiState.update { state ->
+                    val cur = state.imgViewer ?: return@update state
+                    state.copy(
+                        imgViewer = cur.copy(
+                            batchAuditBusy = false,
+                            batchAuditProgress = null,
+                            batchAuditMessage = null,
+                            ext4Entries = refreshedLists.first,
+                            allFoundApks = refreshedLists.second ?: cur.allFoundApks,
+                            patchedEntries = nextPatches,
+                            batchImportResult = importResult,
+                            error = null
+                        ),
+                        logText = buildString {
+                            appendLine(msg)
+                            importResult.logLines.take(150).forEach { appendLine(it) }
+                        }.trim(),
+                        snackbarMessage = msg
+                    )
+                }
+            }.onFailure { err ->
+                val msg = "Ошибка пакетного импорта: ${err.message}"
+                _uiState.update { state ->
+                    val cur = state.imgViewer ?: return@update state
+                    state.copy(
+                        imgViewer = cur.copy(
+                            batchAuditBusy = false,
+                            batchAuditProgress = null,
+                            batchAuditMessage = null,
+                            error = msg
+                        ),
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun closeBatchImportResult() {
+        _uiState.update { state ->
+            val cur = state.imgViewer ?: return@update state
+            state.copy(imgViewer = cur.copy(batchImportResult = null))
         }
     }
 

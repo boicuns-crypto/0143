@@ -525,8 +525,121 @@ object ArscTranslatorEngine {
         return false
     }
 
-    fun exportDictionaryJson(items: List<ArscStringItem>): String {
-        val exportable = items.filter { !it.isTechnical || it.translation.isNotBlank() }
+    private val FONT_FAMILY_NAMES = setOf(
+        "sans-serif", "sans-serif-light", "sans-serif-medium", "sans-serif-thin",
+        "sans-serif-condensed", "sans-serif-condensed-light", "sans-serif-condensed-medium",
+        "sans-serif-black", "sans-serif-smallcaps", "serif", "serif-monospace",
+        "monospace", "cursive", "fantasy", "casual"
+    )
+
+    private fun isDisallowedForeignScriptChar(ch: Char): Boolean {
+        return ch in '\u0400'..'\u052F' || // Кириллица
+            ch in '\u0600'..'\u06FF' || // Арабский
+            ch in '\u0750'..'\u077F' ||
+            ch in '\u08A0'..'\u08FF' ||
+            ch in '\uFB50'..'\uFDFF' ||
+            ch in '\uFE70'..'\uFEFF' ||
+            ch in '\u0590'..'\u05FF' || // Иврит
+            ch in '\u0E00'..'\u0E7F' || // Тайский
+            ch in '\u0E80'..'\u0EFF' || // Лаосский
+            ch in '\u0900'..'\u0DFF' || // Деванагари / хинди и индийские
+            ch in '\u1000'..'\u109F' || // Бирманский
+            ch in '\u1780'..'\u17FF' || // Кхмерский
+            ch in '\uAC00'..'\uD7AF' || // Корейский (Хангыль)
+            ch in '\u1100'..'\u11FF' ||
+            ch in '\u3130'..'\u318F' ||
+            ch in '\u3040'..'\u309F' || // Японский (Хирагана)
+            ch in '\u30A0'..'\u30FF' || // Японский (Катакана)
+            ch in '\u0370'..'\u03FF' || // Греческий
+            ch in '\u0530'..'\u058F' || // Армянский
+            ch in '\u10A0'..'\u10FF' || // Грузинский
+            ch in '\u1200'..'\u137F' || // Эфиопский
+            ch in '\u00C0'..'\u024F' || // Латиница с диакритикой (датский æøå, французский, немецкий и т.д.)
+            ch in '\u1E00'..'\u1EFF'
+    }
+
+    /**
+     * Строгий отбор полезных строк интерфейса (для пакетного аудита и фильтра «Только интерфейс»):
+     * пропускает ТОЛЬКО китайские (CJK) строки ИЛИ читаемые английские фразы (латиница с пробелами или с заглавной буквы),
+     * отсекая остальные языки Android (кириллица, арабский, тайский, хинди, европейская диакритика)
+     * и технические ключи (snake_case, ALL_CAPS, пути /..., URL, имена пакетов com.*, шрифты sans-serif*).
+     */
+    fun isUsefulBatchUiString(raw: String): Boolean {
+        val s = raw.trim()
+        if (s.isEmpty() || s.length <= 1) return false
+        if (isTechnicalString(s)) return false
+
+        val lower = s.lowercase(Locale.US)
+        if (!s.contains(' ')) {
+            if (lower.startsWith("sans-serif") || lower in FONT_FAMILY_NAMES) return false
+            if (lower.startsWith("com.") || lower.startsWith("org.") ||
+                lower.startsWith("net.") || lower.startsWith("cn.") ||
+                lower.startsWith("io.") || lower.startsWith("tv.")
+            ) {
+                return false
+            }
+        }
+
+        if (s.any(::isDisallowedForeignScriptChar)) return false
+
+        if (containsChinese(s)) {
+            return true
+        }
+
+        val asciiLetters = s.count { it in 'a'..'z' || it in 'A'..'Z' }
+        if (asciiLetters < 2) return false
+
+        val hasWhitespace = s.any { it == ' ' || it == '\t' }
+        val firstAsciiLetter = s.firstOrNull { it in 'a'..'z' || it in 'A'..'Z' }
+        val startsWithCapital = firstAsciiLetter != null && firstAsciiLetter in 'A'..'Z'
+
+        // Отсеиваем длинные ALL_CAPS константы без пробелов и строчных букв (напр. "SETTINGS", "NAVIGATION")
+        if (!hasWhitespace && s.length >= 4 && s.none { it in 'a'..'z' }) {
+            return false
+        }
+
+        // Английская фраза должна содержать пробелы между словами либо начинаться с заглавной буквы
+        return (hasWhitespace && asciiLetters >= 3) || startsWithCapital
+    }
+
+    fun filterItemsForDisplayAndExport(
+        items: List<ArscStringItem>,
+        onlyUiStrings: Boolean,
+        onlyChinese: Boolean,
+        onlyUntranslated: Boolean,
+        searchQuery: String = ""
+    ): List<ArscStringItem> {
+        val q = searchQuery.trim().lowercase(Locale.US)
+        return items.filter { item ->
+            if (item.original.isBlank()) return@filter false
+            if (onlyUiStrings) {
+                if (item.isTechnical) return@filter false
+                // Если строка ещё не переведена и не на русском, оставляем только ZH / EN UI-строки
+                // (исключаем датский, тайский, арабский, хинди и т.п.)
+                if (item.translation.isBlank() && !item.hasCyrillic && !isUsefulBatchUiString(item.original)) {
+                    return@filter false
+                }
+            }
+            if (onlyChinese && !item.hasChinese) return@filter false
+            if (onlyUntranslated && item.hasCyrillic) return@filter false
+            if (q.isEmpty()) {
+                true
+            } else {
+                item.original.lowercase(Locale.US).contains(q) ||
+                    item.translation.lowercase(Locale.US).contains(q)
+            }
+        }
+    }
+
+    fun exportDictionaryJson(
+        items: List<ArscStringItem>,
+        respectPreFiltered: Boolean = false
+    ): String {
+        val exportable = if (respectPreFiltered) {
+            items
+        } else {
+            items.filter { !it.isTechnical || it.translation.isNotBlank() }
+        }
         return buildString {
             appendLine("{")
             appendLine("  \"format\": \"firmware_bin_tool_arsc_ru_v1\",")
@@ -593,7 +706,9 @@ object ArscTranslatorEngine {
         return result
     }
 
-    private fun escapeJsonString(raw: String): String {
+    internal fun parseJsonValue(jsonText: String): Any? = MiniJsonParser(jsonText).parseValue()
+
+    internal fun escapeJsonString(raw: String): String {
         val sb = StringBuilder(raw.length + 8)
         for (ch in raw) {
             when (ch) {

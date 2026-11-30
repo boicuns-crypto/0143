@@ -326,6 +326,19 @@ fun FirmwareToolScreen(
         if (uri != null) viewModel.importArscDictionaryFromUri(uri)
     }
 
+    // Пакетный экспорт и импорт (Аудит + Перевод всей прошивки)
+    val exportBatchAuditLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) viewModel.exportExt4BatchAuditToUri(uri)
+    }
+
+    val importBatchAuditLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) viewModel.importExt4BatchAuditFromUri(uri)
+    }
+
     // Экспорт отчётов и скрипта Debloater (без ADB)
     val exportDebloatShLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("text/x-shellscript")
@@ -733,6 +746,13 @@ fun FirmwareToolScreen(
                     onNavigateExt4Up = viewModel::navigateExt4Up,
                     onToggleFindAllApks = viewModel::toggleExt4FindAllApks,
                     onOpenDebloater = viewModel::openDebloaterFromExt4,
+                    onBatchExportAudit = {
+                        exportBatchAuditLauncher.launch("firmware_batch_audit.json")
+                    },
+                    onBatchImportAudit = {
+                        importBatchAuditLauncher.launch(arrayOf("application/json", "text/*", "*/*"))
+                    },
+                    onCloseBatchImportResult = viewModel::closeBatchImportResult,
                     onOpenExt4Entry = viewModel::openExt4Entry,
                     onEditExt4Apk = viewModel::openApkFromExt4Entry,
                     onExportExt4Entry = { entry ->
@@ -836,7 +856,8 @@ fun FirmwareToolScreen(
                 onAutoTranslateArsc = viewModel::autoTranslateArscStrings,
                 onStopAutoTranslateArsc = viewModel::stopAutoTranslateArsc,
                 onUpdateArscSettings = viewModel::updateArscSettings,
-                onExportArscDictionary = {
+                onExportArscDictionary = { filteredItems ->
+                    viewModel.prepareExportArscDictionary(filteredItems)
                     val pkg = apkEditorState.session?.passport?.packageName?.ifBlank { "app" } ?: "app"
                     exportArscDictLauncher.launch("${pkg}_ru_dict.json")
                 },

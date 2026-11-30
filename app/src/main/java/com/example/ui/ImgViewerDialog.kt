@@ -42,6 +42,8 @@ import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.UploadFile
+import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -81,6 +83,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.R
+import com.example.fwtool.BatchImportResult
 import com.example.fwtool.BootImgHeaderInfo
 import com.example.fwtool.Ext4Entry
 import com.example.fwtool.Ext4Superblock
@@ -96,6 +99,9 @@ fun ImgViewerDialog(
     onNavigateExt4Up: () -> Unit,
     onToggleFindAllApks: () -> Unit,
     onOpenDebloater: () -> Unit,
+    onBatchExportAudit: () -> Unit = {},
+    onBatchImportAudit: () -> Unit = {},
+    onCloseBatchImportResult: () -> Unit = {},
     onOpenExt4Entry: (Ext4Entry) -> Unit,
     onEditExt4Apk: (Ext4Entry) -> Unit,
     onExportExt4Entry: (Ext4Entry) -> Unit,
@@ -114,8 +120,9 @@ fun ImgViewerDialog(
 ) {
     val canNavigateBackExt4 = state.ext4Superblock != null &&
         (state.showingAllApks || state.ext4CurrentPath != "/")
+    val anyBusy = state.isLoading || state.isActionBusy || state.batchAuditBusy
 
-    BackHandler(enabled = !state.isLoading && !state.isActionBusy) {
+    BackHandler(enabled = !anyBusy) {
         if (canNavigateBackExt4) {
             if (state.showingAllApks) onToggleFindAllApks() else onNavigateExt4Up()
         } else {
@@ -124,7 +131,7 @@ fun ImgViewerDialog(
     }
 
     Dialog(
-        onDismissRequest = { if (!state.isLoading && !state.isActionBusy) onDismiss() },
+        onDismissRequest = { if (!anyBusy) onDismiss() },
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
         Scaffold(
@@ -145,7 +152,7 @@ fun ImgViewerDialog(
                                     onDismiss()
                                 }
                             },
-                            enabled = !state.isLoading && !state.isActionBusy,
+                            enabled = !anyBusy,
                             modifier = Modifier.testTag("img_viewer_back_button")
                         ) {
                             Icon(
@@ -175,7 +182,7 @@ fun ImgViewerDialog(
                     actions = {
                         IconButton(
                             onClick = onDismiss,
-                            enabled = !state.isLoading && !state.isActionBusy,
+                            enabled = !anyBusy,
                             modifier = Modifier.testTag("img_viewer_close_button")
                         ) {
                             Icon(
@@ -192,15 +199,17 @@ fun ImgViewerDialog(
                     .fillMaxSize()
                     .padding(innerPadding)
             ) {
-                if (state.isLoading || state.isActionBusy) {
+                if (anyBusy) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .background(MaterialTheme.colorScheme.surface)
-                            .padding(horizontal = 16.dp, vertical = 6.dp),
+                            .padding(horizontal = 16.dp, vertical = 6.dp)
+                            .testTag("img_viewer_progress_banner"),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        state.busyMessage?.let { msg ->
+                        val activeMsg = if (state.batchAuditBusy) state.batchAuditMessage else state.busyMessage
+                        activeMsg?.let { msg ->
                             Text(
                                 text = msg,
                                 style = MaterialTheme.typography.labelMedium,
@@ -209,7 +218,15 @@ fun ImgViewerDialog(
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
-                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        val pct = if (state.batchAuditBusy) state.batchAuditProgress else null
+                        if (pct != null) {
+                            LinearProgressIndicator(
+                                progress = { pct.coerceIn(0f, 1f) },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        } else {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        }
                     }
                 }
 
@@ -246,6 +263,8 @@ fun ImgViewerDialog(
                             onNavigateUp = onNavigateExt4Up,
                             onToggleFindAllApks = onToggleFindAllApks,
                             onOpenDebloater = onOpenDebloater,
+                            onBatchExportAudit = onBatchExportAudit,
+                            onBatchImportAudit = onBatchImportAudit,
                             onOpenEntry = onOpenExt4Entry,
                             onEditApk = onEditExt4Apk,
                             onExportEntry = onExportExt4Entry,
@@ -294,6 +313,16 @@ fun ImgViewerDialog(
             onDismiss = onCloseBootAnimPreview
         )
     }
+
+    state.batchImportResult?.let { report ->
+        BatchImportResultDialog(
+            result = report,
+            onCopyReport = {
+                onCopyText(report.logLines.joinToString("\n"))
+            },
+            onDismiss = onCloseBatchImportResult
+        )
+    }
 }
 
 @Composable
@@ -304,6 +333,8 @@ private fun Ext4ExplorerContent(
     onNavigateUp: () -> Unit,
     onToggleFindAllApks: () -> Unit,
     onOpenDebloater: () -> Unit,
+    onBatchExportAudit: () -> Unit,
+    onBatchImportAudit: () -> Unit,
     onOpenEntry: (Ext4Entry) -> Unit,
     onEditApk: (Ext4Entry) -> Unit,
     onExportEntry: (Ext4Entry) -> Unit,
@@ -384,7 +415,7 @@ private fun Ext4ExplorerContent(
 
             Button(
                 onClick = onOpenDebloater,
-                enabled = !state.isActionBusy,
+                enabled = !state.isActionBusy && !state.batchAuditBusy,
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                 modifier = Modifier
                     .weight(1.2f)
@@ -402,6 +433,58 @@ private fun Ext4ExplorerContent(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     fontSize = 12.sp
+                )
+            }
+        }
+
+        // Пакетный экспорт и импорт (Аудит + Перевод всей прошивки)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            FilledTonalButton(
+                onClick = onBatchExportAudit,
+                enabled = !state.isActionBusy && !state.batchAuditBusy,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                modifier = Modifier
+                    .weight(1.35f)
+                    .heightIn(min = 48.dp)
+                    .testTag("ext4_batch_export_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.FileDownload,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = stringResource(R.string.img_ext4_batch_export),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    fontSize = 11.5.sp
+                )
+            }
+
+            OutlinedButton(
+                onClick = onBatchImportAudit,
+                enabled = !state.isActionBusy && !state.batchAuditBusy,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                modifier = Modifier
+                    .weight(0.95f)
+                    .heightIn(min = 48.dp)
+                    .testTag("ext4_batch_import_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.UploadFile,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = stringResource(R.string.img_ext4_batch_import),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    fontSize = 11.5.sp
                 )
             }
         }
@@ -1165,3 +1248,129 @@ private fun ImgBootAnimationPreviewDialog(
         }
     )
 }
+
+@Composable
+private fun BatchImportResultDialog(
+    result: BatchImportResult,
+    onCopyReport: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        modifier = Modifier.testTag("batch_import_result_dialog"),
+        title = {
+            Text(
+                text = "Результат пакетного импорта",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "Отключено в .img (.apk → .bak): ${result.disabledCount}",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            text = "Включено в .img (.bak → .apk): ${result.enabledCount}",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        if (result.skippedCriticalCount > 0) {
+                            Text(
+                                text = "Пропущено защитой CRITICAL: ${result.skippedCriticalCount}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                        Text(
+                            text = "Переведено и переподписано APK: ${result.translatedApkCount} (строк: ${result.translatedStringsApplied})",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.Medium
+                        )
+                        if (result.translatedApkCount > 0) {
+                            Text(
+                                text = "Папка: ${result.translatedOutDir}",
+                                fontFamily = JetBrainsMonoFontFamily,
+                                fontSize = 10.5.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+
+                if (result.logLines.isNotEmpty()) {
+                    Text(
+                        text = "Журнал операций:",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 100.dp, max = 220.dp)
+                            .clip(MaterialTheme.shapes.small)
+                            .background(MaterialTheme.colorScheme.background)
+                            .verticalScroll(rememberScrollState())
+                            .padding(8.dp)
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            result.logLines.take(200).forEach { line ->
+                                Text(
+                                    text = line,
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontSize = 10.5.sp,
+                                    lineHeight = 14.sp,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                            if (result.logLines.size > 200) {
+                                Text(
+                                    text = "… и ещё ${result.logLines.size - 200} строк",
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontSize = 10.5.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (result.logLines.isNotEmpty()) {
+                TextButton(
+                    onClick = onCopyReport,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("batch_import_copy_button")
+                ) {
+                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(stringResource(R.string.zip_text_copy))
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("batch_import_close_button")
+            ) {
+                Text(stringResource(R.string.action_close))
+            }
+        }
+    )
+}
+

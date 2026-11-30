@@ -3,6 +3,7 @@ package com.example.ui
 import androidx.compose.ui.graphics.ImageBitmap
 import com.example.fwtool.ArscStringItem
 import com.example.fwtool.ArscTranslateSettings
+import com.example.fwtool.BatchImportResult
 import com.example.fwtool.BootImgHeaderInfo
 import com.example.fwtool.DebloatAppItem
 import com.example.fwtool.DebloatRisk
@@ -64,6 +65,10 @@ data class ImgViewerState(
     val sourcePayloadPartitionName: String? = null,
     val sourceDesaZipPart: ManifestPart? = null,
     val patchedEntries: List<Ext4PatchRecord> = emptyList(),
+    val batchAuditBusy: Boolean = false,
+    val batchAuditProgress: Float? = null,
+    val batchAuditMessage: String? = null,
+    val batchImportResult: BatchImportResult? = null,
     val error: String? = null
 )
 

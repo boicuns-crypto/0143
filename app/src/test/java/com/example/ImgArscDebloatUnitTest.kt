@@ -6,6 +6,10 @@ import com.example.fwtool.ArscStringItem
 import com.example.fwtool.ArscTranslateSettings
 import com.example.fwtool.ArscTranslatorEngine
 import com.example.fwtool.AutoChineseGlossary
+import com.example.fwtool.BatchAuditAppRecord
+import com.example.fwtool.BatchAuditDocument
+import com.example.fwtool.BatchAuditEngine
+import com.example.fwtool.BatchAuditStringRecord
 import com.example.fwtool.BootImgEngine
 import com.example.fwtool.DebloatAnalyzer
 import com.example.fwtool.DebloatAppItem
@@ -34,6 +38,7 @@ import org.tukaani.xz.XZOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.RandomAccessFile
+import java.io.StringWriter
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.zip.CRC32
@@ -1330,5 +1335,157 @@ class ImgArscDebloatUnitTest {
         assertEquals("res/drawable/card_4.png", candidates[1].fileName)
         assertFalse(candidates.any { it.fileName.endsWith(".9.png") })
         assertFalse(candidates.any { it.fileName.contains("tiny_icon") })
+    }
+
+    // ==================== Filtered JSON Export & Batch Audit Tests ====================
+
+    @Test
+    fun arscFilterAndJsonExport_excludesForeignLocalesAndTechnicalStrings_respectsActiveChips() {
+        // 1. Строгий фильтр полезных строк интерфейса (ZH / EN)
+        assertTrue(ArscTranslatorEngine.isUsefulBatchUiString("系统设置"))
+        assertTrue(ArscTranslatorEngine.isUsefulBatchUiString("Navigation Settings"))
+        assertTrue(ArscTranslatorEngine.isUsefulBatchUiString("Bluetooth Audio"))
+        assertTrue(ArscTranslatorEngine.isUsefulBatchUiString("On/Off"))
+
+        assertFalse(ArscTranslatorEngine.isUsefulBatchUiString("Søgemaskine")) // Датский (диакритика)
+        assertFalse(ArscTranslatorEngine.isUsefulBatchUiString("การตั้งค่า")) // Тайский
+        assertFalse(ArscTranslatorEngine.isUsefulBatchUiString("الإعدادات")) // Арабский
+        assertFalse(ArscTranslatorEngine.isUsefulBatchUiString("सेटिंग्स")) // Хинди
+        assertFalse(ArscTranslatorEngine.isUsefulBatchUiString("설정")) // Корейский
+        assertFalse(ArscTranslatorEngine.isUsefulBatchUiString("設定した")) // Японская кана
+        assertFalse(ArscTranslatorEngine.isUsefulBatchUiString("Настройки")) // Кириллица
+        assertFalse(ArscTranslatorEngine.isUsefulBatchUiString("sans-serif-medium"))
+        assertFalse(ArscTranslatorEngine.isUsefulBatchUiString("com.desay.settings"))
+        assertFalse(ArscTranslatorEngine.isUsefulBatchUiString("WIFI_MODE_AP"))
+        assertFalse(ArscTranslatorEngine.isUsefulBatchUiString("SETTINGS"))
+        assertFalse(ArscTranslatorEngine.isUsefulBatchUiString("btnConfirmOk"))
+        assertFalse(ArscTranslatorEngine.isUsefulBatchUiString("/system/app"))
+        assertFalse(ArscTranslatorEngine.isUsefulBatchUiString("https://example.com"))
+
+        val rawItems = listOf(
+            ArscStringItem(0, "系统设置"),
+            ArscStringItem(1, "Navigation Settings"),
+            ArscStringItem(2, "Søgemaskine"),
+            ArscStringItem(3, "การตั้งค่า"),
+            ArscStringItem(4, "الإعدادات"),
+            ArscStringItem(5, "सेटिंग्स"),
+            ArscStringItem(6, "sans-serif-medium"),
+            ArscStringItem(7, "Настройки", "Настройки")
+        )
+
+        // Фильтр «Только интерфейс» + «Только китайский»
+        val onlyZhFiltered = ArscTranslatorEngine.filterItemsForDisplayAndExport(
+            items = rawItems,
+            onlyUiStrings = true,
+            onlyChinese = true,
+            onlyUntranslated = false
+        )
+        assertEquals(1, onlyZhFiltered.size)
+        assertEquals("系统设置", onlyZhFiltered[0].original)
+
+        val zhJson = ArscTranslatorEngine.exportDictionaryJson(onlyZhFiltered, respectPreFiltered = true)
+        assertTrue(zhJson.contains("系统设置"))
+        assertFalse(zhJson.contains("Navigation Settings"))
+        assertFalse(zhJson.contains("Søgemaskine"))
+        assertFalse(zhJson.contains("การตั้งค่า"))
+        assertFalse(zhJson.contains("الإعدادات"))
+        assertFalse(zhJson.contains("सेटिंग्स"))
+        assertFalse(zhJson.contains("sans-serif-medium"))
+
+        // Фильтр «Только интерфейс» + «Непереведённые» (без ограничения на китайский)
+        val uiUntranslated = ArscTranslatorEngine.filterItemsForDisplayAndExport(
+            items = rawItems,
+            onlyUiStrings = true,
+            onlyChinese = false,
+            onlyUntranslated = true
+        )
+        assertEquals(listOf("系统设置", "Navigation Settings"), uiUntranslated.map { it.original })
+    }
+
+    @Test
+    fun batchAuditEngine_streamingJsonRoundtrip_andInPlaceExt4ImportWithCriticalGuard() {
+        val doc = BatchAuditDocument(
+            format = BatchAuditEngine.FORMAT_V1,
+            imageName = "system.img",
+            apps = listOf(
+                BatchAuditAppRecord(
+                    path = "/system/app/AmapAuto/AmapAuto.apk",
+                    packageName = "com.autonavi.amapauto",
+                    appName = "AutoNavi Map (高德地图)",
+                    sharedUserId = null,
+                    sizeMb = 14.52,
+                    activitiesCount = 4,
+                    preliminaryRisk = "SAFE_TO_DISABLE",
+                    action = "disable",
+                    stringsCount = 1
+                ),
+                BatchAuditAppRecord(
+                    path = "/system/priv-app/SystemUI/SystemUI.apk",
+                    packageName = "com.android.systemui",
+                    appName = "System UI",
+                    sharedUserId = "android.uid.system",
+                    sizeMb = 8.10,
+                    activitiesCount = 1,
+                    preliminaryRisk = "SAFE_TO_DISABLE", // намеренно подменено, но защита CRITICAL должна заблокировать
+                    action = "disable",
+                    stringsCount = 0
+                )
+            ),
+            strings = listOf(
+                BatchAuditStringRecord(
+                    packageName = "com.autonavi.amapauto",
+                    index = 12,
+                    original = "开始导航",
+                    translation = ""
+                )
+            )
+        )
+
+        val sw = StringWriter()
+        val bytesWritten = BatchAuditEngine.writeBatchAuditJson(doc, sw)
+        assertTrue(bytesWritten > 100L)
+        val jsonText = sw.toString()
+        assertTrue(jsonText.contains(BatchAuditEngine.FORMAT_V1))
+        assertTrue(jsonText.contains("\"preliminaryRisk\": \"SAFE_TO_DISABLE\""))
+        assertTrue(jsonText.contains("\"sizeMb\": 14.52"))
+
+        val parsed = BatchAuditEngine.parseBatchAuditJson(jsonText)
+        assertEquals(BatchAuditEngine.FORMAT_V1, parsed.format)
+        assertEquals("system.img", parsed.imageName)
+        assertEquals(2, parsed.apps.size)
+        assertEquals("com.autonavi.amapauto", parsed.apps[0].packageName)
+        assertEquals("disable", parsed.apps[0].action)
+        assertEquals(1, parsed.strings.size)
+        assertEquals(12, parsed.strings[0].index)
+        assertEquals("开始导航", parsed.strings[0].original)
+
+        // Тест пакетного импорта в EXT4: отключение SAFE APK (.apk -> .bak) + блокировка CRITICAL
+        val imgFile = tmpDir.newFile("system_batch.img")
+        val apkPayload = byteArrayOf(0x50, 0x4B, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00) +
+            "BATCH_TEST_APK_DATA".toByteArray(StandardCharsets.US_ASCII)
+        buildSyntheticExt4Image(
+            outFile = imgFile,
+            volumeName = "system",
+            buildPropBytes = "ro.build.id=BATCH\n".toByteArray(StandardCharsets.UTF_8),
+            apkBytes = apkPayload
+        )
+        val sb = Ext4Engine.parseSuperblock(imgFile)
+        val importRes = BatchAuditEngine.applyBatchImportToExt4(
+            context = null,
+            imgFile = imgFile,
+            superblock = sb,
+            doc = parsed,
+            translatedOutDirOverride = tmpDir.newFolder("translated_apks_out")
+        ) { _, _ -> }
+
+        assertEquals(1, importRes.disabledCount)
+        assertEquals(0, importRes.enabledCount)
+        assertEquals(1, importRes.skippedCriticalCount)
+        assertEquals(1, importRes.patches.size)
+        assertEquals("/system/app/AmapAuto/AmapAuto.bak", importRes.patches[0].currentPath)
+        assertTrue(importRes.logLines.any { it.contains("ЗАЩИТА CRITICAL") && it.contains("com.android.systemui") })
+
+        val dirAfter = Ext4Engine.listDirectory(imgFile, sb, "/system/app/AmapAuto")
+        assertTrue(dirAfter.any { it.name == "AmapAuto.bak" && it.isBak })
     }
 }
