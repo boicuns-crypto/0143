@@ -41,6 +41,7 @@ import androidx.compose.material.icons.rounded.DirectionsCar
 import androidx.compose.material.icons.rounded.FileOpen
 import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.LightMode
+import androidx.compose.material.icons.rounded.ManageSearch
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Unarchive
@@ -397,6 +398,18 @@ fun FirmwareToolScreen(
         if (uri != null) viewModel.exportAssistantsReportCopyToUri(uri)
     }
 
+    val openBinarySearchFileLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) viewModel.openBinarySearchExternalFileFromUri(uri)
+    }
+
+    val saveBinarySearchJsonLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) viewModel.exportBinarySearchReportCopyToUri(uri)
+    }
+
     val copyToClipboard: (String) -> Unit = { text ->
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboard.setPrimaryClip(ClipData.newPlainText("Firmware Bin Tool", text))
@@ -454,6 +467,15 @@ fun FirmwareToolScreen(
                         }
                     },
                     actions = {
+                        IconButton(
+                            onClick = { viewModel.openBinarySearch() },
+                            modifier = Modifier.testTag("topbar_binary_search_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ManageSearch,
+                                contentDescription = stringResource(R.string.binary_search_title)
+                            )
+                        }
                         IconButton(
                             onClick = viewModel::toggleTheme,
                             modifier = Modifier.testTag("toggle_theme_button")
@@ -606,7 +628,8 @@ fun FirmwareToolScreen(
                                 onCopyText = copyToClipboard,
                                 onInspectOffset = viewModel::inspectHexAt,
                                 onOpenPartsTab = { viewModel.selectTab(ToolTab.PARTS) },
-                                onOpenImgViewer = viewModel::openWorkspaceImgViewer
+                                onOpenImgViewer = viewModel::openWorkspaceImgViewer,
+                                onOpenBinarySearch = { viewModel.openBinarySearch() }
                             )
                             ToolTab.PARTS -> PartsTab(
                                 state = state,
@@ -651,7 +674,28 @@ fun FirmwareToolScreen(
                                 onSelectCategory = viewModel::selectAssistantsCategory,
                                 onExportJsonToWorkspace = viewModel::exportAssistantsReportToWorkspace,
                                 onSaveJsonCopyToUri = { saveAssistantsJsonLauncher.launch("assistants_report.json") },
-                                onCopyText = copyToClipboard
+                                onCopyText = copyToClipboard,
+                                onOpenBinarySearch = {
+                                    viewModel.openBinarySearch(
+                                        preferredImgFile = state.assistantsAudit.targetImgFile,
+                                        preferredTitle = state.assistantsAudit.targetImgTitle
+                                    )
+                                }
+                            )
+                            ToolTab.BINARY_SEARCH -> BinarySearchScreen(
+                                state = state.binarySearch,
+                                availableTargets = state.availableBinarySearchTargets,
+                                onSelectTarget = viewModel::selectBinarySearchTarget,
+                                onPickExternalFile = { openBinarySearchFileLauncher.launch(arrayOf("*/*")) },
+                                onQueryChange = viewModel::updateBinarySearchQuery,
+                                onApplyPreset = viewModel::applyBinarySearchPreset,
+                                onSelectMode = viewModel::selectBinarySearchMode,
+                                onStartSearch = viewModel::startBinarySearch,
+                                onStopSearch = viewModel::stopBinarySearch,
+                                onExportJsonToWorkspace = viewModel::exportBinarySearchReportToWorkspace,
+                                onSaveJsonCopyToUri = { saveBinarySearchJsonLauncher.launch("binary_search_report.json") },
+                                onCopyText = copyToClipboard,
+                                onNavigateBack = { viewModel.selectTab(ToolTab.OVERVIEW) }
                             )
                             ToolTab.MANIFEST -> ManifestTab(
                                 state = state,
@@ -902,6 +946,12 @@ fun FirmwareToolScreen(
                     onExportJsonToWorkspace = viewModel::exportAssistantsReportToWorkspace,
                     onSaveJsonCopyToUri = { saveAssistantsJsonLauncher.launch("assistants_report.json") },
                     onCopyText = copyToClipboard,
+                    onOpenBinarySearch = {
+                        viewModel.openBinarySearch(
+                            preferredImgFile = state.assistantsAudit.targetImgFile,
+                            preferredTitle = state.assistantsAudit.targetImgTitle
+                        )
+                    },
                     onDismiss = viewModel::closeAssistantsDialog
                 )
             }

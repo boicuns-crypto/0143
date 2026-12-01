@@ -39,6 +39,7 @@ import androidx.compose.material.icons.rounded.DirectionsCar
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.FileOpen
 import androidx.compose.material.icons.rounded.LocalParking
+import androidx.compose.material.icons.rounded.ManageSearch
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RemoveRedEye
 import androidx.compose.material.icons.rounded.Search
@@ -107,6 +108,7 @@ fun AssistantsAuditDialog(
     onExportJsonToWorkspace: () -> Unit,
     onSaveJsonCopyToUri: () -> Unit,
     onCopyText: (String) -> Unit,
+    onOpenBinarySearch: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     BackHandler(enabled = !state.isScanning) { onDismiss() }
@@ -184,7 +186,8 @@ fun AssistantsAuditDialog(
                     onSelectCategory = onSelectCategory,
                     onExportJsonToWorkspace = onExportJsonToWorkspace,
                     onSaveJsonCopyToUri = onSaveJsonCopyToUri,
-                    onCopyText = onCopyText
+                    onCopyText = onCopyText,
+                    onOpenBinarySearch = onOpenBinarySearch
                 )
             }
         }
@@ -203,7 +206,8 @@ fun AssistantsScreen(
     onSelectCategory: (AssistantCategory) -> Unit,
     onExportJsonToWorkspace: () -> Unit,
     onSaveJsonCopyToUri: () -> Unit,
-    onCopyText: (String) -> Unit
+    onCopyText: (String) -> Unit,
+    onOpenBinarySearch: () -> Unit = {}
 ) {
     val context = LocalContext.current
     var sourceFilter by remember { mutableStateOf(AssistantSourceFilter.ALL) }
@@ -374,6 +378,27 @@ fun AssistantsScreen(
                                 )
                             }
                         }
+                    }
+
+                    OutlinedButton(
+                        onClick = onOpenBinarySearch,
+                        enabled = !state.isScanning,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("assistants_open_binary_search_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ManageSearch,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = stringResource(R.string.binary_search_title),
+                            fontSize = 12.5.sp
+                        )
                     }
 
                     if (summary != null) {

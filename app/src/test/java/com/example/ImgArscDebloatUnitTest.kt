@@ -14,6 +14,10 @@ import com.example.fwtool.BatchAuditAppRecord
 import com.example.fwtool.BatchAuditDocument
 import com.example.fwtool.BatchAuditEngine
 import com.example.fwtool.BatchAuditStringRecord
+import com.example.fwtool.BinarySearchEncoding
+import com.example.fwtool.BinarySearchEngine
+import com.example.fwtool.BinarySearchMode
+import com.example.fwtool.BinarySearchTargetDescriptor
 import com.example.fwtool.BootImgEngine
 import com.example.fwtool.ClimateAppFinderEngine
 import com.example.fwtool.ClimateMatchConfidence
@@ -34,6 +38,7 @@ import com.example.fwtool.PayloadRepackEngine
 import com.example.fwtool.SafeDisableEngine
 import com.example.fwtool.ZipSectionEntry
 import com.example.fwtool.ZipSectionReader
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -2347,5 +2352,186 @@ class ImgArscDebloatUnitTest {
         }
         System.arraycopy(dataBytes, 0, dex, stringDataStart, dataBytes.size)
         return dex
+    }
+
+    // ==================== BinarySearchEngine Tests ====================
+
+    @Test
+    fun binarySearch_rawScan_matchesUtf8AndUtf16LeCaseInsensitiveAcross4MbOverlapBoundary() = runBlocking {
+        // Файл > 4 МБ (4_194_304 + 4096 байт), чтобы реально проверить стык чанков и overlap 256 байт
+        val fileSize = BinarySearchEngine.CHUNK_SIZE_BYTES + 4096
+        val bigFile = tmpDir.newFile("firmware_4mb_overlap.bin")
+        val data = ByteArray(fileSize)
+
+        // 1) UTF-8 строка в смешанном регистре прямо на границе 4 МБ (4_194_304 - 10)
+        val boundaryOffset = BinarySearchEngine.CHUNK_SIZE_BYTES - 10
+        val utf8BoundaryBytes = "air Conditioning Control".toByteArray(StandardCharsets.UTF_8)
+        System.arraycopy(utf8BoundaryBytes, 0, data, boundaryOffset, utf8BoundaryBytes.size)
+
+        // 2) UTF-16LE строка "Front Assist" + контекст вокруг 0x001000
+        val utf16AsciiOffset = 0x1000
+        val utf16AsciiWithContext = "ADAS: front assist Enabled".toByteArray(StandardCharsets.UTF_16LE)
+        System.arraycopy(utf16AsciiWithContext, 0, data, utf16AsciiOffset, utf16AsciiWithContext.size)
+
+        // 3) UTF-16LE CJK строка "疲劳驾驶" и UTF-8 "空调控制"
+        val utf16CjkOffset = 0x2200
+        val utf16CjkBytes = "提示:疲劳驾驶提醒".toByteArray(StandardCharsets.UTF_16LE)
+        System.arraycopy(utf16CjkBytes, 0, data, utf16CjkOffset, utf16CjkBytes.size)
+
+        val utf8CjkOffset = BinarySearchEngine.CHUNK_SIZE_BYTES + 1200
+        val utf8CjkBytes = "module=空调控制_panel".toByteArray(StandardCharsets.UTF_8)
+        System.arraycopy(utf8CjkBytes, 0, data, utf8CjkOffset, utf8CjkBytes.size)
+
+        bigFile.writeBytes(data)
+
+        var lastFraction: Float? = null
+        val summary = BinarySearchEngine.search(
+            context = null,
+            targets = listOf(BinarySearchTargetDescriptor(bigFile, "firmware_4mb_overlap.bin")),
+            rawQueryInput = "AIR CONDITIONING CONTROL, Front Assist, 疲劳驾驶, 空调控制",
+            mode = BinarySearchMode.RAW
+        ) { frac, _, _, _, _ ->
+            lastFraction = frac
+        }
+
+        assertEquals(1, summary.scannedFilesCount)
+        assertEquals(fileSize.toLong(), summary.scannedBytes)
+        assertEquals(1.0f, lastFraction ?: 0f, 0.01f)
+        assertEquals(4, summary.totalMatches)
+        assertFalse(summary.truncatedByLimit)
+
+        val hitBoundary = summary.hits.firstOrNull { it.offsetBytes == boundaryOffset.toLong() }
+        assertNotNull(hitBoundary)
+        assertEquals(BinarySearchEncoding.UTF_8, hitBoundary!!.encoding)
+        assertEquals("AIR CONDITIONING CONTROL", hitBoundary.matchedQuery)
+        assertEquals("0x%08X".format(java.util.Locale.US, boundaryOffset.toLong()), hitBoundary.offsetHex)
+        assertTrue(hitBoundary.contextSnippet.contains("air Conditioning Control"))
+
+        val hitUtf16Ascii = summary.hits.firstOrNull {
+            it.matchedQuery == "Front Assist" && it.encoding == BinarySearchEncoding.UTF_16LE
+        }
+        assertNotNull(hitUtf16Ascii)
+        assertTrue(hitUtf16Ascii!!.contextSnippet.contains("front assist"))
+
+        val hitUtf16Cjk = summary.hits.firstOrNull {
+            it.matchedQuery == "疲劳驾驶" && it.encoding == BinarySearchEncoding.UTF_16LE
+        }
+        assertNotNull(hitUtf16Cjk)
+        assertTrue(hitUtf16Cjk!!.contextSnippet.contains("疲劳驾驶"))
+
+        val hitUtf8Cjk = summary.hits.firstOrNull {
+            it.matchedQuery == "空调控制" && it.encoding == BinarySearchEncoding.UTF_8
+        }
+        assertNotNull(hitUtf8Cjk)
+        assertTrue(hitUtf8Cjk!!.contextSnippet.contains("空调控制"))
+
+        val reportJson = BinarySearchEngine.serializeReportJson(summary)
+        assertTrue(reportJson.contains("\"schemaVersion\": 1"))
+        assertTrue(reportJson.contains("\"offsetHex\": \"${hitBoundary.offsetHex}\""))
+        assertTrue(reportJson.contains("\"encoding\": \"UTF-16LE\""))
+        assertTrue(reportJson.contains("\"matchedQuery\": \"疲劳驾驶\""))
+    }
+
+    @Test
+    fun binarySearch_deepScan_inspectsDesaZipApkAssetsAndExt4EntriesAndEnforcesLimit() = runBlocking {
+        // 1. Синтетический .bin с ZIP-секцией desa_part_1.zip -> CarCluster.apk -> assets/scene.kzb & res/xml/hvac.xml
+        val apkBytes = ByteArrayOutputStream().use { baos ->
+            ZipOutputStream(baos).use { zos ->
+                zos.putNextEntry(ZipEntry("AndroidManifest.xml"))
+                zos.write("""<manifest package="com.ebo.cluster"/>""".toByteArray(StandardCharsets.UTF_8))
+                zos.closeEntry()
+
+                zos.putNextEntry(ZipEntry("assets/scene.kzb"))
+                zos.write(
+                    ("KZB\u0000" + "\u0000").toByteArray(StandardCharsets.US_ASCII) +
+                        "UI_STR:Fatigue Reminder".toByteArray(StandardCharsets.UTF_16LE)
+                )
+                zos.closeEntry()
+
+                zos.putNextEntry(ZipEntry("res/xml/hvac_cfg.xml"))
+                zos.write("<hvac name=\"空调控制\"/>".toByteArray(StandardCharsets.UTF_8))
+                zos.closeEntry()
+            }
+            baos.toByteArray()
+        }
+
+        val desaPartZipBytes = ByteArrayOutputStream().use { baos ->
+            ZipOutputStream(baos).use { zos ->
+                zos.putNextEntry(ZipEntry("priv-app/CarCluster/CarCluster.apk"))
+                zos.write(apkBytes)
+                zos.closeEntry()
+            }
+            baos.toByteArray()
+        }
+
+        val binFile = tmpDir.newFile("firmware_deep.bin")
+        val padding = ByteArray(128)
+        binFile.writeBytes(padding + desaPartZipBytes)
+
+        val parts = listOf(
+            ManifestPart(
+                name = "desa_part_1.zip",
+                offset = padding.size.toLong(),
+                size = desaPartZipBytes.size.toLong(),
+                padByte = 0,
+                isZipSection = true,
+                isExtracted = false,
+                extractedSize = null,
+                isModified = false
+            )
+        )
+
+        // 2. Синтетический EXT4-образ с тем же CarCluster.apk внутри /system/app/AmapAuto/AmapAuto.apk
+        val imgFile = tmpDir.newFile("system_deep_search.img")
+        assertTrue(apkBytes.size <= 4096)
+        buildSyntheticExt4Image(
+            outFile = imgFile,
+            volumeName = "system",
+            buildPropBytes = "ro.adas.feature=前部辅助\n".toByteArray(StandardCharsets.UTF_8),
+            apkBytes = apkBytes
+        )
+
+        val summary = BinarySearchEngine.search(
+            context = null,
+            targets = listOf(
+                BinarySearchTargetDescriptor(binFile, "firmware_deep.bin", parts),
+                BinarySearchTargetDescriptor(imgFile, "system_deep_search.img")
+            ),
+            rawQueryInput = "Fatigue Reminder, 空调控制, 前部辅助",
+            mode = BinarySearchMode.DEEP
+        ) { _, _, _, _, _ -> }
+
+        assertTrue(summary.scannedFilesCount >= 4)
+        assertTrue(summary.hits.any {
+            it.filePath == "firmware_deep.bin -> desa_part_1.zip -> priv-app/CarCluster/CarCluster.apk -> assets/scene.kzb" &&
+                it.encoding == BinarySearchEncoding.UTF_16LE &&
+                it.matchedQuery == "Fatigue Reminder"
+        })
+        assertTrue(summary.hits.any {
+            it.filePath == "firmware_deep.bin -> desa_part_1.zip -> priv-app/CarCluster/CarCluster.apk -> res/xml/hvac_cfg.xml" &&
+                it.encoding == BinarySearchEncoding.UTF_8 &&
+                it.matchedQuery == "空调控制"
+        })
+        assertTrue(summary.hits.any {
+            it.filePath == "system_deep_search.img -> /system/app/AmapAuto/AmapAuto.apk -> assets/scene.kzb" &&
+                it.matchedQuery == "Fatigue Reminder"
+        })
+        assertTrue(summary.hits.any {
+            it.filePath == "system_deep_search.img -> /system/build.prop" &&
+                it.matchedQuery == "前部辅助"
+        })
+
+        // Проверка ограничения выдачи maxResults
+        val cappedFile = tmpDir.newFile("many_hits.bin")
+        cappedFile.writeText("Front Assist ".repeat(30), StandardCharsets.UTF_8)
+        val cappedSummary = BinarySearchEngine.search(
+            context = null,
+            targets = listOf(BinarySearchTargetDescriptor(cappedFile, "many_hits.bin")),
+            rawQueryInput = "Front Assist",
+            mode = BinarySearchMode.RAW,
+            maxResults = 5
+        ) { _, _, _, _, _ -> }
+        assertEquals(5, cappedSummary.totalMatches)
+        assertTrue(cappedSummary.truncatedByLimit)
     }
 }

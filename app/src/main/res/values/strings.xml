@@ -165,6 +165,8 @@
     <string name="assistants_screen_title">Ассистенты и CAN/MCU</string>
     <string name="assistants_run_scan">Запустить проверку прошивки</string>
     <string name="assistants_export_json">Экспорт JSON</string>
+    <string name="binary_search_title">Бинарный поиск по прошивке</string>
+    <string name="binary_search_start">Найти</string>
     <string name="img_boot_export_kernel">Экспорт kernel</string>
     <string name="img_boot_export_ramdisk">Экспорт ramdisk</string>
     <string name="img_boot_view_ramdisk">Просмотр ramdisk</string>

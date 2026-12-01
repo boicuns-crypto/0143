@@ -21,6 +21,9 @@ import com.example.fwtool.ArscTranslatorEngine
 import com.example.fwtool.AssistantCategory
 import com.example.fwtool.AssistantsAuditEngine
 import com.example.fwtool.BatchAuditEngine
+import com.example.fwtool.BinarySearchEngine
+import com.example.fwtool.BinarySearchMode
+import com.example.fwtool.BinarySearchTargetDescriptor
 import com.example.fwtool.BootImgEngine
 import com.example.fwtool.ClimateAppFinderEngine
 import com.example.fwtool.DebloatAnalyzer
@@ -75,6 +78,7 @@ enum class ToolTab {
     OVERVIEW,
     PARTS,
     ASSISTANTS,
+    BINARY_SEARCH,
     MANIFEST,
     LOG
 }
@@ -239,6 +243,8 @@ data class FirmwareUiState(
     val assistantsAudit: AssistantsAuditState = AssistantsAuditState(),
     val assistantsDialogOpen: Boolean = false,
     val availableExt4Images: List<File> = emptyList(),
+    val binarySearch: BinarySearchState = BinarySearchState(),
+    val availableBinarySearchTargets: List<BinarySearchTargetOption> = emptyList(),
     val apkEditor: ApkEditorState? = null,
     val safeDisableDialog: SafeDisableDialogState? = null,
     val disabledAppsJournal: DisabledAppsJournalState = DisabledAppsJournalState(),
@@ -262,6 +268,7 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
         getApplication<Application>().getSharedPreferences("arsc_translate_prefs", Context.MODE_PRIVATE)
     }
     private var arscTranslateJob: Job? = null
+    private var binarySearchJob: Job? = null
     private val arscCancelRequested = AtomicBoolean(false)
     private var pendingArscExportItems: List<ArscStringItem>? = null
     private val ext4PatchesByFile = LinkedHashMap<String, List<Ext4PatchRecord>>()
@@ -350,6 +357,8 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(selectedTab = tab) }
         if (tab == ToolTab.ASSISTANTS) {
             refreshAvailableExt4Images()
+        } else if (tab == ToolTab.BINARY_SEARCH) {
+            refreshBinarySearchTargets()
         }
     }
 
@@ -5194,6 +5203,410 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
             }
             res.onSuccess {
                 showMessage("Отчёт assistants_report.json экспортирован")
+            }.onFailure { err ->
+                showMessage("Ошибка экспорта JSON: ${err.message}")
+            }
+        }
+    }
+
+    // ==================== Бинарный поиск по прошивке ====================
+
+    fun openBinarySearch(preferredImgFile: File? = null, preferredTitle: String? = null) {
+        _uiState.update {
+            it.copy(
+                assistantsDialogOpen = false,
+                selectedTab = ToolTab.BINARY_SEARCH
+            )
+        }
+        refreshBinarySearchTargets(preferredImgFile = preferredImgFile, preferredTitle = preferredTitle)
+    }
+
+    fun refreshBinarySearchTargets(preferredImgFile: File? = null, preferredTitle: String? = null) {
+        val app = getApplication<Application>()
+        viewModelScope.launch {
+            val options = withContext(Dispatchers.IO) {
+                val list = mutableListOf<BinarySearchTargetOption>()
+                val origBin = FirmwareEngine.originalBinaryFile(app)
+                val analysis = _uiState.value.analysis
+                if (origBin.exists() && origBin.isFile && origBin.length() > 0L) {
+                    val label = analysis?.fileName?.takeIf { it.isNotBlank() } ?: "original.bin"
+                    list.add(
+                        BinarySearchTargetOption(
+                            key = "orig_bin",
+                            label = label,
+                            files = listOf(origBin),
+                            isCurrentBin = true
+                        )
+                    )
+                }
+
+                // Все доступные EXT4/IMG образы из workspace/img
+                workspaceImgDir(app).listFiles()
+                    ?.filter { it.isFile && it.length() > 0L }
+                    ?.sortedByDescending { it.lastModified() }
+                    ?.forEach { img ->
+                        if (list.none { it.files.any { f -> f.absolutePath == img.absolutePath } }) {
+                            list.add(
+                                BinarySearchTargetOption(
+                                    key = "img_${img.name.hashCode()}",
+                                    label = img.name,
+                                    files = listOf(img),
+                                    isCurrentBin = false
+                                )
+                            )
+                        }
+                    }
+
+                // Распакованные файлы (workspace/parts/)
+                val unpackedParts = File(FirmwareEngine.workDir(app), "parts").listFiles()
+                    ?.filter { it.isFile && it.length() > 0L }
+                    ?.sortedBy { it.name.lowercase(Locale.US) }
+                    .orEmpty()
+                if (unpackedParts.isNotEmpty()) {
+                    list.add(
+                        BinarySearchTargetOption(
+                            key = "unpacked_parts",
+                            label = "Распакованные секции (${unpackedParts.size})",
+                            files = unpackedParts,
+                            isCurrentBin = false
+                        )
+                    )
+                }
+                list
+            }
+
+            val reportFile = BinarySearchEngine.reportFile(app).takeIf { it.exists() }
+            _uiState.update { state ->
+                val cur = state.binarySearch
+                val preferredOption = when {
+                    preferredImgFile != null -> options.firstOrNull { opt ->
+                        opt.files.any { it.absolutePath == preferredImgFile.absolutePath }
+                    } ?: BinarySearchTargetOption(
+                        key = "preferred_${preferredImgFile.name.hashCode()}",
+                        label = preferredTitle?.ifBlank { preferredImgFile.name } ?: preferredImgFile.name,
+                        files = listOf(preferredImgFile),
+                        isCurrentBin = false
+                    )
+                    cur.selectedTargetFiles.isEmpty() -> options.firstOrNull()
+                    else -> options.firstOrNull { it.key == cur.selectedTargetKey }
+                }
+
+                val mergedOptions = if (preferredOption != null && options.none { it.key == preferredOption.key }) {
+                    listOf(preferredOption) + options
+                } else {
+                    options
+                }
+
+                val nextState = if (preferredOption != null && (preferredImgFile != null || cur.selectedTargetFiles.isEmpty())) {
+                    cur.copy(
+                        selectedTargetKey = preferredOption.key,
+                        selectedTargetLabel = preferredOption.label,
+                        selectedTargetFiles = preferredOption.files,
+                        selectedIsCurrentBin = preferredOption.isCurrentBin,
+                        savedReportFile = cur.savedReportFile ?: reportFile
+                    )
+                } else {
+                    cur.copy(savedReportFile = cur.savedReportFile ?: reportFile)
+                }
+
+                state.copy(
+                    availableBinarySearchTargets = mergedOptions,
+                    binarySearch = nextState
+                )
+            }
+        }
+    }
+
+    fun selectBinarySearchTarget(option: BinarySearchTargetOption) {
+        if (_uiState.value.binarySearch.isSearching) return
+        _uiState.update { state ->
+            state.copy(
+                binarySearch = state.binarySearch.copy(
+                    selectedTargetKey = option.key,
+                    selectedTargetLabel = option.label,
+                    selectedTargetFiles = option.files,
+                    selectedIsCurrentBin = option.isCurrentBin,
+                    error = null
+                )
+            )
+        }
+    }
+
+    fun openBinarySearchExternalFileFromUri(uri: Uri) {
+        if (_uiState.value.binarySearch.isSearching) return
+        val app = getApplication<Application>()
+        _uiState.update { state ->
+            state.copy(
+                binarySearch = state.binarySearch.copy(
+                    isSearching = true,
+                    progress = null,
+                    currentFileLabel = "Чтение выбранного файла в кэш…",
+                    error = null
+                )
+            )
+        }
+        viewModelScope.launch {
+            val copyResult = withContext(Dispatchers.IO) {
+                runCatching {
+                    val displayName = FirmwareEngine.resolveDisplayName(app, uri)
+                    val safeName = displayName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                        .ifBlank { "search_target.bin" }
+                    val dir = File(FirmwareEngine.workDir(app), "search_inputs").apply { mkdirs() }
+                    val destFile = File(dir, safeName)
+                    if (destFile.exists()) destFile.delete()
+
+                    val buf = ByteArray(FirmwareEngine.STREAM_BUFFER_SIZE)
+                    val totalSize = runCatching {
+                        app.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
+                    }.getOrDefault(-1L)
+
+                    var copied = 0L
+                    app.contentResolver.openInputStream(uri)?.use { input ->
+                        destFile.outputStream().use { out ->
+                            while (true) {
+                                val r = input.read(buf)
+                                if (r <= 0) break
+                                out.write(buf, 0, r)
+                                copied += r.toLong()
+                                if (totalSize > 0L) {
+                                    _uiState.update { st ->
+                                        st.copy(
+                                            binarySearch = st.binarySearch.copy(
+                                                progress = (copied.toFloat() / totalSize.toFloat()).coerceIn(0f, 1f),
+                                                readBytes = copied,
+                                                totalBytes = totalSize,
+                                                currentFileLabel = "Копирование $displayName…"
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } ?: error("Не удалось открыть выбранный файл")
+
+                    BinarySearchTargetOption(
+                        key = "external_${destFile.name.hashCode()}",
+                        label = displayName,
+                        files = listOf(destFile),
+                        isCurrentBin = false
+                    )
+                }
+            }
+
+            copyResult.onSuccess { opt ->
+                _uiState.update { state ->
+                    val updatedList = (listOf(opt) + state.availableBinarySearchTargets.filter { it.key != opt.key })
+                    state.copy(
+                        availableBinarySearchTargets = updatedList,
+                        binarySearch = state.binarySearch.copy(
+                            selectedTargetKey = opt.key,
+                            selectedTargetLabel = opt.label,
+                            selectedTargetFiles = opt.files,
+                            selectedIsCurrentBin = false,
+                            isSearching = false,
+                            progress = null,
+                            readBytes = 0L,
+                            totalBytes = 0L,
+                            currentFileLabel = "",
+                            error = null
+                        ),
+                        snackbarMessage = "Файл ${opt.label} выбран для бинарного поиска"
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update { state ->
+                    state.copy(
+                        binarySearch = state.binarySearch.copy(
+                            isSearching = false,
+                            progress = null,
+                            error = err.message ?: "Ошибка чтения файла"
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun updateBinarySearchQuery(query: String) {
+        _uiState.update { state ->
+            state.copy(binarySearch = state.binarySearch.copy(queryInput = query, error = null))
+        }
+    }
+
+    fun applyBinarySearchPreset(preset: String) {
+        val current = _uiState.value.binarySearch.queryInput.trim()
+        val parts = BinarySearchEngine.parseQueries(current)
+        val next = when {
+            parts.isEmpty() -> preset
+            parts.any { it.equals(preset, ignoreCase = true) } -> {
+                parts.filterNot { it.equals(preset, ignoreCase = true) }.joinToString(", ")
+            }
+            else -> "$current, $preset"
+        }
+        updateBinarySearchQuery(next)
+    }
+
+    fun selectBinarySearchMode(mode: BinarySearchMode) {
+        if (_uiState.value.binarySearch.isSearching) return
+        _uiState.update { state ->
+            state.copy(binarySearch = state.binarySearch.copy(mode = mode, error = null))
+        }
+    }
+
+    fun startBinarySearch() {
+        val bs = _uiState.value.binarySearch
+        if (bs.isSearching) return
+        val targets = bs.selectedTargetFiles
+        if (targets.isEmpty()) {
+            _uiState.update {
+                it.copy(binarySearch = bs.copy(error = "Выберите файл (.bin / .img) для сканирования."))
+            }
+            return
+        }
+        if (BinarySearchEngine.parseQueries(bs.queryInput).isEmpty()) {
+            _uiState.update {
+                it.copy(binarySearch = bs.copy(error = "Введите хотя бы одну фразу для поиска."))
+            }
+            return
+        }
+
+        val app = getApplication<Application>()
+        val descriptors = targets.map { file ->
+            BinarySearchTargetDescriptor(
+                file = file,
+                displayTitle = if (bs.selectedIsCurrentBin) bs.selectedTargetLabel.ifBlank { file.name } else file.name,
+                parts = if (bs.selectedIsCurrentBin) _uiState.value.parts else emptyList()
+            )
+        }
+
+        _uiState.update { state ->
+            state.copy(
+                binarySearch = state.binarySearch.copy(
+                    isSearching = true,
+                    progress = 0f,
+                    readBytes = 0L,
+                    totalBytes = targets.sumOf { it.length() }.coerceAtLeast(1L),
+                    currentFileLabel = bs.selectedTargetLabel,
+                    matchesSoFar = 0,
+                    error = null
+                )
+            )
+        }
+
+        binarySearchJob?.cancel()
+        binarySearchJob = viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    BinarySearchEngine.search(
+                        context = app,
+                        targets = descriptors,
+                        rawQueryInput = bs.queryInput,
+                        mode = bs.mode
+                    ) { frac, readBytes, totalBytes, currentFile, matchesCount ->
+                        _uiState.update { st ->
+                            st.copy(
+                                binarySearch = st.binarySearch.copy(
+                                    progress = frac,
+                                    readBytes = readBytes,
+                                    totalBytes = totalBytes,
+                                    currentFileLabel = currentFile,
+                                    matchesSoFar = matchesCount
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+
+            res.onSuccess { summary ->
+                val logSummary = buildString {
+                    appendLine("[OK] Бинарный поиск (${summary.mode.label}): ${summary.targetTitle}")
+                    appendLine("Запросы: ${summary.queries.joinToString(", ")}")
+                    appendLine("Найдено: ${summary.totalMatches}, файлов: ${summary.scannedFilesCount}, время: ${summary.durationMs} мс")
+                }.trim()
+                _uiState.update { state ->
+                    state.copy(
+                        binarySearch = state.binarySearch.copy(
+                            isSearching = false,
+                            progress = null,
+                            currentFileLabel = "",
+                            matchesSoFar = summary.totalMatches,
+                            summary = summary,
+                            error = null
+                        ),
+                        logText = logSummary,
+                        snackbarMessage = "Поиск завершён: найдено ${summary.totalMatches} совпадений"
+                    )
+                }
+            }.onFailure { err ->
+                if (err is kotlinx.coroutines.CancellationException) {
+                    _uiState.update { state ->
+                        state.copy(
+                            binarySearch = state.binarySearch.copy(
+                                isSearching = false,
+                                progress = null,
+                                currentFileLabel = ""
+                            ),
+                            snackbarMessage = "Бинарный поиск остановлен"
+                        )
+                    }
+                } else {
+                    val msg = "Ошибка бинарного поиска: ${err.message}"
+                    _uiState.update { state ->
+                        state.copy(
+                            binarySearch = state.binarySearch.copy(
+                                isSearching = false,
+                                progress = null,
+                                currentFileLabel = "",
+                                error = msg
+                            ),
+                            snackbarMessage = msg
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun stopBinarySearch() {
+        binarySearchJob?.cancel()
+        binarySearchJob = null
+    }
+
+    fun exportBinarySearchReportToWorkspace() {
+        val summary = _uiState.value.binarySearch.summary ?: return
+        val app = getApplication<Application>()
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching { BinarySearchEngine.saveReportToWorkspace(app, summary) }
+            }
+            res.onSuccess { file ->
+                _uiState.update { state ->
+                    state.copy(
+                        binarySearch = state.binarySearch.copy(savedReportFile = file),
+                        snackbarMessage = "Сохранено: workspace/${file.name} (${file.length() / 1024} КБ)"
+                    )
+                }
+            }.onFailure { err ->
+                showMessage("Ошибка сохранения JSON: ${err.message}")
+            }
+        }
+    }
+
+    fun exportBinarySearchReportCopyToUri(uri: Uri) {
+        val summary = _uiState.value.binarySearch.summary ?: return
+        val app = getApplication<Application>()
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val json = BinarySearchEngine.serializeReportJson(summary)
+                    app.contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(json.toByteArray(StandardCharsets.UTF_8))
+                    } ?: error("Не удалось открыть файл для записи")
+                }
+            }
+            res.onSuccess {
+                showMessage("Отчёт binary_search_report.json экспортирован")
             }.onFailure { err ->
                 showMessage("Ошибка экспорта JSON: ${err.message}")
             }

@@ -21,6 +21,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.FileOpen
+import androidx.compose.material.icons.rounded.ManageSearch
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Search
@@ -32,6 +33,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -63,12 +65,14 @@ fun OverviewTab(
     onInspectOffset: (Long, String) -> Unit,
     onOpenPartsTab: () -> Unit = {},
     onOpenImgViewer: () -> Unit = {},
+    onOpenBinarySearch: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val analysis = state.analysis
     if (analysis == null) {
         EmptyWorkspaceCard(
             onOpenClick = onOpenClick,
+            onOpenBinarySearch = onOpenBinarySearch,
             isBusy = state.isBusy,
             modifier = modifier
         )
@@ -87,7 +91,8 @@ fun OverviewTab(
             onCopyText = onCopyText,
             onInspectOffset = onInspectOffset,
             onOpenPartsTab = onOpenPartsTab,
-            onOpenImgViewer = onOpenImgViewer
+            onOpenImgViewer = onOpenImgViewer,
+            onOpenBinarySearch = onOpenBinarySearch
         )
 
         HexDumpCard(
@@ -118,6 +123,7 @@ fun OverviewTab(
 @Composable
 private fun EmptyWorkspaceCard(
     onOpenClick: () -> Unit,
+    onOpenBinarySearch: () -> Unit,
     isBusy: Boolean,
     modifier: Modifier = Modifier
 ) {
@@ -222,6 +228,23 @@ private fun EmptyWorkspaceCard(
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(stringResource(R.string.empty_open_cta))
                 }
+
+                OutlinedButton(
+                    onClick = onOpenBinarySearch,
+                    enabled = !isBusy,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("overview_binary_search_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ManageSearch,
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(stringResource(R.string.binary_search_title))
+                }
             }
         }
     }
@@ -254,7 +277,8 @@ private fun FileTelemetryCard(
     onCopyText: (String) -> Unit,
     onInspectOffset: (Long, String) -> Unit,
     onOpenPartsTab: () -> Unit,
-    onOpenImgViewer: () -> Unit
+    onOpenImgViewer: () -> Unit,
+    onOpenBinarySearch: () -> Unit
 ) {
     Card(
         modifier = Modifier
@@ -456,6 +480,22 @@ private fun FileTelemetryCard(
                         modifier = Modifier.size(18.dp)
                     )
                 }
+            }
+
+            OutlinedButton(
+                onClick = onOpenBinarySearch,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("overview_binary_search_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.ManageSearch,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(stringResource(R.string.binary_search_title))
             }
         }
     }

@@ -6,6 +6,8 @@ import com.example.fwtool.ArscTranslateSettings
 import com.example.fwtool.AssistantCategory
 import com.example.fwtool.AssistantsAuditSummary
 import com.example.fwtool.BatchImportResult
+import com.example.fwtool.BinarySearchMode
+import com.example.fwtool.BinarySearchSummary
 import com.example.fwtool.BootImgHeaderInfo
 import com.example.fwtool.ClimateScanSummary
 import com.example.fwtool.DebloatAppItem
@@ -153,6 +155,31 @@ data class AssistantsAuditState(
     val matchesSoFar: Int = 0,
     val selectedCategory: AssistantCategory = AssistantCategory.ACC,
     val summary: AssistantsAuditSummary? = null,
+    val savedReportFile: File? = null,
+    val error: String? = null
+)
+
+data class BinarySearchTargetOption(
+    val key: String,
+    val label: String,
+    val files: List<File>,
+    val isCurrentBin: Boolean = false
+)
+
+data class BinarySearchState(
+    val selectedTargetKey: String = "",
+    val selectedTargetLabel: String = "",
+    val selectedTargetFiles: List<File> = emptyList(),
+    val selectedIsCurrentBin: Boolean = false,
+    val queryInput: String = "",
+    val mode: BinarySearchMode = BinarySearchMode.RAW,
+    val isSearching: Boolean = false,
+    val progress: Float? = null,
+    val readBytes: Long = 0L,
+    val totalBytes: Long = 0L,
+    val currentFileLabel: String = "",
+    val matchesSoFar: Int = 0,
+    val summary: BinarySearchSummary? = null,
     val savedReportFile: File? = null,
     val error: String? = null
 )
