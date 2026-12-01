@@ -744,7 +744,7 @@ fun FirmwareToolScreen(
             }
         }
 
-        if (state.debloater == null && state.apkEditor == null) {
+        if (state.debloater == null && state.climateFinder == null && state.apkEditor == null) {
             state.imgViewer?.let { imgViewerState ->
                 ImgViewerDialog(
                     state = imgViewerState,
@@ -752,6 +752,7 @@ fun FirmwareToolScreen(
                     onNavigateExt4Up = viewModel::navigateExt4Up,
                     onToggleFindAllApks = viewModel::toggleExt4FindAllApks,
                     onOpenDebloater = viewModel::openDebloaterFromExt4,
+                    onOpenClimateFinder = viewModel::openClimateFinderFromExt4,
                     onBatchExportAudit = {
                         exportBatchAuditLauncher.launch("firmware_batch_audit.json")
                     },
@@ -811,6 +812,20 @@ fun FirmwareToolScreen(
                     onExportManualGuideTxt = { exportDebloatManualLauncher.launch("debloat_manual_list.txt") },
                     onExportRemovalPathsTxt = { exportDebloatPathsLauncher.launch("debloat_system_img_paths.txt") },
                     onDismiss = viewModel::closeDebloater
+                )
+            }
+
+            state.climateFinder?.let { climateState ->
+                ClimateFinderDialog(
+                    state = climateState,
+                    onRetryScan = viewModel::openClimateFinderFromExt4,
+                    onOpenInApkEditor = viewModel::openApkFromExt4Entry,
+                    onExportApk = { entry ->
+                        pendingExportExt4Entry = entry
+                        exportExt4EntryLauncher.launch(entry.name.ifBlank { "climate_candidate.apk" })
+                    },
+                    onCopyReport = copyToClipboard,
+                    onDismiss = viewModel::closeClimateFinder
                 )
             }
         }

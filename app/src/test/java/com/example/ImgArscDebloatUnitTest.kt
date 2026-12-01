@@ -11,6 +11,8 @@ import com.example.fwtool.BatchAuditDocument
 import com.example.fwtool.BatchAuditEngine
 import com.example.fwtool.BatchAuditStringRecord
 import com.example.fwtool.BootImgEngine
+import com.example.fwtool.ClimateAppFinderEngine
+import com.example.fwtool.ClimateMatchConfidence
 import com.example.fwtool.DebloatAnalyzer
 import com.example.fwtool.DebloatAppItem
 import com.example.fwtool.DebloatRisk
@@ -1693,5 +1695,122 @@ class ImgArscDebloatUnitTest {
         assertEquals("Радио (CN)", parsed.entries[2].original)
         assertEquals("res/drawable/ic.png", parsed.entries[3].original)
         assertTrue(out.takeLast(pkgTail.size).toByteArray().contentEquals(pkgTail))
+    }
+
+    @Test
+    fun climateFinder_detectsEmbeddedHvacInSystemUiAndIgnoresWeatherApp() {
+        // 1. Кастомный SystemUI со встроенным климатом (разметка + ARSC + маркеры в classes.dex)
+        val systemUiApk = tmpDir.newFile("EBOSystemui.apk")
+        val sysUiArsc = buildSyntheticArsc(
+            strings = listOf("空调", "前除霜", "内循环", "座椅加热", "A/C", "音量"),
+            isUtf8 = true,
+            includeStyleOnFirst = false,
+            tailBytes = ByteArray(0)
+        )
+        ZipOutputStream(systemUiApk.outputStream()).use { zos ->
+            zos.putNextEntry(ZipEntry("AndroidManifest.xml"))
+            zos.write("""<manifest package="com.android.systemui" android:label="SystemUI"/>""".toByteArray(StandardCharsets.UTF_8))
+            zos.closeEntry()
+
+            zos.putNextEntry(ZipEntry("res/layout/hvac_panel.xml"))
+            zos.write("<LinearLayout/>".toByteArray(StandardCharsets.UTF_8))
+            zos.closeEntry()
+
+            zos.putNextEntry(ZipEntry("res/drawable-xhdpi/ic_ac_defrost.png"))
+            zos.write(byteArrayOf(1, 2, 3, 4))
+            zos.closeEntry()
+
+            zos.putNextEntry(ZipEntry("classes.dex"))
+            zos.write("dex\n035\u0000CarHvacManager\u0000HVAC_TEMPERATURE_SET\u0000".toByteArray(StandardCharsets.US_ASCII))
+            zos.closeEntry()
+
+            zos.putNextEntry(ZipEntry("resources.arsc"))
+            zos.write(sysUiArsc)
+            zos.closeEntry()
+        }
+
+        val sysUiEntry = Ext4Entry(
+            inodeNumber = 100L,
+            name = "EBOSystemui.apk",
+            fullPath = "/system/priv-app/EBOSystemui/EBOSystemui.apk",
+            parentDirPath = "/system/priv-app/EBOSystemui",
+            size = systemUiApk.length(),
+            mode = 0x81A4,
+            isDir = false,
+            isSymlink = false
+        )
+        val sysUiResult = ClimateAppFinderEngine.analyzeExtractedApkFile(
+            context = null,
+            apkFile = systemUiApk,
+            entry = sysUiEntry
+        )
+        assertNotNull(sysUiResult)
+        assertEquals(ClimateMatchConfidence.HIGH, sysUiResult!!.confidence)
+        assertTrue(sysUiResult.matchedStrings.containsAll(listOf("空调", "前除霜", "内循环", "A/C")))
+        assertTrue(sysUiResult.matchedResourceFiles.any { it.contains("hvac_panel.xml") })
+        assertTrue(sysUiResult.matchedCodeMarkers.containsAll(listOf("CarHvacManager", "HVAC_TEMPERATURE_SET")))
+
+        // 2. Погодное приложение (только общие слова про ветер и температуру) НЕ должно определяться как климат
+        val weatherApk = tmpDir.newFile("EBOWeather.apk")
+        val weatherArsc = buildSyntheticArsc(
+            strings = listOf("无持续风向", "温度", "℃", "扬沙", "星期一"),
+            isUtf8 = true,
+            includeStyleOnFirst = false,
+            tailBytes = ByteArray(0)
+        )
+        ZipOutputStream(weatherApk.outputStream()).use { zos ->
+            zos.putNextEntry(ZipEntry("AndroidManifest.xml"))
+            zos.write("""<manifest package="com.ebo.weather" android:label="Weather"/>""".toByteArray(StandardCharsets.UTF_8))
+            zos.closeEntry()
+
+            zos.putNextEntry(ZipEntry("res/drawable/weather_sunny.png"))
+            zos.write(byteArrayOf(5, 6, 7, 8))
+            zos.closeEntry()
+
+            zos.putNextEntry(ZipEntry("resources.arsc"))
+            zos.write(weatherArsc)
+            zos.closeEntry()
+        }
+        val weatherEntry = Ext4Entry(
+            inodeNumber = 101L,
+            name = "EBOWeather.apk",
+            fullPath = "/system/priv-app/EBOWeather/EBOWeather.apk",
+            parentDirPath = "/system/priv-app/EBOWeather",
+            size = weatherApk.length(),
+            mode = 0x81A4,
+            isDir = false,
+            isSymlink = false
+        )
+        val weatherResult = ClimateAppFinderEngine.analyzeExtractedApkFile(
+            context = null,
+            apkFile = weatherApk,
+            entry = weatherEntry
+        )
+        assertNull(weatherResult)
+
+        // 3. Системный сервис авто без явных строк климата попадает в LOW (ручной fallback-кандидат)
+        val carSvcApk = tmpDir.newFile("EBOGeneralcarservice.apk")
+        ZipOutputStream(carSvcApk.outputStream()).use { zos ->
+            zos.putNextEntry(ZipEntry("AndroidManifest.xml"))
+            zos.write("""<manifest package="com.ebo.generalcarservice" android:label="aipush"/>""".toByteArray(StandardCharsets.UTF_8))
+            zos.closeEntry()
+        }
+        val carSvcEntry = Ext4Entry(
+            inodeNumber = 102L,
+            name = "EBOGeneralcarservice.apk",
+            fullPath = "/system/priv-app/EBOGeneralcarservice/EBOGeneralcarservice.apk",
+            parentDirPath = "/system/priv-app/EBOGeneralcarservice",
+            size = carSvcApk.length(),
+            mode = 0x81A4,
+            isDir = false,
+            isSymlink = false
+        )
+        val carSvcResult = ClimateAppFinderEngine.analyzeExtractedApkFile(
+            context = null,
+            apkFile = carSvcApk,
+            entry = carSvcEntry
+        )
+        assertNotNull(carSvcResult)
+        assertEquals(ClimateMatchConfidence.LOW, carSvcResult!!.confidence)
     }
 }

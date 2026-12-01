@@ -29,6 +29,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Article
+import androidx.compose.material.icons.rounded.AcUnit
 import androidx.compose.material.icons.rounded.Android
 import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.Close
@@ -99,6 +100,7 @@ fun ImgViewerDialog(
     onNavigateExt4Up: () -> Unit,
     onToggleFindAllApks: () -> Unit,
     onOpenDebloater: () -> Unit,
+    onOpenClimateFinder: () -> Unit = {},
     onBatchExportAudit: () -> Unit = {},
     onBatchImportAudit: () -> Unit = {},
     onCloseBatchImportResult: () -> Unit = {},
@@ -263,6 +265,7 @@ fun ImgViewerDialog(
                             onNavigateUp = onNavigateExt4Up,
                             onToggleFindAllApks = onToggleFindAllApks,
                             onOpenDebloater = onOpenDebloater,
+                            onOpenClimateFinder = onOpenClimateFinder,
                             onBatchExportAudit = onBatchExportAudit,
                             onBatchImportAudit = onBatchImportAudit,
                             onOpenEntry = onOpenExt4Entry,
@@ -333,6 +336,7 @@ private fun Ext4ExplorerContent(
     onNavigateUp: () -> Unit,
     onToggleFindAllApks: () -> Unit,
     onOpenDebloater: () -> Unit,
+    onOpenClimateFinder: () -> Unit,
     onBatchExportAudit: () -> Unit,
     onBatchImportAudit: () -> Unit,
     onOpenEntry: (Ext4Entry) -> Unit,
@@ -487,6 +491,31 @@ private fun Ext4ExplorerContent(
                     fontSize = 11.5.sp
                 )
             }
+        }
+
+        // Автопоиск приложения климата (HVAC / A/C)
+        FilledTonalButton(
+            onClick = onOpenClimateFinder,
+            enabled = !state.isActionBusy && !state.batchAuditBusy,
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .testTag("ext4_find_climate_button")
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.AcUnit,
+                contentDescription = null,
+                modifier = Modifier.size(16.dp)
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+                text = stringResource(R.string.img_ext4_find_climate),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium
+            )
         }
 
         // Хлебные крошки пути + кнопка Вверх

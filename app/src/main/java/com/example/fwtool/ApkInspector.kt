@@ -123,6 +123,12 @@ object KnownAutoAppsDict {
             description = "Камеры кругового обзора 360° / видеорегистратор / камера заднего вида."
         ),
         DictRule(
+            id = "climate_hvac",
+            substrings = listOf("hvac", "climate", "climatronic", "aircond", "aircondition", "空调"),
+            friendlyName = "Климат-контроль (HVAC)",
+            description = "Управление климат-контролем, температурой, обдувом и кондиционером автомобиля."
+        ),
+        DictRule(
             id = "launcher",
             substrings = listOf("launcher"),
             tokens = setOf("home"),

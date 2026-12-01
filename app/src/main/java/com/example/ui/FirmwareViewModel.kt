@@ -20,6 +20,7 @@ import com.example.fwtool.ArscTranslateSettings
 import com.example.fwtool.ArscTranslatorEngine
 import com.example.fwtool.BatchAuditEngine
 import com.example.fwtool.BootImgEngine
+import com.example.fwtool.ClimateAppFinderEngine
 import com.example.fwtool.DebloatAnalyzer
 import com.example.fwtool.DebloatAppItem
 import com.example.fwtool.DebloatRisk
@@ -229,6 +230,7 @@ data class FirmwareUiState(
     val payloadViewer: PayloadViewerState? = null,
     val imgViewer: ImgViewerState? = null,
     val debloater: DebloaterState? = null,
+    val climateFinder: ClimateFinderState? = null,
     val apkEditor: ApkEditorState? = null,
     val safeDisableDialog: SafeDisableDialogState? = null,
     val disabledAppsJournal: DisabledAppsJournalState = DisabledAppsJournalState(),
@@ -4227,8 +4229,9 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
     fun openApkFromExt4Entry(entry: Ext4Entry) {
         val viewer = _uiState.value.imgViewer
         val deb = _uiState.value.debloater
-        val imgFile = viewer?.imgFile ?: deb?.imgFile ?: return
-        val sb = viewer?.ext4Superblock ?: deb?.superblock ?: return
+        val climate = _uiState.value.climateFinder
+        val imgFile = viewer?.imgFile ?: deb?.imgFile ?: climate?.imgFile ?: return
+        val sb = viewer?.ext4Superblock ?: deb?.superblock ?: climate?.superblock ?: return
 
         _uiState.update {
             it.copy(
@@ -4554,6 +4557,97 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
 
     fun closeImgViewer() {
         _uiState.update { it.copy(imgViewer = null) }
+    }
+
+    // ==================== Автопоиск приложения климата (HVAC / A/C) ====================
+
+    fun openClimateFinderFromExt4() {
+        val viewer = _uiState.value.imgViewer
+        val existingClimate = _uiState.value.climateFinder
+        val imgFile = viewer?.imgFile ?: existingClimate?.imgFile ?: return
+        val imgTitle = viewer?.title ?: existingClimate?.imgTitle ?: imgFile.name
+        val sb = viewer?.ext4Superblock ?: existingClimate?.superblock ?: return
+        if (viewer?.isActionBusy == true || viewer?.batchAuditBusy == true || existingClimate?.isScanning == true) return
+
+        _uiState.update {
+            it.copy(
+                climateFinder = ClimateFinderState(
+                    imgFile = imgFile,
+                    imgTitle = imgTitle,
+                    superblock = sb,
+                    isScanning = true,
+                    progress = null,
+                    progressMessage = "Поиск компонентов климата во всех APK и .bak…"
+                )
+            )
+        }
+
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    ClimateAppFinderEngine.findClimateAppsInExt4(
+                        context = app,
+                        imgFile = imgFile,
+                        superblock = sb,
+                        imageName = imgTitle
+                    ) { frac, msg, foundSoFar ->
+                        _uiState.update { state ->
+                            val cur = state.climateFinder ?: return@update state
+                            state.copy(
+                                climateFinder = cur.copy(
+                                    progress = frac,
+                                    progressMessage = msg,
+                                    foundCountSoFar = foundSoFar
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+
+            result.onSuccess { summary ->
+                val summaryText = if (summary.candidates.isNotEmpty()) {
+                    "Автопоиск климата ($imgTitle): найдено кандидатов — ${summary.candidates.size} " +
+                        "(лучший: ${summary.candidates.first().packageName})"
+                } else {
+                    "Автопоиск климата ($imgTitle): прямых совпадений HVAC не найдено (проверено ${summary.scannedApksCount} APK)"
+                }
+                _uiState.update { state ->
+                    val cur = state.climateFinder ?: return@update state
+                    state.copy(
+                        climateFinder = cur.copy(
+                            isScanning = false,
+                            progress = null,
+                            progressMessage = null,
+                            foundCountSoFar = summary.candidates.size,
+                            summary = summary,
+                            error = null
+                        ),
+                        logText = ClimateAppFinderEngine.formatReportText(summary),
+                        snackbarMessage = summaryText
+                    )
+                }
+            }.onFailure { err ->
+                val msg = "Ошибка автопоиска климата: ${err.message}"
+                _uiState.update { state ->
+                    val cur = state.climateFinder ?: return@update state
+                    state.copy(
+                        climateFinder = cur.copy(
+                            isScanning = false,
+                            progress = null,
+                            progressMessage = null,
+                            error = msg
+                        ),
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun closeClimateFinder() {
+        _uiState.update { it.copy(climateFinder = null) }
     }
 
     // ==================== Анализатор и очистка ПО (Debloater) ====================

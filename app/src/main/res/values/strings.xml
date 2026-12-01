@@ -153,6 +153,10 @@
     <string name="img_ext4_debloat">Анализ программ (Debloat)</string>
     <string name="img_ext4_batch_export">Пакетный экспорт (Аудит + Перевод)</string>
     <string name="img_ext4_batch_import">Пакетный импорт</string>
+    <string name="img_ext4_find_climate">Автопоиск климата (HVAC / A/C)</string>
+    <string name="climate_finder_title">Автопоиск климата (HVAC)</string>
+    <string name="climate_finder_copy_report">Копировать отчёт</string>
+    <string name="climate_finder_open_editor">Редактор APK</string>
     <string name="img_boot_export_kernel">Экспорт kernel</string>
     <string name="img_boot_export_ramdisk">Экспорт ramdisk</string>
     <string name="img_boot_view_ramdisk">Просмотр ramdisk</string>

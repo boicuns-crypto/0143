@@ -5,6 +5,7 @@ import com.example.fwtool.ArscStringItem
 import com.example.fwtool.ArscTranslateSettings
 import com.example.fwtool.BatchImportResult
 import com.example.fwtool.BootImgHeaderInfo
+import com.example.fwtool.ClimateScanSummary
 import com.example.fwtool.DebloatAppItem
 import com.example.fwtool.DebloatRisk
 import com.example.fwtool.DesaSignatureReport
@@ -104,6 +105,18 @@ data class DebloaterState(
     val selectedFilter: DebloatRisk? = null,
     val selectedPaths: Set<String> = emptySet(),
     val unlockedCriticalPaths: Set<String> = emptySet(),
+    val error: String? = null
+)
+
+data class ClimateFinderState(
+    val imgFile: File,
+    val imgTitle: String,
+    val superblock: Ext4Superblock,
+    val isScanning: Boolean = false,
+    val progress: Float? = null,
+    val progressMessage: String? = null,
+    val foundCountSoFar: Int = 0,
+    val summary: ClimateScanSummary? = null,
     val error: String? = null
 )
 
