@@ -268,8 +268,7 @@ object ApkInspector {
         val dictMatch = KnownAutoAppsDict.match(
             packageName = packageName,
             appLabel = rawAppName,
-            fileName = fallbackName,
-            fullPath = apkFile.name
+            fileName = fallbackName
         )
         val displayTitle = KnownAutoAppsDict.formatDisplayTitle(rawAppName, dictMatch)
         val permissionChips = mapPermissionsToRussianChips(rawPermissions)

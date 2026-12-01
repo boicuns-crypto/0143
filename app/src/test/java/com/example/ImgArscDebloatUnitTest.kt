@@ -5,6 +5,10 @@ import com.example.fwtool.ArscSourceLanguage
 import com.example.fwtool.ArscStringItem
 import com.example.fwtool.ArscTranslateSettings
 import com.example.fwtool.ArscTranslatorEngine
+import com.example.fwtool.AssistantCategory
+import com.example.fwtool.AssistantSourceType
+import com.example.fwtool.AssistantsAuditEngine
+import com.example.fwtool.AssistantsAuditSummary
 import com.example.fwtool.AutoChineseGlossary
 import com.example.fwtool.BatchAuditAppRecord
 import com.example.fwtool.BatchAuditDocument
@@ -21,6 +25,10 @@ import com.example.fwtool.Ext4Engine
 import com.example.fwtool.Ext4Entry
 import com.example.fwtool.FirmwareEngine
 import com.example.fwtool.KnownAutoAppsDict
+import com.example.fwtool.ManifestPart
+import com.example.fwtool.McuCanCategory
+import com.example.fwtool.McuCanConfidence
+import com.example.fwtool.McuCanFinderEngine
 import com.example.fwtool.PayloadEngine
 import com.example.fwtool.PayloadRepackEngine
 import com.example.fwtool.SafeDisableEngine
@@ -1812,5 +1820,532 @@ class ImgArscDebloatUnitTest {
         )
         assertNotNull(carSvcResult)
         assertEquals(ClimateMatchConfidence.LOW, carSvcResult!!.confidence)
+
+        // 4. Навигатор/сторонний APK с fragment_activation.xml и общим SDK-классом AirCondition в classes.dex НЕ должен считаться климатом
+        val naviApk = tmpDir.newFile("EBONAVI.bak")
+        ZipOutputStream(naviApk.outputStream()).use { zos ->
+            zos.putNextEntry(ZipEntry("AndroidManifest.xml"))
+            zos.write("""<manifest package="com.ebo.mxnavi" android:label="Jetta Navigation"/>""".toByteArray(StandardCharsets.UTF_8))
+            zos.closeEntry()
+
+            zos.putNextEntry(ZipEntry("res/layout/fragment_activation.xml"))
+            zos.write("<FrameLayout/>".toByteArray(StandardCharsets.UTF_8))
+            zos.closeEntry()
+
+            zos.putNextEntry(ZipEntry("classes.dex"))
+            zos.write("dex\n035\u0000AirCondition\u0000CarHvacManager\u0000".toByteArray(StandardCharsets.US_ASCII))
+            zos.closeEntry()
+        }
+        val naviEntry = Ext4Entry(
+            inodeNumber = 103L,
+            name = "EBONAVI.bak",
+            fullPath = "/system/priv-app/EBONAVI/EBONAVI.bak",
+            parentDirPath = "/system/priv-app/EBONAVI",
+            size = naviApk.length(),
+            mode = 0x81A4,
+            isDir = false,
+            isSymlink = false
+        )
+        val naviResult = ClimateAppFinderEngine.analyzeExtractedApkFile(
+            context = null,
+            apkFile = naviApk,
+            entry = naviEntry
+        )
+        assertNull(naviResult)
+    }
+
+    // ==================== McuCanFinderEngine Tests ====================
+
+    @Test
+    fun mcuCanFinder_detectsHalLibsInitRcAndApkBridge_andRejectsGenericSdkStub() {
+        // 1. Синтетический EXT4-образ с /vendor/etc/init/vehicle.rc и /vendor/lib64/hw/vehicle_hal.so
+        val imgFile = tmpDir.newFile("vendor_mcu_test.img")
+        val blockSize = 4096
+        val totalBlocks = 24
+        val image = ByteArray(totalBlocks * blockSize)
+        val sbOff = 0x400
+        putU32LE(image, sbOff + 0x00, 32L)
+        putU32LE(image, sbOff + 0x04, totalBlocks.toLong())
+        putU32LE(image, sbOff + 0x18, 2L) // 4096
+        putU32LE(image, sbOff + 0x20, 8192L)
+        putU32LE(image, sbOff + 0x28, 32L)
+        putU16LE(image, sbOff + 0x38, 0xEF53)
+        putU32LE(image, sbOff + 0x4C, 1L)
+        putU16LE(image, sbOff + 0x58, 256)
+        putU32LE(image, sbOff + 0x60, 0x80L)
+        val vol = "vendor".toByteArray(StandardCharsets.US_ASCII)
+        System.arraycopy(vol, 0, image, sbOff + 0x78, vol.size)
+        putU16LE(image, sbOff + 0xFE, 64)
+        putU32LE(image, blockSize + 0x08, 2L) // bg_inode_table_lo = block 2
+
+        val inodeTableOff = 2 * blockSize
+        fun writeLeafInode(inodeNum: Int, mode: Int, size: Long, dataBlock: Int) {
+            val off = inodeTableOff + (inodeNum - 1) * 256
+            putU16LE(image, off + 0x00, mode)
+            putU32LE(image, off + 0x04, size and 0xFFFFFFFFL)
+            putU32LE(image, off + 0x20, 0x80000L)
+            putU32LE(image, off + 0x6C, size ushr 32)
+            val eb = off + 0x28
+            putU16LE(image, eb + 0, 0xF30A)
+            putU16LE(image, eb + 2, 1)
+            putU16LE(image, eb + 4, 4)
+            putU16LE(image, eb + 6, 0)
+            putU32LE(image, eb + 12, 0L)
+            putU16LE(image, eb + 16, 1)
+            putU16LE(image, eb + 18, 0)
+            putU32LE(image, eb + 20, dataBlock.toLong())
+        }
+        fun writeDir(blockNum: Int, entries: List<Triple<Int, Int, String>>) {
+            var pos = blockNum * blockSize
+            entries.forEachIndexed { idx, (ino, ftype, name) ->
+                val nb = name.toByteArray(StandardCharsets.UTF_8)
+                val rawLen = ((8 + nb.size + 3) / 4) * 4
+                val recLen = if (idx == entries.lastIndex) (blockNum + 1) * blockSize - pos else rawLen
+                putU32LE(image, pos, ino.toLong())
+                putU16LE(image, pos + 4, recLen)
+                image[pos + 6] = nb.size.toByte()
+                image[pos + 7] = ftype.toByte()
+                System.arraycopy(nb, 0, image, pos + 8, nb.size)
+                pos += recLen
+            }
+        }
+
+        // Inodes: 2="/", 11="/vendor", 12="/vendor/etc", 13="/vendor/etc/init",
+        // 14="/vendor/etc/init/vehicle.rc", 15="/vendor/lib64", 16="/vendor/lib64/hw",
+        // 17="/vendor/lib64/hw/vehicle_hal.so"
+        writeLeafInode(2, 0x41ED, blockSize.toLong(), 5)
+        writeDir(5, listOf(Triple(2, 2, "."), Triple(2, 2, ".."), Triple(11, 2, "vendor")))
+
+        writeLeafInode(11, 0x41ED, blockSize.toLong(), 6)
+        writeDir(6, listOf(Triple(11, 2, "."), Triple(2, 2, ".."), Triple(12, 2, "etc"), Triple(15, 2, "lib64")))
+
+        writeLeafInode(12, 0x41ED, blockSize.toLong(), 7)
+        writeDir(7, listOf(Triple(12, 2, "."), Triple(11, 2, ".."), Triple(13, 2, "init")))
+
+        writeLeafInode(13, 0x41ED, blockSize.toLong(), 8)
+        writeDir(8, listOf(Triple(13, 2, "."), Triple(12, 2, ".."), Triple(14, 1, "vehicle.rc")))
+
+        writeLeafInode(15, 0x41ED, blockSize.toLong(), 9)
+        writeDir(9, listOf(Triple(15, 2, "."), Triple(11, 2, ".."), Triple(16, 2, "hw")))
+
+        writeLeafInode(16, 0x41ED, blockSize.toLong(), 10)
+        writeDir(10, listOf(Triple(16, 2, "."), Triple(15, 2, ".."), Triple(17, 1, "vehicle_hal.so")))
+
+        val rcBytes = (
+            "service vendor.vehicle-hal /vendor/bin/hw/android.hardware.automotive.vehicle@2.0-service\n" +
+                "    # comment ignored\n" +
+                "    setenv MCU_SERIAL /dev/ttyS1\n"
+            ).toByteArray(StandardCharsets.UTF_8)
+        writeLeafInode(14, 0x81A4, rcBytes.size.toLong(), 11)
+        System.arraycopy(rcBytes, 0, image, 11 * blockSize, rcBytes.size)
+
+        val soBytes = byteArrayOf(0x7F, 'E'.code.toByte(), 'L'.code.toByte(), 'F'.code.toByte()) +
+            "\u0000VehicleProperty\u0000HVAC_TEMPERATURE_SET\u0000/dev/ttyS1\u0000".toByteArray(StandardCharsets.US_ASCII)
+        writeLeafInode(17, 0x81A4, soBytes.size.toLong(), 12)
+        System.arraycopy(soBytes, 0, image, 12 * blockSize, soBytes.size)
+
+        imgFile.writeBytes(image)
+        val sb = Ext4Engine.parseSuperblock(imgFile)
+        val walked = Ext4Engine.walkAllFiles(imgFile, sb)
+        val rcEntry = walked.firstOrNull { it.fullPath == "/vendor/etc/init/vehicle.rc" }
+        val soEntry = walked.firstOrNull { it.fullPath == "/vendor/lib64/hw/vehicle_hal.so" }
+        assertNotNull(rcEntry)
+        assertNotNull(soEntry)
+
+        val rcFinding = McuCanFinderEngine.analyzeSystemFileInExt4(imgFile, sb, rcEntry!!)
+        assertNotNull(rcFinding)
+        assertEquals(McuCanCategory.CONFIG_AND_INIT, rcFinding!!.category)
+        assertEquals(McuCanConfidence.HIGH, rcFinding.confidence)
+        assertTrue(rcFinding.isTextOpenable)
+        assertTrue(rcFinding.matchedLinesOrEntries.any { it.contains("/dev/ttyS1") })
+
+        val soFinding = McuCanFinderEngine.analyzeSystemFileInExt4(imgFile, sb, soEntry!!)
+        assertNotNull(soFinding)
+        assertEquals(McuCanCategory.HAL_AND_NATIVE, soFinding!!.category)
+        assertEquals(McuCanConfidence.HIGH, soFinding.confidence)
+        assertTrue(soFinding.matchedMarkers.containsAll(listOf("VehicleProperty", "HVAC_TEMPERATURE_SET", "/dev/ttyS")))
+
+        // 2. APK с реальным нативным CAN/MCU-мостом (lib + assets + DEX) -> HIGH
+        val canApk = tmpDir.newFile("CanBridgeService.apk")
+        ZipOutputStream(canApk.outputStream()).use { zos ->
+            zos.putNextEntry(ZipEntry("AndroidManifest.xml"))
+            zos.write("""<manifest package="com.ebo.canbridge" android:label="CAN Bridge"/>""".toByteArray(StandardCharsets.UTF_8))
+            zos.closeEntry()
+            zos.putNextEntry(ZipEntry("lib/armeabi-v7a/libcanbus.so"))
+            zos.write(byteArrayOf(0x7F, 'E'.code.toByte(), 'L'.code.toByte(), 'F'.code.toByte()))
+            zos.closeEntry()
+            zos.putNextEntry(ZipEntry("assets/can_protocol.xml"))
+            zos.write("<protocol/>".toByteArray(StandardCharsets.UTF_8))
+            zos.closeEntry()
+            zos.putNextEntry(ZipEntry("classes.dex"))
+            zos.write("dex\n035\u0000McuService\u0000CanProtocol\u0000/dev/ttyS2\u0000".toByteArray(StandardCharsets.US_ASCII))
+            zos.closeEntry()
+        }
+        val canEntry = Ext4Entry(
+            inodeNumber = 200L,
+            name = "CanBridgeService.apk",
+            fullPath = "/system/priv-app/CanBridgeService/CanBridgeService.apk",
+            parentDirPath = "/system/priv-app/CanBridgeService",
+            size = canApk.length(),
+            mode = 0x81A4,
+            isDir = false,
+            isSymlink = false
+        )
+        val canApkFinding = McuCanFinderEngine.analyzeApkForMcuCan(null, canApk, canEntry)
+        assertNotNull(canApkFinding)
+        assertEquals(McuCanCategory.APK_MODULE, canApkFinding!!.category)
+        assertEquals(McuCanConfidence.HIGH, canApkFinding.confidence)
+        assertTrue(canApkFinding.matchedLinesOrEntries.any { it.contains("libcanbus.so") })
+        assertTrue(canApkFinding.matchedLinesOrEntries.any { it.contains("can_protocol.xml") })
+        assertTrue(canApkFinding.matchedMarkers.containsAll(listOf("McuService", "CanProtocol", "/dev/ttyS")))
+
+        // 3. Сторонний APK с 1 общим SDK-классом AirCondition и без нативных библиотек -> отсеивается (null)
+        val stubApk = tmpDir.newFile("GenericNavi.apk")
+        ZipOutputStream(stubApk.outputStream()).use { zos ->
+            zos.putNextEntry(ZipEntry("AndroidManifest.xml"))
+            zos.write("""<manifest package="com.ebo.mxnavi" android:label="Navi"/>""".toByteArray(StandardCharsets.UTF_8))
+            zos.closeEntry()
+            zos.putNextEntry(ZipEntry("classes.dex"))
+            zos.write("dex\n035\u0000AirCondition\u0000".toByteArray(StandardCharsets.US_ASCII))
+            zos.closeEntry()
+        }
+        val stubEntry = Ext4Entry(
+            inodeNumber = 201L,
+            name = "GenericNavi.apk",
+            fullPath = "/system/app/GenericNavi/GenericNavi.apk",
+            parentDirPath = "/system/app/GenericNavi",
+            size = stubApk.length(),
+            mode = 0x81A4,
+            isDir = false,
+            isSymlink = false
+        )
+        assertNull(McuCanFinderEngine.analyzeApkForMcuCan(null, stubApk, stubEntry))
+    }
+
+    @Test
+    fun mcuCanFinder_scansFirmwareBinSections_zipsAndRawMcuHeaders() {
+        val binFile = tmpDir.newFile("firmware_mcu_scan.bin")
+
+        // Part 0: ZIP с файлом mcu_v850.bin и can_config.xml
+        val part0ZipBytes = ByteArrayOutputStream().use { baos ->
+            ZipOutputStream(baos).use { zos ->
+                zos.putNextEntry(ZipEntry("mcu_v850.bin"))
+                zos.write("V850_MCU_FW".toByteArray(StandardCharsets.US_ASCII))
+                zos.closeEntry()
+                zos.putNextEntry(ZipEntry("can_config.xml"))
+                zos.write("<can/>".toByteArray(StandardCharsets.US_ASCII))
+                zos.closeEntry()
+            }
+            baos.toByteArray()
+        }
+
+        // Part 1: RAW ELF с маркерами MCU/UART
+        val part1RawElf = byteArrayOf(0x7F, 'E'.code.toByte(), 'L'.code.toByte(), 'F'.code.toByte()) +
+            ByteArray(128) +
+            "McuService\u0000/dev/ttyAMA1\u0000VehicleProperty\u0000".toByteArray(StandardCharsets.US_ASCII)
+
+        // Part 2: RAW S-Record с маркером CAN_ID
+        val part2Srec = "S00F00006D63752E73313900\nCAN_ID\n".toByteArray(StandardCharsets.US_ASCII)
+
+        val out = ByteArrayOutputStream()
+        val off0 = 0L
+        out.write(part0ZipBytes)
+        val off1 = out.size().toLong()
+        out.write(part1RawElf)
+        val off2 = out.size().toLong()
+        out.write(part2Srec)
+        binFile.writeBytes(out.toByteArray())
+
+        val parts = listOf(
+            ManifestPart(
+                name = "desa_part_0.zip",
+                offset = off0,
+                size = part0ZipBytes.size.toLong(),
+                padByte = 0,
+                isZipSection = true,
+                isExtracted = false,
+                extractedSize = null,
+                isModified = false
+            ),
+            ManifestPart(
+                name = "desa_part_1.bin",
+                offset = off1,
+                size = part1RawElf.size.toLong(),
+                padByte = 0,
+                isZipSection = false,
+                isExtracted = false,
+                extractedSize = null,
+                isModified = false
+            ),
+            ManifestPart(
+                name = "mcu_fw.s19",
+                offset = off2,
+                size = part2Srec.size.toLong(),
+                padByte = 0,
+                isZipSection = false,
+                isExtracted = false,
+                extractedSize = null,
+                isModified = false
+            )
+        )
+
+        val summary = McuCanFinderEngine.scanFirmwareBinForMcuCan(
+            originalFile = binFile,
+            parts = parts,
+            payloadInfo = null
+        ) { _, _, _ -> }
+
+        assertTrue(summary.isContainerBinScan)
+        assertEquals(3, summary.scannedItemsCount)
+        assertEquals(3, summary.findings.size)
+        assertTrue(summary.findings.all { it.category == McuCanCategory.FIRMWARE_SECTION })
+
+        val zipFinding = summary.findings.first { it.title == "desa_part_0.zip" }
+        assertEquals(McuCanConfidence.HIGH, zipFinding.confidence)
+        assertTrue(zipFinding.matchedLinesOrEntries.any { it.contains("mcu_v850.bin") })
+
+        val elfFinding = summary.findings.first { it.title == "desa_part_1.bin" }
+        assertEquals(McuCanConfidence.HIGH, elfFinding.confidence)
+        assertTrue(elfFinding.reasons.any { it.contains("ELF") })
+        assertTrue(elfFinding.matchedMarkers.containsAll(listOf("McuService", "/dev/ttyAMA", "VehicleProperty")))
+
+        val srecFinding = summary.findings.first { it.title == "mcu_fw.s19" }
+        assertEquals(McuCanConfidence.HIGH, srecFinding.confidence)
+        assertTrue(srecFinding.reasons.any { it.contains("Motorola S-Record") })
+        assertTrue(srecFinding.matchedMarkers.contains("CAN_ID"))
+
+        val report = McuCanFinderEngine.formatReportText(summary)
+        assertTrue(report.contains("desa_part_0.zip"))
+        assertTrue(report.contains("mcu_v850.bin"))
+        assertTrue(report.contains("VehicleProperty"))
+    }
+
+    // ==================== AssistantsAuditEngine Tests ====================
+
+    @Test
+    fun assistantsAudit_wordBoundariesAndCamelCase_rejectFalsePositivesAndMatchAllCategories() {
+        // Ложные срабатывания должны отсеиваться
+        val falsePositives = listOf(
+            "Accept",
+            "Account",
+            "Access",
+            "ACCESS",
+            "Mode",
+            "Module",
+            "Modern",
+            "Planet",
+            "Crops",
+            "You can change settings"
+        )
+        for (fp in falsePositives) {
+            val hits = AssistantsAuditEngine.matchCategoriesForText(fp, AssistantSourceType.ARSC)
+            assertTrue("Expected no match for '$fp', but got $hits", hits.isEmpty())
+        }
+
+        // Позитивные совпадения (границы слов, CamelCase, китайские термины)
+        val expected = listOf(
+            "setAccSpeed" to AssistantCategory.ACC,
+            "ACC_ENABLE" to AssistantCategory.ACC,
+            "自适应巡航" to AssistantCategory.ACC,
+            "AebWarningDialog" to AssistantCategory.AEB,
+            "fcw_collision_alert" to AssistantCategory.AEB,
+            "主动刹车" to AssistantCategory.AEB,
+            "setBsdEnabled" to AssistantCategory.BSD_RCTA,
+            "RCTA_ALERT" to AssistantCategory.BSD_RCTA,
+            "变道辅助" to AssistantCategory.BSD_RCTA,
+            "LkaLaneAssist" to AssistantCategory.LANE,
+            "ldw_switch" to AssistantCategory.LANE,
+            "偏离预警" to AssistantCategory.LANE,
+            "isModEnabled" to AssistantCategory.PARKING_360,
+            "avm_360_topview" to AssistantCategory.PARKING_360,
+            "getRvcState" to AssistantCategory.PARKING_360,
+            "ops_radar_view" to AssistantCategory.PARKING_360,
+            "CarHvacManager" to AssistantCategory.CLIMATE_DEFROST,
+            "windshield_defrost" to AssistantCategory.CLIMATE_DEFROST,
+            "前风挡除霜" to AssistantCategory.CLIMATE_DEFROST,
+            "VehicleProperty" to AssistantCategory.CAN_MCU,
+            "CarPropertyManager" to AssistantCategory.CAN_MCU,
+            "getMcuVersion" to AssistantCategory.CAN_MCU,
+            "AdasController" to AssistantCategory.CAN_MCU,
+            "can_id=0x2F4" to AssistantCategory.CAN_MCU
+        )
+        for ((text, expectedCat) in expected) {
+            val hits = AssistantsAuditEngine.matchCategoriesForText(text, AssistantSourceType.DEX)
+            assertTrue(
+                "Expected $expectedCat for '$text', got $hits",
+                hits.any { it.first == expectedCat }
+            )
+        }
+    }
+
+    @Test
+    fun assistantsAudit_parsesDexStringIds_arsc_apkEntries_configs_capsNoise_andExportsJson() {
+        // 1. Синтетический валидный DEX-файл с таблицей string_ids
+        val dexStrings = listOf(
+            "Accept", // false positive
+            "AccountManager", // false positive
+            "ModeSelector", // false positive
+            "com/ebo/car/AdasAccController",
+            "setAccDistanceLevel",
+            "CarHvacDefrostController",
+            "getMcuCanBusVersion",
+            "RctaBsdAlertService",
+            "AvmTopviewRenderer"
+        )
+        val syntheticDex = buildSyntheticDexWithStrings(dexStrings)
+
+        val arscBytes = buildSyntheticArsc(
+            strings = listOf(
+                "自适应巡航设置",
+                "前风挡除霜",
+                "主动刹车预警",
+                "Accept terms",
+                "Account login"
+            ),
+            isUtf8 = true,
+            includeStyleOnFirst = false,
+            tailBytes = ByteArray(0)
+        )
+
+        val apkFile = tmpDir.newFile("EBOGeneralcarservice.apk")
+        ZipOutputStream(apkFile.outputStream()).use { zos ->
+            zos.putNextEntry(ZipEntry("AndroidManifest.xml"))
+            zos.write("""<manifest package="com.ebo.generalcarservice" android:label="CarService"/>""".toByteArray(StandardCharsets.UTF_8))
+            zos.closeEntry()
+
+            zos.putNextEntry(ZipEntry("resources.arsc"))
+            zos.write(arscBytes)
+            zos.closeEntry()
+
+            zos.putNextEntry(ZipEntry("classes.dex"))
+            zos.write(syntheticDex)
+            zos.closeEntry()
+
+            zos.putNextEntry(ZipEntry("res/layout/fragment_acc_settings.xml"))
+            zos.write("<LinearLayout/>".toByteArray(StandardCharsets.UTF_8))
+            zos.closeEntry()
+
+            zos.putNextEntry(ZipEntry("res/xml/car_config_adas.xml"))
+            zos.write("<config/>".toByteArray(StandardCharsets.UTF_8))
+            zos.closeEntry()
+
+            zos.putNextEntry(ZipEntry("assets/avm_360_calib.json"))
+            zos.write("{}".toByteArray(StandardCharsets.UTF_8))
+            zos.closeEntry()
+        }
+
+        val ext4Entry = Ext4Entry(
+            inodeNumber = 300L,
+            name = "EBOGeneralcarservice.apk",
+            fullPath = "/system/priv-app/EBOGeneralcarservice/EBOGeneralcarservice.apk",
+            parentDirPath = "/system/priv-app/EBOGeneralcarservice",
+            size = apkFile.length(),
+            mode = 0x81A4,
+            isDir = false,
+            isSymlink = false
+        )
+
+        val apkMatches = AssistantsAuditEngine.analyzeExtractedApk(
+            context = null,
+            apkFile = apkFile,
+            ext4Entry = ext4Entry,
+            scratchDir = tmpDir.root
+        )
+
+        // Все 3 источника APK найдены
+        assertTrue(apkMatches.any { it.sourceType == AssistantSourceType.ARSC && it.category == AssistantCategory.ACC })
+        assertTrue(apkMatches.any { it.sourceType == AssistantSourceType.ARSC && it.category == AssistantCategory.AEB })
+        assertTrue(apkMatches.any { it.sourceType == AssistantSourceType.ARSC && it.category == AssistantCategory.CLIMATE_DEFROST })
+        assertTrue(apkMatches.any { it.sourceType == AssistantSourceType.DEX && it.category == AssistantCategory.ACC && it.value == "setAccDistanceLevel" })
+        assertTrue(apkMatches.any { it.sourceType == AssistantSourceType.DEX && it.category == AssistantCategory.CAN_MCU && it.value == "getMcuCanBusVersion" })
+        assertTrue(apkMatches.any { it.sourceType == AssistantSourceType.DEX && it.category == AssistantCategory.BSD_RCTA })
+        assertTrue(apkMatches.any { it.sourceType == AssistantSourceType.DEX && it.category == AssistantCategory.PARKING_360 })
+        assertTrue(apkMatches.any { it.sourceType == AssistantSourceType.APK_FILE && it.value == "res/layout/fragment_acc_settings.xml" })
+        assertTrue(apkMatches.any { it.sourceType == AssistantSourceType.APK_FILE && it.value == "assets/avm_360_calib.json" })
+
+        // Ложные срабатывания не попали
+        assertFalse(apkMatches.any { it.value.contains("Accept") || it.value.contains("Account") || it.value.contains("ModeSelector") })
+
+        // 2. Конфиги (.prop / etc) + проверка лимита 150 на категорию + обрезка до 200 символов
+        val noisyConfig = buildString {
+            appendLine("# comment with acc hvac")
+            appendLine("ro.car.car_type=jetta_vs5")
+            appendLine("persist.vendor.lka.enable=1")
+            for (i in 1..200) {
+                appendLine("persist.test.acc_param_$i=" + "x".repeat(250))
+            }
+        }
+        val cfgMatches = AssistantsAuditEngine.analyzeConfigText("/vendor/build.prop", noisyConfig)
+        val accCfgCount = cfgMatches.count { it.category == AssistantCategory.ACC }
+        assertEquals(AssistantsAuditEngine.MAX_MATCHES_PER_CATEGORY_PER_SOURCE, accCfgCount)
+        assertTrue(cfgMatches.all { it.value.length <= AssistantsAuditEngine.MAX_VALUE_LENGTH })
+        assertTrue(cfgMatches.any { it.category == AssistantCategory.CAN_MCU && it.value.contains("car_type") })
+        assertTrue(cfgMatches.any { it.category == AssistantCategory.LANE && it.value.contains("lka") })
+
+        // 3. Проверка фильтра целевых путей конфигов
+        val propEntry = Ext4Entry(1L, "build.prop", "/vendor/build.prop", "/vendor", 1024L, 0x81A4, false, false)
+        val etcXmlEntry = Ext4Entry(2L, "car_config.xml", "/vendor/etc/car_config.xml", "/vendor/etc", 2048L, 0x81A4, false, false)
+        val binEntry = Ext4Entry(3L, "random.so", "/vendor/etc/random.so", "/vendor/etc", 2048L, 0x81A4, false, false)
+        assertTrue(AssistantsAuditEngine.isTargetConfigFile(propEntry))
+        assertTrue(AssistantsAuditEngine.isTargetConfigFile(etcXmlEntry))
+        assertFalse(AssistantsAuditEngine.isTargetConfigFile(binEntry))
+
+        // 4. Сериализация JSON-отчёта
+        val all = apkMatches + cfgMatches
+        val summary = AssistantsAuditSummary(
+            imageName = "system.img",
+            imagePath = "/tmp/system.img",
+            generatedAtIso = "2026-12-01T10:00:00Z",
+            scannedApksCount = 1,
+            scannedConfigFilesCount = 1,
+            totalMatches = all.size,
+            categoryCounts = AssistantCategory.entries.associateWith { cat -> all.count { it.category == cat } },
+            findings = all
+        )
+        val json = AssistantsAuditEngine.serializeReportJson(summary)
+        assertTrue(json.contains("\"imageName\": \"system.img\""))
+        assertTrue(json.contains("\"sourceType\": \"dex\""))
+        assertTrue(json.contains("\"sourceType\": \"arsc\""))
+        assertTrue(json.contains("\"sourceType\": \"apk_file\""))
+        assertTrue(json.contains("\"sourceType\": \"prop_etc\""))
+        assertTrue(json.contains("\"setAccDistanceLevel\""))
+    }
+
+    private fun buildSyntheticDexWithStrings(strings: List<String>): ByteArray {
+        val headerSize = 0x70
+        val stringIdsOff = headerSize
+        val stringDataStart = stringIdsOff + strings.size * 4
+        val dataOut = ByteArrayOutputStream()
+        val offsets = IntArray(strings.size)
+
+        strings.forEachIndexed { idx, s ->
+            offsets[idx] = stringDataStart + dataOut.size()
+            // ULEB128 utf16 length
+            var rem = s.length
+            do {
+                var b = rem and 0x7F
+                rem = rem ushr 7
+                if (rem != 0) b = b or 0x80
+                dataOut.write(b)
+            } while (rem != 0)
+            dataOut.write(s.toByteArray(StandardCharsets.UTF_8))
+            dataOut.write(0)
+        }
+
+        val dataBytes = dataOut.toByteArray()
+        val totalSize = stringDataStart + dataBytes.size
+        val dex = ByteArray(totalSize)
+        val magic = byteArrayOf('d'.code.toByte(), 'e'.code.toByte(), 'x'.code.toByte(), '\n'.code.toByte(), '0'.code.toByte(), '3'.code.toByte(), '5'.code.toByte(), 0)
+        System.arraycopy(magic, 0, dex, 0, 8)
+        putU32LE(dex, 0x20, totalSize.toLong()) // file_size
+        putU32LE(dex, 0x24, headerSize.toLong()) // header_size
+        putU32LE(dex, 0x28, 0x12345678L) // endian_tag
+        putU32LE(dex, 0x38, strings.size.toLong()) // string_ids_size
+        putU32LE(dex, 0x3C, stringIdsOff.toLong()) // string_ids_off
+        offsets.forEachIndexed { idx, off ->
+            putU32LE(dex, stringIdsOff + idx * 4, off.toLong())
+        }
+        System.arraycopy(dataBytes, 0, dex, stringDataStart, dataBytes.size)
+        return dex
     }
 }

@@ -18,6 +18,8 @@ import com.example.fwtool.ArscStringItem
 import com.example.fwtool.ArscTranslateEngineMode
 import com.example.fwtool.ArscTranslateSettings
 import com.example.fwtool.ArscTranslatorEngine
+import com.example.fwtool.AssistantCategory
+import com.example.fwtool.AssistantsAuditEngine
 import com.example.fwtool.BatchAuditEngine
 import com.example.fwtool.BootImgEngine
 import com.example.fwtool.ClimateAppFinderEngine
@@ -36,6 +38,7 @@ import com.example.fwtool.FirmwareEngine
 import com.example.fwtool.HexRow
 import com.example.fwtool.ImgContainerKind
 import com.example.fwtool.ManifestPart
+import com.example.fwtool.McuCanFinderEngine
 import com.example.fwtool.PartCategory
 import com.example.fwtool.PayloadEngine
 import com.example.fwtool.PayloadExtractionResult
@@ -71,6 +74,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 enum class ToolTab {
     OVERVIEW,
     PARTS,
+    ASSISTANTS,
     MANIFEST,
     LOG
 }
@@ -231,6 +235,10 @@ data class FirmwareUiState(
     val imgViewer: ImgViewerState? = null,
     val debloater: DebloaterState? = null,
     val climateFinder: ClimateFinderState? = null,
+    val mcuCanFinder: McuCanFinderState? = null,
+    val assistantsAudit: AssistantsAuditState = AssistantsAuditState(),
+    val assistantsDialogOpen: Boolean = false,
+    val availableExt4Images: List<File> = emptyList(),
     val apkEditor: ApkEditorState? = null,
     val safeDisableDialog: SafeDisableDialogState? = null,
     val disabledAppsJournal: DisabledAppsJournalState = DisabledAppsJournalState(),
@@ -340,6 +348,9 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
 
     fun selectTab(tab: ToolTab) {
         _uiState.update { it.copy(selectedTab = tab) }
+        if (tab == ToolTab.ASSISTANTS) {
+            refreshAvailableExt4Images()
+        }
     }
 
     fun selectCategoryFilter(category: PartCategory?) {
@@ -4230,8 +4241,9 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
         val viewer = _uiState.value.imgViewer
         val deb = _uiState.value.debloater
         val climate = _uiState.value.climateFinder
-        val imgFile = viewer?.imgFile ?: deb?.imgFile ?: climate?.imgFile ?: return
-        val sb = viewer?.ext4Superblock ?: deb?.superblock ?: climate?.superblock ?: return
+        val mcuCan = _uiState.value.mcuCanFinder
+        val imgFile = viewer?.imgFile ?: deb?.imgFile ?: climate?.imgFile ?: mcuCan?.imgFile ?: return
+        val sb = viewer?.ext4Superblock ?: deb?.superblock ?: climate?.superblock ?: mcuCan?.superblock ?: return
 
         _uiState.update {
             it.copy(
@@ -4648,6 +4660,544 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
 
     fun closeClimateFinder() {
         _uiState.update { it.copy(climateFinder = null) }
+    }
+
+    // ==================== Автопроверка MCU / CAN / Vehicle ====================
+
+    fun openMcuCanFinderFromExt4() {
+        val viewer = _uiState.value.imgViewer
+        val existing = _uiState.value.mcuCanFinder
+        val imgFile = viewer?.imgFile ?: existing?.imgFile ?: return
+        val imgTitle = viewer?.title ?: existing?.sourceTitle ?: imgFile.name
+        val sb = viewer?.ext4Superblock ?: existing?.superblock ?: return
+        if (viewer?.isActionBusy == true || viewer?.batchAuditBusy == true || existing?.isScanning == true) return
+
+        _uiState.update {
+            it.copy(
+                mcuCanFinder = McuCanFinderState(
+                    sourceTitle = imgTitle,
+                    isContainerBinScan = false,
+                    imgFile = imgFile,
+                    superblock = sb,
+                    isScanning = true,
+                    progress = null,
+                    progressMessage = "Проверка HAL, конфигов, init.rc и APK…"
+                )
+            )
+        }
+
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    McuCanFinderEngine.scanExt4ForMcuCan(
+                        context = app,
+                        imgFile = imgFile,
+                        superblock = sb,
+                        imageName = imgTitle
+                    ) { frac, msg, foundSoFar ->
+                        _uiState.update { state ->
+                            val cur = state.mcuCanFinder ?: return@update state
+                            state.copy(
+                                mcuCanFinder = cur.copy(
+                                    progress = frac,
+                                    progressMessage = msg,
+                                    foundCountSoFar = foundSoFar
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+
+            result.onSuccess { summary ->
+                _uiState.update { state ->
+                    val cur = state.mcuCanFinder ?: return@update state
+                    state.copy(
+                        mcuCanFinder = cur.copy(
+                            isScanning = false,
+                            progress = null,
+                            progressMessage = null,
+                            foundCountSoFar = summary.findings.size,
+                            summary = summary,
+                            error = null
+                        ),
+                        logText = McuCanFinderEngine.formatReportText(summary),
+                        snackbarMessage = "${summary.verdictTitle} (найдено: ${summary.findings.size})"
+                    )
+                }
+            }.onFailure { err ->
+                val msg = "Ошибка проверки MCU/CAN: ${err.message}"
+                _uiState.update { state ->
+                    val cur = state.mcuCanFinder ?: return@update state
+                    state.copy(
+                        mcuCanFinder = cur.copy(
+                            isScanning = false,
+                            progress = null,
+                            progressMessage = null,
+                            error = msg
+                        ),
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun openMcuCanFinderFromBin() {
+        val analysis = _uiState.value.analysis ?: return
+        val parts = _uiState.value.parts
+        val origFile = FirmwareEngine.originalBinaryFile(getApplication())
+        if (!origFile.exists()) return
+        if (_uiState.value.isBusy || _uiState.value.mcuCanFinder?.isScanning == true) return
+
+        _uiState.update {
+            it.copy(
+                mcuCanFinder = McuCanFinderState(
+                    sourceTitle = analysis.fileName.ifBlank { origFile.name },
+                    isContainerBinScan = true,
+                    isScanning = true,
+                    progress = null,
+                    progressMessage = "Сканирование секций DESA / ZIP / payload…"
+                )
+            )
+        }
+
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    McuCanFinderEngine.scanFirmwareBinForMcuCan(
+                        originalFile = origFile,
+                        parts = parts,
+                        payloadInfo = analysis.payloadInfo
+                    ) { frac, msg, foundSoFar ->
+                        _uiState.update { state ->
+                            val cur = state.mcuCanFinder ?: return@update state
+                            state.copy(
+                                mcuCanFinder = cur.copy(
+                                    progress = frac,
+                                    progressMessage = msg,
+                                    foundCountSoFar = foundSoFar
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+
+            result.onSuccess { summary ->
+                _uiState.update { state ->
+                    val cur = state.mcuCanFinder ?: return@update state
+                    state.copy(
+                        mcuCanFinder = cur.copy(
+                            isScanning = false,
+                            progress = null,
+                            progressMessage = null,
+                            foundCountSoFar = summary.findings.size,
+                            summary = summary,
+                            error = null
+                        ),
+                        logText = McuCanFinderEngine.formatReportText(summary),
+                        snackbarMessage = "${summary.verdictTitle} (объектов: ${summary.findings.size})"
+                    )
+                }
+            }.onFailure { err ->
+                val msg = "Ошибка проверки секций MCU/CAN: ${err.message}"
+                _uiState.update { state ->
+                    val cur = state.mcuCanFinder ?: return@update state
+                    state.copy(
+                        mcuCanFinder = cur.copy(
+                            isScanning = false,
+                            progress = null,
+                            progressMessage = null,
+                            error = msg
+                        ),
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun retryMcuCanFinder() {
+        val cur = _uiState.value.mcuCanFinder ?: return
+        if (cur.isContainerBinScan) openMcuCanFinderFromBin() else openMcuCanFinderFromExt4()
+    }
+
+    fun closeMcuCanFinder() {
+        _uiState.update { it.copy(mcuCanFinder = null) }
+    }
+
+    // ==================== Аудит «Ассистенты» (ADAS / Климат / CAN / MCU) ====================
+
+    fun openAssistantsFromExt4() {
+        val viewer = _uiState.value.imgViewer ?: return
+        val sb = viewer.ext4Superblock ?: return
+        if (viewer.isActionBusy) return
+
+        val app = getApplication<Application>()
+        val existingReport = AssistantsAuditEngine.reportFile(app).takeIf { it.exists() }
+        val sameImg = _uiState.value.assistantsAudit.targetImgFile?.absolutePath == viewer.imgFile.absolutePath
+
+        _uiState.update { state ->
+            state.copy(
+                assistantsDialogOpen = true,
+                assistantsAudit = if (sameImg) {
+                    state.assistantsAudit.copy(
+                        targetImgFile = viewer.imgFile,
+                        targetImgTitle = viewer.title,
+                        superblock = sb,
+                        savedReportFile = state.assistantsAudit.savedReportFile ?: existingReport,
+                        error = null
+                    )
+                } else {
+                    AssistantsAuditState(
+                        targetImgFile = viewer.imgFile,
+                        targetImgTitle = viewer.title,
+                        superblock = sb,
+                        savedReportFile = existingReport
+                    )
+                }
+            )
+        }
+        refreshAvailableExt4Images()
+    }
+
+    fun closeAssistantsDialog() {
+        _uiState.update { it.copy(assistantsDialogOpen = false) }
+    }
+
+    fun refreshAvailableExt4Images() {
+        val app = getApplication<Application>()
+        viewModelScope.launch {
+            val found = withContext(Dispatchers.IO) {
+                val list = mutableListOf<File>()
+                val imgDir = workspaceImgDir(app)
+                imgDir.listFiles()
+                    ?.filter { it.isFile && it.length() > 4096L && Ext4Engine.isExt4Image(it) }
+                    ?.sortedByDescending { it.lastModified() }
+                    ?.let { list.addAll(it) }
+
+                val orig = FirmwareEngine.originalBinaryFile(app)
+                if (orig.exists() && orig.length() > 4096L && Ext4Engine.isExt4Image(orig)) {
+                    if (list.none { it.absolutePath == orig.absolutePath }) {
+                        list.add(orig)
+                    }
+                }
+                list
+            }
+
+            val viewer = _uiState.value.imgViewer
+            val curAudit = _uiState.value.assistantsAudit
+            val reportFile = AssistantsAuditEngine.reportFile(app).takeIf { it.exists() }
+
+            if (curAudit.targetImgFile == null) {
+                val preferredFile = viewer?.takeIf { it.ext4Superblock != null }?.imgFile ?: found.firstOrNull()
+                if (preferredFile != null) {
+                    val preferredTitle = viewer?.takeIf { it.imgFile.absolutePath == preferredFile.absolutePath }?.title
+                        ?: if (preferredFile.name == "original.bin") {
+                            _uiState.value.analysis?.fileName ?: preferredFile.name
+                        } else {
+                            preferredFile.name
+                        }
+                    val sb = viewer?.takeIf { it.imgFile.absolutePath == preferredFile.absolutePath }?.ext4Superblock
+                        ?: withContext(Dispatchers.IO) { runCatching { Ext4Engine.parseSuperblock(preferredFile) }.getOrNull() }
+                    _uiState.update { state ->
+                        state.copy(
+                            availableExt4Images = found,
+                            assistantsAudit = state.assistantsAudit.copy(
+                                targetImgFile = preferredFile,
+                                targetImgTitle = preferredTitle,
+                                superblock = sb,
+                                savedReportFile = state.assistantsAudit.savedReportFile ?: reportFile
+                            )
+                        )
+                    }
+                    return@launch
+                }
+            }
+
+            _uiState.update { state ->
+                state.copy(
+                    availableExt4Images = found,
+                    assistantsAudit = state.assistantsAudit.copy(
+                        savedReportFile = state.assistantsAudit.savedReportFile ?: reportFile
+                    )
+                )
+            }
+        }
+    }
+
+    fun selectAssistantsImageFile(file: File) {
+        if (_uiState.value.assistantsAudit.isScanning) return
+        viewModelScope.launch {
+            val sbResult = withContext(Dispatchers.IO) {
+                runCatching {
+                    if (!Ext4Engine.isExt4Image(file)) {
+                        error("Файл ${file.name} не является EXT4-образом (system.img / vendor.img).")
+                    }
+                    Ext4Engine.parseSuperblock(file)
+                }
+            }
+            sbResult.onSuccess { sb ->
+                val title = if (file.name == "original.bin") {
+                    _uiState.value.analysis?.fileName ?: file.name
+                } else {
+                    file.name
+                }
+                _uiState.update { state ->
+                    state.copy(
+                        assistantsAudit = state.assistantsAudit.copy(
+                            targetImgFile = file,
+                            targetImgTitle = title,
+                            superblock = sb,
+                            summary = null,
+                            error = null
+                        )
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update { state ->
+                    state.copy(
+                        assistantsAudit = state.assistantsAudit.copy(
+                            error = err.message ?: "Ошибка чтения EXT4-образа"
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun openAssistantsImageFromUri(uri: Uri) {
+        if (_uiState.value.assistantsAudit.isScanning) return
+        val app = getApplication<Application>()
+        _uiState.update { state ->
+            state.copy(
+                assistantsAudit = state.assistantsAudit.copy(
+                    isScanning = true,
+                    progress = null,
+                    progressMessage = "Чтение выбранного .img образа…",
+                    error = null
+                )
+            )
+        }
+        viewModelScope.launch {
+            val copyResult = withContext(Dispatchers.IO) {
+                runCatching {
+                    val displayName = FirmwareEngine.resolveDisplayName(app, uri)
+                    val safeName = displayName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                        .ifBlank { "assistants_target.img" }
+                    val imgDir = workspaceImgDir(app)
+                    val destFile = File(imgDir, "standalone_$safeName")
+                    if (destFile.exists()) destFile.delete()
+
+                    val buffer = ByteArray(FirmwareEngine.STREAM_BUFFER_SIZE)
+                    val totalSize = runCatching {
+                        app.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
+                    }.getOrDefault(-1L)
+
+                    var copied = 0L
+                    app.contentResolver.openInputStream(uri)?.use { input ->
+                        destFile.outputStream().use { out ->
+                            while (true) {
+                                val r = input.read(buffer)
+                                if (r <= 0) break
+                                out.write(buffer, 0, r)
+                                copied += r.toLong()
+                                if (totalSize > 0L) {
+                                    val frac = (copied.toFloat() / totalSize.toFloat()).coerceIn(0f, 1f)
+                                    _uiState.update { st ->
+                                        st.copy(
+                                            assistantsAudit = st.assistantsAudit.copy(
+                                                progress = frac,
+                                                progressMessage = "Копирование $displayName (${(copied * 100 / totalSize)}%)…"
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } ?: error("Не удалось открыть выбранный файл")
+
+                    if (Ext4Engine.isSparseImage(destFile)) {
+                        error("Образ $displayName в формате Android Sparse. Сначала распакуйте raw EXT4 образ.")
+                    }
+                    if (!Ext4Engine.isExt4Image(destFile)) {
+                        error("Файл $displayName не является EXT4-образом (system.img / vendor.img).")
+                    }
+                    val sb = Ext4Engine.parseSuperblock(destFile)
+                    Triple(destFile, displayName, sb)
+                }
+            }
+
+            copyResult.onSuccess { (destFile, displayName, sb) ->
+                _uiState.update { state ->
+                    state.copy(
+                        assistantsAudit = state.assistantsAudit.copy(
+                            targetImgFile = destFile,
+                            targetImgTitle = displayName,
+                            superblock = sb,
+                            isScanning = false,
+                            progress = null,
+                            progressMessage = null,
+                            summary = null,
+                            error = null
+                        ),
+                        snackbarMessage = "Образ $displayName готов к проверке ассистентов"
+                    )
+                }
+                refreshAvailableExt4Images()
+            }.onFailure { err ->
+                val msg = err.message ?: "Ошибка открытия .img"
+                _uiState.update { state ->
+                    state.copy(
+                        assistantsAudit = state.assistantsAudit.copy(
+                            isScanning = false,
+                            progress = null,
+                            progressMessage = null,
+                            error = msg
+                        ),
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun selectAssistantsCategory(category: AssistantCategory) {
+        _uiState.update { state ->
+            state.copy(
+                assistantsAudit = state.assistantsAudit.copy(selectedCategory = category)
+            )
+        }
+    }
+
+    fun runAssistantsAudit() {
+        val audit = _uiState.value.assistantsAudit
+        val imgFile = audit.targetImgFile ?: return
+        if (audit.isScanning) return
+        val app = getApplication<Application>()
+
+        _uiState.update { state ->
+            state.copy(
+                assistantsAudit = state.assistantsAudit.copy(
+                    isScanning = true,
+                    progress = null,
+                    progressMessage = "Подготовка анализа ${audit.targetImgTitle.ifBlank { imgFile.name }}…",
+                    matchesSoFar = 0,
+                    error = null
+                )
+            )
+        }
+
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val sb = audit.superblock ?: Ext4Engine.parseSuperblock(imgFile)
+                    val summary = AssistantsAuditEngine.scanExt4Image(
+                        context = app,
+                        imgFile = imgFile,
+                        superblock = sb,
+                        imageName = audit.targetImgTitle.ifBlank { imgFile.name }
+                    ) { frac, msg, matchesSoFar ->
+                        _uiState.update { st ->
+                            st.copy(
+                                assistantsAudit = st.assistantsAudit.copy(
+                                    progress = frac,
+                                    progressMessage = msg,
+                                    matchesSoFar = matchesSoFar
+                                )
+                            )
+                        }
+                    }
+                    sb to summary
+                }
+            }
+
+            result.onSuccess { (sb, summary) ->
+                val bestCategory = AssistantCategory.entries.firstOrNull {
+                    (summary.categoryCounts[it] ?: 0) > 0
+                } ?: AssistantCategory.ACC
+
+                val logSummary = buildString {
+                    appendLine("[OK] Аудит «Ассистенты» завершён: ${summary.imageName}")
+                    appendLine("Просканировано APK: ${summary.scannedApksCount}, конфигов: ${summary.scannedConfigFilesCount}, всего совпадений: ${summary.totalMatches}")
+                    AssistantCategory.entries.forEach { cat ->
+                        appendLine("  • ${cat.code}: ${summary.categoryCounts[cat] ?: 0}")
+                    }
+                }.trim()
+
+                _uiState.update { state ->
+                    state.copy(
+                        assistantsAudit = state.assistantsAudit.copy(
+                            superblock = sb,
+                            isScanning = false,
+                            progress = null,
+                            progressMessage = null,
+                            matchesSoFar = summary.totalMatches,
+                            selectedCategory = bestCategory,
+                            summary = summary,
+                            error = null
+                        ),
+                        logText = logSummary,
+                        snackbarMessage = "Проверка завершена: найдено ${summary.totalMatches} совпадений"
+                    )
+                }
+            }.onFailure { err ->
+                val msg = "Ошибка аудита ассистентов: ${err.message}"
+                _uiState.update { state ->
+                    state.copy(
+                        assistantsAudit = state.assistantsAudit.copy(
+                            isScanning = false,
+                            progress = null,
+                            progressMessage = null,
+                            error = msg
+                        ),
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun exportAssistantsReportToWorkspace() {
+        val summary = _uiState.value.assistantsAudit.summary ?: return
+        val app = getApplication<Application>()
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching { AssistantsAuditEngine.saveReportToWorkspace(app, summary) }
+            }
+            res.onSuccess { file ->
+                _uiState.update { state ->
+                    state.copy(
+                        assistantsAudit = state.assistantsAudit.copy(savedReportFile = file),
+                        snackbarMessage = "Сохранено: workspace/${file.name} (${file.length() / 1024} КБ)"
+                    )
+                }
+            }.onFailure { err ->
+                showMessage("Ошибка сохранения JSON: ${err.message}")
+            }
+        }
+    }
+
+    fun exportAssistantsReportCopyToUri(uri: Uri) {
+        val summary = _uiState.value.assistantsAudit.summary ?: return
+        val app = getApplication<Application>()
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val jsonText = AssistantsAuditEngine.serializeReportJson(summary)
+                    app.contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(jsonText.toByteArray(StandardCharsets.UTF_8))
+                    } ?: error("Не удалось открыть файл для записи")
+                }
+            }
+            res.onSuccess {
+                showMessage("Отчёт assistants_report.json экспортирован")
+            }.onFailure { err ->
+                showMessage("Ошибка экспорта JSON: ${err.message}")
+            }
+        }
     }
 
     // ==================== Анализатор и очистка ПО (Debloater) ====================

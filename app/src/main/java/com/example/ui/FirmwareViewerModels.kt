@@ -3,6 +3,8 @@ package com.example.ui
 import androidx.compose.ui.graphics.ImageBitmap
 import com.example.fwtool.ArscStringItem
 import com.example.fwtool.ArscTranslateSettings
+import com.example.fwtool.AssistantCategory
+import com.example.fwtool.AssistantsAuditSummary
 import com.example.fwtool.BatchImportResult
 import com.example.fwtool.BootImgHeaderInfo
 import com.example.fwtool.ClimateScanSummary
@@ -12,6 +14,7 @@ import com.example.fwtool.DesaSignatureReport
 import com.example.fwtool.Ext4Entry
 import com.example.fwtool.Ext4Superblock
 import com.example.fwtool.ManifestPart
+import com.example.fwtool.McuCanScanSummary
 import com.example.fwtool.PayloadProps
 import com.example.fwtool.RamdiskCpioEntry
 import com.example.fwtool.ZipSectionEntry
@@ -117,6 +120,40 @@ data class ClimateFinderState(
     val progressMessage: String? = null,
     val foundCountSoFar: Int = 0,
     val summary: ClimateScanSummary? = null,
+    val error: String? = null
+)
+
+data class McuCanFinderState(
+    val sourceTitle: String,
+    val isContainerBinScan: Boolean = false,
+    val imgFile: File? = null,
+    val superblock: Ext4Superblock? = null,
+    val isScanning: Boolean = false,
+    val progress: Float? = null,
+    val progressMessage: String? = null,
+    val foundCountSoFar: Int = 0,
+    val summary: McuCanScanSummary? = null,
+    val error: String? = null
+)
+
+enum class AssistantSourceFilter(val label: String) {
+    ALL("Все"),
+    UI("Интерфейс"),
+    DEX("Код DEX"),
+    CONFIGS("Конфиги")
+}
+
+data class AssistantsAuditState(
+    val targetImgFile: File? = null,
+    val targetImgTitle: String = "",
+    val superblock: Ext4Superblock? = null,
+    val isScanning: Boolean = false,
+    val progress: Float? = null,
+    val progressMessage: String? = null,
+    val matchesSoFar: Int = 0,
+    val selectedCategory: AssistantCategory = AssistantCategory.ACC,
+    val summary: AssistantsAuditSummary? = null,
+    val savedReportFile: File? = null,
     val error: String? = null
 )
 

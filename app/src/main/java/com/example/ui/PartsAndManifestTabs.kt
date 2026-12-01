@@ -184,6 +184,7 @@ fun PartsTab(
     onRevertPart: (ManifestPart) -> Unit = {},
     onExtractPayloadPartition: (PayloadPartition) -> Unit = {},
     onOpenPayloadPartition: (PayloadPartition) -> Unit = {},
+    onScanMcuCanParts: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     if (!state.hasOriginal) {
@@ -385,6 +386,28 @@ fun PartsTab(
                             } else {
                                 "Открыть Android Boot (.img)"
                             }
+                        )
+                    }
+                }
+                if (state.parts.isNotEmpty()) {
+                    FilledTonalButton(
+                        onClick = onScanMcuCanParts,
+                        enabled = !state.isBusy,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("parts_scan_mcu_can_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DeveloperBoard,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = stringResource(R.string.parts_scan_mcu_can),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }

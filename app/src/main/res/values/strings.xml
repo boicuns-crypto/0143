@@ -8,6 +8,7 @@
 
     <string name="nav_overview">Обзор</string>
     <string name="nav_parts">Разделы</string>
+    <string name="nav_assistants">Ассистенты</string>
     <string name="nav_manifest">Manifest</string>
     <string name="nav_log">Лог</string>
 
@@ -157,6 +158,13 @@
     <string name="climate_finder_title">Автопоиск климата (HVAC)</string>
     <string name="climate_finder_copy_report">Копировать отчёт</string>
     <string name="climate_finder_open_editor">Редактор APK</string>
+    <string name="img_ext4_find_mcu_can">Автопроверка MCU / CAN</string>
+    <string name="parts_scan_mcu_can">Автопроверка MCU / CAN в секциях</string>
+    <string name="mcu_can_finder_title">Автопроверка MCU / CAN / Vehicle</string>
+    <string name="img_ext4_assistants">Ассистенты (ADAS / Климат / CAN)</string>
+    <string name="assistants_screen_title">Ассистенты и CAN/MCU</string>
+    <string name="assistants_run_scan">Запустить проверку прошивки</string>
+    <string name="assistants_export_json">Экспорт JSON</string>
     <string name="img_boot_export_kernel">Экспорт kernel</string>
     <string name="img_boot_export_ramdisk">Экспорт ramdisk</string>
     <string name="img_boot_view_ramdisk">Просмотр ramdisk</string>

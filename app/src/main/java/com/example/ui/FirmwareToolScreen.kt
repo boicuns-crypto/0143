@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Code
+import androidx.compose.material.icons.outlined.DirectionsCar
 import androidx.compose.material.icons.outlined.FolderZip
 import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.Terminal
@@ -36,6 +37,7 @@ import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.DirectionsCar
 import androidx.compose.material.icons.rounded.FileOpen
 import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.LightMode
@@ -97,6 +99,7 @@ private data class NavDestination(
 private val NAV_DESTINATIONS = listOf(
     NavDestination(ToolTab.OVERVIEW, R.string.nav_overview, Icons.Rounded.Memory, Icons.Outlined.Memory, "nav_overview"),
     NavDestination(ToolTab.PARTS, R.string.nav_parts, Icons.Rounded.FolderZip, Icons.Outlined.FolderZip, "nav_parts"),
+    NavDestination(ToolTab.ASSISTANTS, R.string.nav_assistants, Icons.Rounded.DirectionsCar, Icons.Outlined.DirectionsCar, "nav_assistants"),
     NavDestination(ToolTab.MANIFEST, R.string.nav_manifest, Icons.Rounded.Code, Icons.Outlined.Code, "nav_manifest"),
     NavDestination(ToolTab.LOG, R.string.nav_log, Icons.Rounded.Terminal, Icons.Outlined.Terminal, "nav_log")
 )
@@ -382,6 +385,18 @@ fun FirmwareToolScreen(
         if (uri != null) viewModel.importTestkeyPk8FromUri(uri)
     }
 
+    val openAssistantsImgLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) viewModel.openAssistantsImageFromUri(uri)
+    }
+
+    val saveAssistantsJsonLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) viewModel.exportAssistantsReportCopyToUri(uri)
+    }
+
     val copyToClipboard: (String) -> Unit = { text ->
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboard.setPrimaryClip(ClipData.newPlainText("Firmware Bin Tool", text))
@@ -623,7 +638,20 @@ fun FirmwareToolScreen(
                                     pendingPayloadPartition = partition
                                     extractPayloadImgLauncher.launch(partition.imgFileName)
                                 },
-                                onOpenPayloadPartition = viewModel::openPayloadPartitionImg
+                                onOpenPayloadPartition = viewModel::openPayloadPartitionImg,
+                                onScanMcuCanParts = viewModel::openMcuCanFinderFromBin
+                            )
+                            ToolTab.ASSISTANTS -> AssistantsScreen(
+                                state = state.assistantsAudit,
+                                isDarkTheme = state.isDarkTheme,
+                                availableImages = state.availableExt4Images,
+                                onSelectImageFile = viewModel::selectAssistantsImageFile,
+                                onPickImgFile = { openAssistantsImgLauncher.launch(arrayOf("*/*")) },
+                                onStartScan = viewModel::runAssistantsAudit,
+                                onSelectCategory = viewModel::selectAssistantsCategory,
+                                onExportJsonToWorkspace = viewModel::exportAssistantsReportToWorkspace,
+                                onSaveJsonCopyToUri = { saveAssistantsJsonLauncher.launch("assistants_report.json") },
+                                onCopyText = copyToClipboard
                             )
                             ToolTab.MANIFEST -> ManifestTab(
                                 state = state,
@@ -744,7 +772,12 @@ fun FirmwareToolScreen(
             }
         }
 
-        if (state.debloater == null && state.climateFinder == null && state.apkEditor == null) {
+        if (state.debloater == null &&
+            state.climateFinder == null &&
+            state.mcuCanFinder == null &&
+            !state.assistantsDialogOpen &&
+            state.apkEditor == null
+        ) {
             state.imgViewer?.let { imgViewerState ->
                 ImgViewerDialog(
                     state = imgViewerState,
@@ -753,6 +786,8 @@ fun FirmwareToolScreen(
                     onToggleFindAllApks = viewModel::toggleExt4FindAllApks,
                     onOpenDebloater = viewModel::openDebloaterFromExt4,
                     onOpenClimateFinder = viewModel::openClimateFinderFromExt4,
+                    onOpenMcuCanFinder = viewModel::openMcuCanFinderFromExt4,
+                    onOpenAssistants = viewModel::openAssistantsFromExt4,
                     onBatchExportAudit = {
                         exportBatchAuditLauncher.launch("firmware_batch_audit.json")
                     },
@@ -826,6 +861,48 @@ fun FirmwareToolScreen(
                     },
                     onCopyReport = copyToClipboard,
                     onDismiss = viewModel::closeClimateFinder
+                )
+            }
+
+            state.mcuCanFinder?.let { mcuCanState ->
+                McuCanFinderDialog(
+                    state = mcuCanState,
+                    onRetryScan = viewModel::retryMcuCanFinder,
+                    onOpenInApkEditor = viewModel::openApkFromExt4Entry,
+                    onOpenExt4Entry = { entry ->
+                        viewModel.closeMcuCanFinder()
+                        viewModel.openExt4Entry(entry)
+                    },
+                    onExportExt4Entry = { entry ->
+                        pendingExportExt4Entry = entry
+                        exportExt4EntryLauncher.launch(entry.name.ifBlank { "mcu_can_file.bin" })
+                    },
+                    onInspectManifestPart = { part ->
+                        viewModel.closeMcuCanFinder()
+                        viewModel.openZipSectionContents(part)
+                    },
+                    onDeepScanManifestPart = { part ->
+                        viewModel.closeMcuCanFinder()
+                        viewModel.startDeepScanSection(part)
+                    },
+                    onCopyReport = copyToClipboard,
+                    onDismiss = viewModel::closeMcuCanFinder
+                )
+            }
+
+            if (state.assistantsDialogOpen) {
+                AssistantsAuditDialog(
+                    state = state.assistantsAudit,
+                    isDarkTheme = state.isDarkTheme,
+                    availableImages = state.availableExt4Images,
+                    onSelectImageFile = viewModel::selectAssistantsImageFile,
+                    onPickImgFile = { openAssistantsImgLauncher.launch(arrayOf("*/*")) },
+                    onStartScan = viewModel::runAssistantsAudit,
+                    onSelectCategory = viewModel::selectAssistantsCategory,
+                    onExportJsonToWorkspace = viewModel::exportAssistantsReportToWorkspace,
+                    onSaveJsonCopyToUri = { saveAssistantsJsonLauncher.launch("assistants_report.json") },
+                    onCopyText = copyToClipboard,
+                    onDismiss = viewModel::closeAssistantsDialog
                 )
             }
         }

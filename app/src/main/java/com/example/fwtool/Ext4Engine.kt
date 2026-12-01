@@ -355,6 +355,84 @@ object Ext4Engine {
         return foundApks.sortedBy { it.fullPath.lowercase(Locale.US) }
     }
 
+    fun walkAllFiles(
+        imgFile: File,
+        superblock: Ext4Superblock,
+        roots: List<String> = listOf("/"),
+        onDirScanned: ((String, Int) -> Unit)? = null
+    ): List<Ext4Entry> {
+        return RandomAccessFile(imgFile, "r").use { raf ->
+            val resolvedRoots = roots.mapNotNull { root ->
+                val norm = normalizePath(root)
+                resolvePathInode(raf, superblock, norm)?.let { inode -> norm to inode }
+            }
+            val startRoots = if (resolvedRoots.isNotEmpty()) {
+                resolvedRoots
+            } else {
+                listOf("/" to EXT4_ROOT_INODE)
+            }
+            val queue = ArrayDeque<Pair<String, Long>>()
+            val visitedInodes = HashSet<Long>()
+            val seenPaths = HashSet<String>()
+            val files = mutableListOf<Ext4Entry>()
+
+            for ((path, inodeNum) in startRoots) {
+                if (visitedInodes.add(inodeNum)) {
+                    queue.add(path to inodeNum)
+                }
+            }
+
+            while (queue.isNotEmpty()) {
+                val (dirPath, dirInodeNum) = queue.removeFirst()
+                onDirScanned?.invoke(dirPath, files.size)
+
+                val dirInode = runCatching { readInode(raf, superblock, dirInodeNum) }.getOrNull() ?: continue
+                if (!dirInode.isDir) continue
+
+                val children = runCatching { readDirectoryEntries(raf, superblock, dirInode, dirPath) }.getOrNull()
+                    ?: continue
+
+                for (child in children) {
+                    if (child.isSymlink) continue
+                    if (child.isDir) {
+                        if (child.name == "lost+found" || child.name == "proc" || child.name == "sys" || child.name == "dev") {
+                            continue
+                        }
+                        if (visitedInodes.add(child.inodeNumber)) {
+                            queue.add(child.fullPath to child.inodeNumber)
+                        }
+                    } else if (seenPaths.add(child.fullPath)) {
+                        files.add(child)
+                    }
+                }
+            }
+            files.sortedBy { it.fullPath.lowercase(Locale.US) }
+        }
+    }
+
+    fun streamScanEntryData(
+        imgFile: File,
+        superblock: Ext4Superblock,
+        entry: Ext4Entry,
+        maxBytes: Long = 16L * 1024L * 1024L,
+        onChunk: (ByteArray, Int, Int) -> Unit
+    ): Long {
+        if (entry.isDir) return 0L
+        return RandomAccessFile(imgFile, "r").use { raf ->
+            val inode = readInode(raf, superblock, entry.inodeNumber)
+            val sink = object : OutputStream() {
+                override fun write(b: Int) {
+                    onChunk(byteArrayOf(b.toByte()), 0, 1)
+                }
+
+                override fun write(b: ByteArray, off: Int, len: Int) {
+                    if (len > 0) onChunk(b, off, len)
+                }
+            }
+            streamInodeData(raf, superblock, inode, sink, maxBytes = maxBytes)
+        }
+    }
+
     fun extractEntryToTempFile(
         imgFile: File,
         superblock: Ext4Superblock,

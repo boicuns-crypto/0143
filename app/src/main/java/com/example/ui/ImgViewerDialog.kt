@@ -35,6 +35,8 @@ import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.DeveloperBoard
+import androidx.compose.material.icons.rounded.DirectionsCar
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Folder
@@ -101,6 +103,8 @@ fun ImgViewerDialog(
     onToggleFindAllApks: () -> Unit,
     onOpenDebloater: () -> Unit,
     onOpenClimateFinder: () -> Unit = {},
+    onOpenMcuCanFinder: () -> Unit = {},
+    onOpenAssistants: () -> Unit = {},
     onBatchExportAudit: () -> Unit = {},
     onBatchImportAudit: () -> Unit = {},
     onCloseBatchImportResult: () -> Unit = {},
@@ -266,6 +270,8 @@ fun ImgViewerDialog(
                             onToggleFindAllApks = onToggleFindAllApks,
                             onOpenDebloater = onOpenDebloater,
                             onOpenClimateFinder = onOpenClimateFinder,
+                            onOpenMcuCanFinder = onOpenMcuCanFinder,
+                            onOpenAssistants = onOpenAssistants,
                             onBatchExportAudit = onBatchExportAudit,
                             onBatchImportAudit = onBatchImportAudit,
                             onOpenEntry = onOpenExt4Entry,
@@ -337,6 +343,8 @@ private fun Ext4ExplorerContent(
     onToggleFindAllApks: () -> Unit,
     onOpenDebloater: () -> Unit,
     onOpenClimateFinder: () -> Unit,
+    onOpenMcuCanFinder: () -> Unit,
+    onOpenAssistants: () -> Unit,
     onBatchExportAudit: () -> Unit,
     onBatchImportAudit: () -> Unit,
     onOpenEntry: (Ext4Entry) -> Unit,
@@ -493,28 +501,82 @@ private fun Ext4ExplorerContent(
             }
         }
 
-        // Автопоиск приложения климата (HVAC / A/C)
-        FilledTonalButton(
-            onClick = onOpenClimateFinder,
+        // Автопоиск климата (HVAC) + Автопроверка MCU / CAN
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            FilledTonalButton(
+                onClick = onOpenClimateFinder,
+                enabled = !state.isActionBusy && !state.batchAuditBusy,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .testTag("ext4_find_climate_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.AcUnit,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "Климат (HVAC)",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium
+                )
+            }
+
+            FilledTonalButton(
+                onClick = onOpenMcuCanFinder,
+                enabled = !state.isActionBusy && !state.batchAuditBusy,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .testTag("ext4_find_mcu_can_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.DeveloperBoard,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = stringResource(R.string.img_ext4_find_mcu_can),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium
+                )
+            }
+        }
+
+        // Переход в раздел «Ассистенты» (ADAS / Климат / CAN / MCU)
+        Button(
+            onClick = onOpenAssistants,
             enabled = !state.isActionBusy && !state.batchAuditBusy,
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(min = 48.dp)
-                .testTag("ext4_find_climate_button")
+                .testTag("ext4_assistants_button")
         ) {
             Icon(
-                imageVector = Icons.Rounded.AcUnit,
+                imageVector = Icons.Rounded.DirectionsCar,
                 contentDescription = null,
-                modifier = Modifier.size(16.dp)
+                modifier = Modifier.size(18.dp)
             )
-            Spacer(modifier = Modifier.width(6.dp))
+            Spacer(modifier = Modifier.width(8.dp))
             Text(
-                text = stringResource(R.string.img_ext4_find_climate),
+                text = stringResource(R.string.img_ext4_assistants),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 fontSize = 12.sp,
-                fontWeight = FontWeight.Medium
+                fontWeight = FontWeight.SemiBold
             )
         }
 

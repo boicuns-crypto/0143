@@ -99,9 +99,6 @@ object ClimateAppFinderEngine {
         "ac_defrost",
         "ic_ac_",
         "btn_ac_",
-        "layout_ac",
-        "activity_ac",
-        "fragment_ac",
         "defrost",
         "defog",
         "blower",
@@ -120,6 +117,9 @@ object ClimateAppFinderEngine {
         "temp_down",
         "rear_ac"
     )
+
+    // Точный паттерн для layout_ac.xml / activity_ac.xml / fragment_ac.xml (исключая fragment_activation и т.п.)
+    private val RESOURCE_AC_STEM_REGEX = Regex("""^(layout|activity|fragment|dialog|panel|bar|view)_ac([._]|$)""")
 
     private val STRONG_CHINESE_HVAC_TERMS = listOf(
         "空调",
@@ -295,7 +295,7 @@ object ClimateAppFinderEngine {
                     foundCandidates.size
                 )
 
-                val tempApk = File(probeDir, "climate_${idx}_${System.nanoTime()}.apk")
+                val tempApk = File(probeDir, "probe_${idx}_${System.nanoTime()}.apk")
                 try {
                     Ext4Engine.extractEntryToTempFile(imgFile, superblock, entry, tempApk)
                     val evaluated = analyzeExtractedApkFile(
@@ -424,7 +424,9 @@ object ClimateAppFinderEngine {
                     low.startsWith("assets/")
                 if (!inResOrAssets) return@filter false
                 val baseName = low.substringAfterLast('/')
-                RESOURCE_CLIMATE_KEYWORDS.any { kw -> baseName.contains(kw) }
+                val stem = baseName.substringBeforeLast('.')
+                RESOURCE_CLIMATE_KEYWORDS.any { kw -> baseName.contains(kw) } ||
+                    RESOURCE_AC_STEM_REGEX.containsMatchIn(stem)
             }
             .distinct()
             .take(12)
@@ -446,6 +448,7 @@ object ClimateAppFinderEngine {
                 val raw = item.original.trim()
                 if (raw.isEmpty() || raw.length > 90) continue
                 if (ArscTranslatorEngine.isTechnicalString(raw)) continue
+                if (isGenericCarServicePermissionString(raw)) continue
 
                 if (isStrongClimateUiString(raw)) {
                     matchedStrongStrings.add(raw)
@@ -471,7 +474,15 @@ object ClimateAppFinderEngine {
         }
         matchedCodeMarkers.addAll(scanDexClimateMarkersStreaming(apkFile))
 
-        if (matchedCodeMarkers.isNotEmpty()) {
+        val hasUiOrMetaSignal = matchedMetaHits.isNotEmpty() ||
+            matchedActivities.isNotEmpty() ||
+            matchedResources.isNotEmpty() ||
+            matchedStrongStrings.isNotEmpty()
+
+        // Одиночный маркер вроде "AirCondition" или "CarHvacManager" часто лежит в общем SDK во всех APK ГУ.
+        // Считаем код-маркеры сильным признаком только если есть UI/метаданные ИЛИ 3+ разных HVAC-API маркера.
+        val hasStrongCodeSignal = matchedCodeMarkers.isNotEmpty() && (hasUiOrMetaSignal || matchedCodeMarkers.size >= 3)
+        if (hasStrongCodeSignal) {
             strongSignalCount++
             score += (matchedCodeMarkers.size.coerceAtMost(4) * 14)
             reasons.add("Код/права HVAC: ${matchedCodeMarkers.take(3).joinToString(", ")}")
@@ -551,6 +562,14 @@ object ClimateAppFinderEngine {
         }
 
         return null
+    }
+
+    private fun isGenericCarServicePermissionString(raw: String): Boolean {
+        val low = raw.trim().lowercase(Locale.US)
+        return low == "car hvac" ||
+            low.startsWith("access your car's hvac") ||
+            low.startsWith("control car's hvac") ||
+            low.startsWith("control car climate")
     }
 
     internal fun isStrongClimateUiString(raw: String): Boolean {
