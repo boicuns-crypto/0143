@@ -93,10 +93,21 @@ data class ArscParsedPool(
     val rawStylesBlock: ByteArray
 )
 
+data class ArscRebuildResult(
+    val bytes: ByteArray,
+    val replacedCount: Int
+)
+
+data class ArscApplyApkResult(
+    val signResult: ApkSignResult,
+    val replacedStringsCount: Int
+)
+
 object ArscTranslatorEngine {
 
     private const val RES_STRING_POOL_TYPE = 0x0001
     private const val RES_TABLE_TYPE = 0x0002
+    private const val RES_TABLE_PACKAGE_TYPE = 0x0200
     private const val FLAG_SORTED = 0x0001
     private const val FLAG_UTF8 = 0x0100
     private const val MAX_ARSC_BYTES = 32 * 1024 * 1024
@@ -186,8 +197,18 @@ object ArscTranslatorEngine {
             "Некорректный размер заголовка таблицы resources.arsc: $tableHeaderSize"
         }
 
-        val poolOffset = tableHeaderSize
-        require(poolOffset + 28 <= arscBytes.size) { "Отсутствует ResStringPool" }
+        var poolOffset = tableHeaderSize
+        while (poolOffset + 8 <= arscBytes.size) {
+            val chunkType = readU16LE(arscBytes, poolOffset)
+            if (chunkType == RES_STRING_POOL_TYPE) break
+            if (chunkType == RES_TABLE_PACKAGE_TYPE) {
+                error("Глобальный ResStringPool (0x0001) не найден перед ResTable_package")
+            }
+            val chunkSize = readU32LE(arscBytes, poolOffset + 4).toInt()
+            if (chunkSize < 8 || poolOffset + chunkSize > arscBytes.size) break
+            poolOffset += chunkSize
+        }
+        require(poolOffset + 28 <= arscBytes.size) { "Отсутствует глобальный ResStringPool" }
         val poolType = readU16LE(arscBytes, poolOffset)
         require(poolType == RES_STRING_POOL_TYPE) {
             "Ожидался RES_STRING_POOL_TYPE (0x0001), получено 0x%04X".format(Locale.US, poolType)
@@ -268,11 +289,22 @@ object ArscTranslatorEngine {
     fun rebuildResourcesArsc(
         originalArscBytes: ByteArray,
         translationsByIndex: Map<Int, String>
-    ): ByteArray {
+    ): ByteArray = rebuildResourcesArscWithStats(originalArscBytes, translationsByIndex).bytes
+
+    fun rebuildResourcesArscWithStats(
+        originalArscBytes: ByteArray,
+        translationsByIndex: Map<Int, String>
+    ): ArscRebuildResult {
         val parsed = parseResourcesArsc(originalArscBytes)
+        var replacedCount = 0
         val strings = parsed.entries.map { item ->
             val t = translationsByIndex[item.index]
-            if (!t.isNullOrBlank()) t else item.original
+            if (!t.isNullOrBlank()) {
+                replacedCount++
+                t
+            } else {
+                item.original
+            }
         }
 
         val newStringOffsets = IntArray(strings.size)
@@ -356,7 +388,7 @@ object ArscTranslatorEngine {
         if (tailLen > 0) {
             System.arraycopy(originalArscBytes, tailStart, out, parsed.poolChunkOffset + newPoolBytes.size, tailLen)
         }
-        return out
+        return ArscRebuildResult(bytes = out, replacedCount = replacedCount)
     }
 
     fun applyTranslationsToApkAndResign(
@@ -365,6 +397,35 @@ object ArscTranslatorEngine {
         translationsByIndex: Map<Int, String>,
         minSdk: Int = 14
     ): ApkSignResult {
+        return applyTranslationsToApkAndResignWithStats(
+            context = context,
+            workingApkFile = workingApkFile,
+            translationsByIndex = translationsByIndex,
+            minSdk = minSdk
+        ).signResult
+    }
+
+    fun applyTranslationsToApkAndResignWithStats(
+        context: Context,
+        workingApkFile: File,
+        translationsByIndex: Map<Int, String>,
+        minSdk: Int = 14
+    ): ArscApplyApkResult {
+        val keyDir = File(context.filesDir, "apk_signing_keys").apply { mkdirs() }
+        return applyTranslationsToApkAndResignWithStats(
+            keyDir = keyDir,
+            workingApkFile = workingApkFile,
+            translationsByIndex = translationsByIndex,
+            minSdk = minSdk
+        )
+    }
+
+    fun applyTranslationsToApkAndResignWithStats(
+        keyDir: File,
+        workingApkFile: File,
+        translationsByIndex: Map<Int, String>,
+        minSdk: Int = 14
+    ): ArscApplyApkResult {
         val entries = ZipSectionReader.listEntriesFromPartFile(workingApkFile)
         val arscEntry = entries.firstOrNull { it.fileName.equals("resources.arsc", ignoreCase = true) }
             ?: error("Файл resources.arsc не найден внутри APK")
@@ -378,10 +439,10 @@ object ArscTranslatorEngine {
                 maxBytes = MAX_ARSC_BYTES
             )
         }
-        val rebuiltArsc = rebuildResourcesArsc(origArsc, translationsByIndex)
+        val rebuilt = rebuildResourcesArscWithStats(origArsc, translationsByIndex)
 
         // CRITICAL for Android 8.1+: resources.arsc MUST be stored uncompressed (STORE = 0)
-        rebuiltArsc.inputStream().use { stream ->
+        rebuilt.bytes.inputStream().use { stream ->
             ZipSectionReader.replaceOrAddEntryFromStream(
                 zipFile = workingApkFile,
                 entryPath = arscEntry.fileName,
@@ -390,10 +451,14 @@ object ArscTranslatorEngine {
             )
         }
 
-        return ApkSigner.signApkFile(
-            context = context,
+        val signResult = ApkSigner.signApkFile(
+            keyDir = keyDir,
             apkFile = workingApkFile,
             minSdk = minSdk
+        )
+        return ArscApplyApkResult(
+            signResult = signResult,
+            replacedStringsCount = rebuilt.replacedCount
         )
     }
 
@@ -1600,8 +1665,13 @@ object ArscTranslatorEngine {
     }
 
     private fun encodeUtf8PoolString(out: ByteArrayOutputStream, text: String) {
-        val utf16CharLen = text.length
-        val utf8Bytes = text.toByteArray(StandardCharsets.UTF_8)
+        var safeText = if (text.length > 0x7FFF) text.take(0x7FFF) else text
+        var utf8Bytes = safeText.toByteArray(StandardCharsets.UTF_8)
+        while (utf8Bytes.size > 0x7FFF && safeText.isNotEmpty()) {
+            safeText = safeText.dropLast(1)
+            utf8Bytes = safeText.toByteArray(StandardCharsets.UTF_8)
+        }
+        val utf16CharLen = safeText.length
         writeUtf8Len(out, utf16CharLen)
         writeUtf8Len(out, utf8Bytes.size)
         out.write(utf8Bytes)
@@ -1641,6 +1711,7 @@ object ArscTranslatorEngine {
         for (i in styleOffsets.indices) {
             val maxCharIdx = (strings.getOrNull(i)?.length ?: 0) - 1
             var pos = styleOffsets[i]
+            if (pos < 0) continue
             while (pos + 4 <= copy.size) {
                 val nameRef = readU32LE(copy, pos)
                 if (nameRef == 0xFFFFFFFFL) break

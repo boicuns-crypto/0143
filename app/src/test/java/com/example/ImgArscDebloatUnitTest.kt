@@ -1488,4 +1488,210 @@ class ImgArscDebloatUnitTest {
         val dirAfter = Ext4Engine.listDirectory(imgFile, sb, "/system/app/AmapAuto")
         assertTrue(dirAfter.any { it.name == "AmapAuto.bak" && it.isBak })
     }
+
+    @Test
+    fun batchAudit_headunitWhitelistAndAospBlacklist_controlStringExtraction() {
+        val whitelist = listOf(
+            "com.ebo.settings",
+            "com.ebo.dialer",
+            "com.ebo.home",
+            "com.ebo.tuner",
+            "com.ebo.weather",
+            "com.ebo.mediacenter",
+            "com.ebo.rvc",
+            "com.ebo.media",
+            "com.ebo.btmusic"
+        )
+        whitelist.forEach { pkg ->
+            val (classifiedRisk, _) = DebloatAnalyzer.classifyApp(
+                packageName = pkg,
+                fileName = "$pkg.apk",
+                fullPath = "/system/priv-app/$pkg/$pkg.apk",
+                sharedUserId = "android.uid.system"
+            )
+            assertEquals(DebloatRisk.CRITICAL, classifiedRisk)
+            assertTrue(
+                "Whitelisted $pkg must always extract strings even with CRITICAL/system UID",
+                BatchAuditEngine.shouldExtractStringsForPackage(pkg, classifiedRisk)
+            )
+        }
+
+        val blacklist = listOf(
+            "com.android.phone",
+            "com.android.bluetooth",
+            "com.android.settings",
+            "com.android.systemui",
+            "com.android.webview"
+        )
+        blacklist.forEach { pkg ->
+            assertFalse(
+                "Blacklisted $pkg must never extract strings (SAFE check)",
+                BatchAuditEngine.shouldExtractStringsForPackage(pkg, DebloatRisk.SAFE)
+            )
+            assertFalse(
+                "Blacklisted $pkg must never extract strings (CRITICAL check)",
+                BatchAuditEngine.shouldExtractStringsForPackage(pkg, DebloatRisk.CRITICAL)
+            )
+        }
+
+        assertTrue(BatchAuditEngine.shouldExtractStringsForPackage("com.autonavi.amapauto", DebloatRisk.SAFE))
+        assertFalse(BatchAuditEngine.shouldExtractStringsForPackage("com.desay.canbus", DebloatRisk.CRITICAL))
+    }
+
+    @Test
+    fun batchApply_ignoresReviewRequirement_skipsDisableAction_fallsBackToBak_andLogsNameSizeCount() {
+        val sampleArsc = buildSyntheticArsc(
+            strings = listOf("系统设置", "导航"),
+            isUtf8 = true,
+            includeStyleOnFirst = false,
+            tailBytes = byteArrayOf(0x00, 0x02, 0x20, 0x01, 0x10, 0x00, 0x00, 0x00)
+        )
+        val rawApk = tmpDir.newFile("ebo_settings_raw.apk")
+        ZipOutputStream(rawApk.outputStream()).use { zos ->
+            val manifest = "manifest".toByteArray(StandardCharsets.UTF_8)
+            zos.putNextEntry(ZipEntry("AndroidManifest.xml"))
+            zos.write(manifest)
+            zos.closeEntry()
+
+            val crc = CRC32().apply { update(sampleArsc) }.value
+            val arscEntry = ZipEntry("resources.arsc").apply {
+                method = ZipEntry.STORED
+                size = sampleArsc.size.toLong()
+                compressedSize = sampleArsc.size.toLong()
+                this.crc = crc
+            }
+            zos.putNextEntry(arscEntry)
+            zos.write(sampleArsc)
+            zos.closeEntry()
+        }
+        val apkBytes = rawApk.readBytes()
+        assertTrue(apkBytes.size <= 4096)
+
+        val imgFile = tmpDir.newFile("system_batch_translate.img")
+        buildSyntheticExt4Image(
+            outFile = imgFile,
+            volumeName = "system",
+            buildPropBytes = "ro.build.id=BATCH_TR\n".toByteArray(StandardCharsets.UTF_8),
+            apkBytes = apkBytes
+        )
+        // Переименовываем APK в .bak внутри .img, чтобы проверить fallback-поиск (.apk -> .bak)
+        val toggleToBak = Ext4Engine.toggleApkInExt4(imgFile, "/system/app/AmapAuto/AmapAuto.apk", disable = true)
+        assertTrue(toggleToBak.isDisabled)
+
+        val sb = Ext4Engine.parseSuperblock(imgFile)
+        val outDir = tmpDir.newFolder("translated_apks_ebo")
+        val keyDir = tmpDir.newFolder("signing_keys_ebo")
+
+        // 1. Пакет с пустым action = "" (не "review") -> ДОЛЖЕН перевестись даже при .bak в образе
+        // 2. Второй пакет с action = "disable" -> НЕ должен переводиться несмотря на непустой translation
+        val doc = BatchAuditDocument(
+            format = BatchAuditEngine.FORMAT_V1,
+            imageName = "system.img",
+            apps = listOf(
+                BatchAuditAppRecord(
+                    path = "/system/app/AmapAuto/AmapAuto.apk",
+                    packageName = "com.ebo.settings",
+                    appName = "EBO Settings",
+                    sharedUserId = "android.uid.system",
+                    sizeMb = 0.01,
+                    activitiesCount = 2,
+                    preliminaryRisk = "CRITICAL",
+                    action = "",
+                    stringsCount = 2
+                ),
+                BatchAuditAppRecord(
+                    path = "/system/app/DisabledApp/DisabledApp.apk",
+                    packageName = "com.example.disabled",
+                    appName = "Disabled App",
+                    sharedUserId = null,
+                    sizeMb = 0.01,
+                    activitiesCount = 1,
+                    preliminaryRisk = "SAFE_TO_DISABLE",
+                    action = "disable",
+                    stringsCount = 1
+                )
+            ),
+            strings = listOf(
+                BatchAuditStringRecord("com.ebo.settings", 0, "系统设置", "Настройки ГУ"),
+                BatchAuditStringRecord("com.ebo.settings", 1, "导航", "Навигация"),
+                BatchAuditStringRecord("com.example.disabled", 0, "Music", "Музыка")
+            )
+        )
+
+        val res = BatchAuditEngine.applyBatchImportToExt4(
+            context = null,
+            imgFile = imgFile,
+            superblock = sb,
+            doc = doc,
+            translatedOutDirOverride = outDir,
+            signingKeyDirOverride = keyDir
+        ) { _, _ -> }
+
+        assertEquals(1, res.translatedApkCount)
+        assertEquals(2, res.translatedStringsApplied)
+
+        val outApk = File(outDir, "com.ebo.settings_ru.apk")
+        assertTrue(outApk.exists() && outApk.length() > 0L)
+        assertFalse(File(outDir, "com.example.disabled_ru.apk").exists())
+
+        val okLog = res.logLines.firstOrNull { it.contains("com.ebo.settings_ru.apk") }
+        assertNotNull(okLog)
+        assertTrue(okLog!!.contains("${outApk.length()} Б"))
+        assertTrue(okLog.contains("заменено строк: 2"))
+
+        val reparsedPool = ArscTranslatorEngine.loadStringsFromApk(outApk)
+        assertEquals("Настройки ГУ", reparsedPool.entries[0].original)
+        assertEquals("Навигация", reparsedPool.entries[1].original)
+    }
+
+    @Test
+    fun arscGlobalStringPool_overwritesAllConfigs_recalculatesSizesAndOffsets() {
+        // Синтетический ResTable_package + 3 ResTable_type (default, en, zh-CN), ссылающиеся на индексы глобального пула 0, 1, 2
+        val pkgTail = ByteArrayOutputStream().apply {
+            // ResTable_package header mock (type=0x0200, headerSize=288, size=44) with 3 config markers
+            writeU16(this, 0x0200)
+            writeU16(this, 288)
+            writeU32(this, 44L)
+            // Config refs (36 bytes -> total 44 bytes, 4-byte aligned): default->idx 0, en->idx 1, zh-CN->idx 2
+            write("CFG_DEFAULT_0001CFG_EN_0002CFG_ZHCN_".toByteArray(StandardCharsets.US_ASCII))
+        }.toByteArray()
+
+        val strings = listOf("Settings", "Radio", "收音机", "res/drawable/ic.png")
+        val utf8Arsc = buildSyntheticArsc(
+            strings = strings,
+            isUtf8 = true,
+            includeStyleOnFirst = false,
+            tailBytes = pkgTail
+        )
+
+        val rebuildRes = ArscTranslatorEngine.rebuildResourcesArscWithStats(
+            originalArscBytes = utf8Arsc,
+            translationsByIndex = mapOf(
+                0 to "Настройки системы автомобиля",
+                1 to "Радиоприёмник FM/AM",
+                2 to "Радио (CN)",
+                99 to "Несуществующий индекс"
+            )
+        )
+        assertEquals(3, rebuildRes.replacedCount)
+        val out = rebuildRes.bytes
+        assertEquals(0, out.size % 4)
+
+        // Проверка ResTable_header.size == out.size
+        val tableHeaderSize = (out[2].toInt() and 0xFF) or ((out[3].toInt() and 0xFF) shl 8)
+        val declaredTableSize = (out[4].toLong() and 0xFFL) or
+            ((out[5].toLong() and 0xFFL) shl 8) or
+            ((out[6].toLong() and 0xFFL) shl 16) or
+            ((out[7].toLong() and 0xFFL) shl 24)
+        assertEquals(out.size.toLong(), declaredTableSize)
+
+        val parsed = ArscTranslatorEngine.parseResourcesArsc(out)
+        assertEquals(tableHeaderSize, parsed.poolChunkOffset)
+        assertEquals(out.size, parsed.poolChunkOffset + parsed.poolChunkSize + pkgTail.size)
+        assertEquals("Настройки системы автомобиля", parsed.entries[0].original)
+        assertEquals("Радиоприёмник FM/AM", parsed.entries[1].original)
+        assertEquals("Радио (CN)", parsed.entries[2].original)
+        assertEquals("res/drawable/ic.png", parsed.entries[3].original)
+        assertTrue(out.takeLast(pkgTail.size).toByteArray().contentEquals(pkgTail))
+    }
 }

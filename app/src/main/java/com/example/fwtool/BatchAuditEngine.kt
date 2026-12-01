@@ -75,6 +75,36 @@ object BatchAuditEngine {
         "/vendor/priv-app"
     )
 
+    val HEADUNIT_WHITELIST_PACKAGES = setOf(
+        "com.ebo.settings",
+        "com.ebo.dialer",
+        "com.ebo.home",
+        "com.ebo.tuner",
+        "com.ebo.weather",
+        "com.ebo.mediacenter",
+        "com.ebo.rvc",
+        "com.ebo.media",
+        "com.ebo.btmusic"
+    )
+
+    val AOSP_BLACKLIST_PACKAGES = setOf(
+        "com.android.phone",
+        "com.android.bluetooth",
+        "com.android.settings",
+        "com.android.systemui",
+        "com.android.webview"
+    )
+
+    fun shouldExtractStringsForPackage(
+        packageName: String,
+        risk: DebloatRisk
+    ): Boolean {
+        val normPkg = packageName.trim().lowercase(Locale.US)
+        if (normPkg in AOSP_BLACKLIST_PACKAGES) return false
+        if (normPkg in HEADUNIT_WHITELIST_PACKAGES) return true
+        return risk != DebloatRisk.CRITICAL
+    }
+
     fun mapRiskToBatchString(risk: DebloatRisk): String = when (risk) {
         DebloatRisk.SAFE -> "SAFE_TO_DISABLE"
         DebloatRisk.CAUTION -> "CAUTION"
@@ -142,7 +172,7 @@ object BatchAuditEngine {
                     val sizeMb = ((entry.size / (1024.0 * 1024.0)) * 100.0).roundToLong() / 100.0
 
                     var extractedStringsCount = 0
-                    if (risk != DebloatRisk.CRITICAL) {
+                    if (shouldExtractStringsForPackage(pkgName, risk)) {
                         val arscPool = runCatching {
                             ArscTranslatorEngine.loadStringsFromApk(tempApk)
                         }.getOrNull()
@@ -328,12 +358,72 @@ object BatchAuditEngine {
         )
     }
 
+    internal fun buildPathLookupCandidates(requestedPath: String): List<String> {
+        val clean = requestedPath.trim().replace('\\', '/')
+        if (clean.isEmpty()) return emptyList()
+        val norm = "/" + clean.trimStart('/')
+        val lower = norm.lowercase(Locale.US)
+        return buildList {
+            add(norm)
+            when {
+                lower.endsWith(".apk.bak") -> {
+                    val stem = norm.dropLast(8)
+                    add("$stem.apk")
+                    add("$stem.bak")
+                }
+                lower.endsWith(".apk") -> {
+                    val stem = norm.dropLast(4)
+                    add("$stem.bak")
+                    add("$stem.apk.bak")
+                }
+                lower.endsWith(".bak") -> {
+                    val stem = norm.dropLast(4)
+                    add("$stem.apk")
+                    add("$stem.apk.bak")
+                }
+                else -> {
+                    add("$norm.apk")
+                    add("$norm.bak")
+                }
+            }
+        }.distinct()
+    }
+
+    internal fun findExt4EntryByPathVariants(
+        entries: List<Ext4Entry>,
+        imgFile: File,
+        superblock: Ext4Superblock,
+        requestedPath: String
+    ): Ext4Entry? {
+        val candidates = buildPathLookupCandidates(requestedPath)
+        if (candidates.isEmpty()) return null
+        for (cand in candidates) {
+            val hit = entries.firstOrNull { it.fullPath.equals(cand, ignoreCase = true) }
+            if (hit != null) return hit
+        }
+        for (cand in candidates) {
+            val resolved = runCatching { Ext4Engine.resolveEntry(imgFile, superblock, cand) }.getOrNull()
+            if (resolved != null && !resolved.isDir) return resolved
+        }
+        return null
+    }
+
+    private fun formatFileSizeReadable(bytes: Long): String {
+        val safe = bytes.coerceAtLeast(0L)
+        return when {
+            safe < 1024L -> "$safe Б"
+            safe < 1024L * 1024L -> String.format(Locale.US, "%.1f КБ", safe / 1024.0)
+            else -> String.format(Locale.US, "%.2f МБ", safe / (1024.0 * 1024.0))
+        }
+    }
+
     fun applyBatchImportToExt4(
         context: Context?,
         imgFile: File,
         superblock: Ext4Superblock,
         doc: BatchAuditDocument,
         translatedOutDirOverride: File? = null,
+        signingKeyDirOverride: File? = null,
         onProgress: (fraction: Float?, message: String) -> Unit
     ): BatchImportResult {
         onProgress(0.05f, "Индексация APK в EXT4-образе…")
@@ -350,10 +440,23 @@ object BatchAuditEngine {
         val logLines = mutableListOf<String>()
         val patches = mutableListOf<BatchExt4PatchInfo>()
 
-        val actionApps = doc.apps.filter { it.action == "disable" || it.action == "enable" }
+        val actionApps = doc.apps.filter {
+            val act = it.action.trim()
+            act.equals("disable", ignoreCase = true) || act.equals("enable", ignoreCase = true)
+        }
+        val disabledPackagesLower = doc.apps
+            .filter { it.packageName.isNotBlank() && it.action.trim().equals("disable", ignoreCase = true) }
+            .mapTo(HashSet()) { it.packageName.trim().lowercase(Locale.US) }
+
+        // Переводим любой пакет из strings (с непустым translation), кроме тех, для которых в apps указано action == "disable"
         val translatedByPkg = doc.strings
-            .filter { it.translation.isNotBlank() }
-            .groupBy { it.packageName }
+            .filter {
+                val pkg = it.packageName.trim()
+                pkg.isNotEmpty() &&
+                    it.translation.isNotBlank() &&
+                    pkg.lowercase(Locale.US) !in disabledPackagesLower
+            }
+            .groupBy { it.packageName.trim() }
 
         val totalSteps = (actionApps.size + translatedByPkg.size).coerceAtLeast(1)
         var doneSteps = 0
@@ -365,7 +468,7 @@ object BatchAuditEngine {
                 (doneSteps.toFloat() / totalSteps.toFloat()).coerceIn(0f, 1f),
                 "EXT4 (${app.action}): ${app.packageName}"
             )
-            val wantDisable = app.action == "disable"
+            val wantDisable = app.action.trim().equals("disable", ignoreCase = true)
             if (wantDisable) {
                 val assessment = SafeDisableEngine.assessSafety(
                     packageName = app.packageName,
@@ -379,12 +482,12 @@ object BatchAuditEngine {
                 }
             }
 
-            val baseNoExt = app.path.substringBeforeLast('.')
-            val entry = allImgEntries.firstOrNull { candidate ->
-                candidate.fullPath.equals(app.path, ignoreCase = true) ||
-                    candidate.fullPath.equals("$baseNoExt.apk", ignoreCase = true) ||
-                    candidate.fullPath.equals("$baseNoExt.bak", ignoreCase = true)
-            }
+            val entry = findExt4EntryByPathVariants(
+                entries = allImgEntries,
+                imgFile = imgFile,
+                superblock = superblock,
+                requestedPath = app.path
+            )
             if (entry == null) {
                 logLines.add("[ПРОПУСК] Не найден в образе: ${app.path}")
                 continue
@@ -420,16 +523,25 @@ object BatchAuditEngine {
 
         if (translatedByPkg.isNotEmpty()) {
             outDir.mkdirs()
-            val appCtx = requireNotNull(context) { "Для переподписи APK требуется Android Context" }
+            val keyDir = signingKeyDirOverride
+                ?: File(
+                    requireNotNull(context) { "Для переподписи APK требуется Android Context" }.filesDir,
+                    "apk_signing_keys"
+                ).apply { mkdirs() }
             val freshEntries = Ext4Engine.findAllApks(
                 imgFile = imgFile,
                 superblock = superblock,
                 roots = BATCH_SCAN_ROOTS,
                 includeBak = true
             )
-            val pathByPkg = doc.apps
-                .filter { it.packageName.isNotBlank() && it.path.isNotBlank() }
-                .associate { it.packageName to it.path }
+            val pathByPkgLower = LinkedHashMap<String, String>()
+            for (app in doc.apps) {
+                val pkgKey = app.packageName.trim().lowercase(Locale.US)
+                val p = app.path.trim()
+                if (pkgKey.isNotEmpty() && p.isNotEmpty() && !pathByPkgLower.containsKey(pkgKey)) {
+                    pathByPkgLower[pkgKey] = p
+                }
+            }
 
             for ((pkgName, strList) in translatedByPkg) {
                 doneSteps++
@@ -437,20 +549,21 @@ object BatchAuditEngine {
                     (doneSteps.toFloat() / totalSteps.toFloat()).coerceIn(0f, 1f),
                     "Перевод и подпись APK: $pkgName (${strList.size} строк)…"
                 )
-                val targetPath = pathByPkg[pkgName]
-                val baseNoExt = targetPath?.substringBeforeLast('.')
-                val entry = if (baseNoExt != null) {
-                    freshEntries.firstOrNull {
-                        it.fullPath.equals(targetPath, ignoreCase = true) ||
-                            it.fullPath.equals("$baseNoExt.apk", ignoreCase = true) ||
-                            it.fullPath.equals("$baseNoExt.bak", ignoreCase = true)
-                    }
+                val targetPath = pathByPkgLower[pkgName.lowercase(Locale.US)]
+                val entry = if (!targetPath.isNullOrBlank()) {
+                    findExt4EntryByPathVariants(
+                        entries = freshEntries,
+                        imgFile = imgFile,
+                        superblock = superblock,
+                        requestedPath = targetPath
+                    )
                 } else {
                     null
                 }
 
                 if (entry == null) {
-                    logLines.add("[ПРОПУСК ПЕРЕВОДА] Не найден APK для $pkgName")
+                    val pathHint = if (!targetPath.isNullOrBlank()) " (путь: $targetPath)" else ""
+                    logLines.add("[ПРОПУСК ПЕРЕВОДА] Не найден APK для $pkgName$pathHint")
                     continue
                 }
 
@@ -463,14 +576,19 @@ object BatchAuditEngine {
                     tmpExtract.copyTo(signedOutApk, overwrite = true)
 
                     val transMap = strList.associate { it.index to it.translation }
-                    ArscTranslatorEngine.applyTranslationsToApkAndResign(
-                        context = appCtx,
+                    val applyRes = ArscTranslatorEngine.applyTranslationsToApkAndResignWithStats(
+                        keyDir = keyDir,
                         workingApkFile = signedOutApk,
                         translationsByIndex = transMap
                     )
+                    val outSize = signedOutApk.length()
+                    val sizeLabel = formatFileSizeReadable(outSize)
+                    val replacedCount = applyRes.replacedStringsCount
                     translatedApkCount++
-                    translatedStringsApplied += transMap.size
-                    logLines.add("[OK] Переведён и подписан: ${signedOutApk.name} (${transMap.size} строк)")
+                    translatedStringsApplied += replacedCount
+                    logLines.add(
+                        "[OK] Переведён и подписан: ${signedOutApk.name} • размер: $sizeLabel ($outSize Б) • заменено строк: $replacedCount"
+                    )
                 } catch (err: Throwable) {
                     runCatching { if (signedOutApk.exists()) signedOutApk.delete() }
                     logLines.add("[ОШИБКА ПЕРЕВОДА] $pkgName: ${err.message}")
