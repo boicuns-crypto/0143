@@ -119,7 +119,8 @@ data class DeepScanHit(
     val classification: PartClassification,
     val packageName: String? = null,
     val appLabel: String? = null,
-    val isExactSize: Boolean = false
+    val isExactSize: Boolean = false,
+    val tags: List<String> = emptyList()
 ) {
     val isApk: Boolean
         get() = signatureType == "APK" || signatureType == "APK / ZIP" || packageName != null
@@ -133,6 +134,9 @@ data class DeepScanHit(
     val suggestedExtension: String
         get() = when {
             isApk -> ".apk"
+            signatureType.contains("Kanzi", ignoreCase = true) || signatureType.contains("kzb", ignoreCase = true) -> ".kzb"
+            signatureType.contains("QNX IFS", ignoreCase = true) -> ".ifs"
+            signatureType.contains("QFS", ignoreCase = true) || signatureType.contains("QNX6", ignoreCase = true) -> ".qfs"
             signatureType.contains("ZIP") -> ".zip"
             signatureType == "GZIP" -> ".gz"
             signatureType == "TAR" -> ".tar"
@@ -179,10 +183,14 @@ object FirmwareEngine {
         "SquashFS (BE)" to "sqsh".toByteArray(),
         "U-Boot uImage" to byteArrayOf(0x27, 0x05, 0x19, 0x56),
         "Android Boot" to "ANDROID!".toByteArray(),
+        "QNX IFS Startup (LE)" to byteArrayOf(0xEB.toByte(), 0x7E, 0xFF.toByte(), 0x00),
+        "QNX IFS Startup (BE)" to byteArrayOf(0x00, 0xFF.toByte(), 0x7E, 0xEB.toByte()),
+        "QNX6 Superblock (QFS)" to byteArrayOf(0x22, 0x11, 0x19, 0x68),
         "Device Tree (DTB)" to byteArrayOf(0xD0.toByte(), 0x0D, 0xFE.toByte(), 0xED.toByte()),
         "Sparse Image" to byteArrayOf(0x3A, 0xFF.toByte(), 0x26, 0xED.toByte()),
         "UBIFS/UBI" to "UBI#".toByteArray(),
         "ELF Binary" to byteArrayOf(0x7F, 'E'.code.toByte(), 'L'.code.toByte(), 'F'.code.toByte()),
+        "Kanzi Binary (KZBF)" to "KZBF".toByteArray(),
         "ZIP Archive" to byteArrayOf('P'.code.toByte(), 'K'.code.toByte(), 0x03, 0x04),
         "GZIP" to byteArrayOf(0x1F, 0x8B.toByte(), 0x08)
     )
@@ -1545,6 +1553,11 @@ object FirmwareEngine {
 
         val scanSignatures = linkedMapOf(
             "Android Boot" to "ANDROID!".toByteArray(),
+            "QNX IFS Startup" to byteArrayOf(0xEB.toByte(), 0x7E, 0xFF.toByte(), 0x00),
+            "QNX IFS Startup (BE)" to byteArrayOf(0x00, 0xFF.toByte(), 0x7E, 0xEB.toByte()),
+            "QNX IFS / QFS" to byteArrayOf(0x22, 0x11, 0x19, 0x68),
+            "QNX IFS / QFS (BE)" to byteArrayOf(0x68, 0x19, 0x11, 0x22),
+            "QNX IFS / QFS (ASCII)" to "QNXIFS".toByteArray(),
             "SquashFS (LE)" to "hsqs".toByteArray(),
             "SquashFS (BE)" to "sqsh".toByteArray(),
             "Device Tree (DTB)" to byteArrayOf(0xD0.toByte(), 0x0D, 0xFE.toByte(), 0xED.toByte()),
@@ -1552,6 +1565,7 @@ object FirmwareEngine {
             "Sparse Image" to byteArrayOf(0x3A, 0xFF.toByte(), 0x26, 0xED.toByte()),
             "UBIFS/UBI" to "UBI#".toByteArray(),
             "ELF Binary" to byteArrayOf(0x7F, 'E'.code.toByte(), 'L'.code.toByte(), 'F'.code.toByte()),
+            "Kanzi Binary (.kzb)" to "KZB".toByteArray(),
             "ZIP / APK" to ZIP_MAGIC,
             "GZIP" to byteArrayOf(0x1F, 0x8B.toByte(), 0x08)
         )
@@ -1565,7 +1579,7 @@ object FirmwareEngine {
         val boundaryBuf = ByteArray(overlap * 2)
 
         val rawHits = mutableListOf<Pair<Long, String>>()
-        val exactZipSizes = HashMap<Long, Long>()
+        val exactSizes = HashMap<Long, Long>()
         val sigCounts = HashMap<String, Int>(scanSignatures.size + 1)
         val lastSigEnd = HashMap<String, Long>(scanSignatures.size + 1)
         val seenImageOffsets = HashSet<Long>()
@@ -1585,15 +1599,50 @@ object FirmwareEngine {
                             return relPos + 3L
                         }
                     }
+                    if (sigName == "Kanzi Binary (.kzb)") {
+                        if (!isValidKzbHeaderAt(verifyRaf, scanStart + relPos, actualLen - relPos)) {
+                            return relPos + 3L
+                        }
+                    }
+                    val normalizedSig = when (sigName) {
+                        "QNX IFS Startup (BE)" -> "QNX IFS Startup"
+                        "QNX IFS / QFS (BE)", "QNX IFS / QFS (ASCII)" -> "QNX IFS / QFS"
+                        else -> sigName
+                    }
                     if (!seenImageOffsets.add(relPos)) {
                         return relPos + 512L
                     }
-                    rawHits.add(relPos to sigName)
-                    if (sigName == "ZIP / APK") {
-                        val exactZip = findZipArchiveEndSize(verifyRaf, scanStart + relPos, actualLen - relPos)
-                        if (exactZip != null && exactZip > 0L) {
-                            exactZipSizes[relPos] = exactZip
-                            return relPos + exactZip
+                    rawHits.add(relPos to normalizedSig)
+                    when (normalizedSig) {
+                        "ZIP / APK" -> {
+                            val exactZip = findZipArchiveEndSize(verifyRaf, scanStart + relPos, actualLen - relPos)
+                            if (exactZip != null && exactZip > 0L) {
+                                exactSizes[relPos] = exactZip
+                                return relPos + exactZip
+                            }
+                        }
+                        "Kanzi Binary (.kzb)" -> {
+                            val kzbSize = probeKzbContainerSize(verifyRaf, scanStart + relPos, actualLen - relPos)
+                            if (kzbSize != null && kzbSize > 0L) {
+                                exactSizes[relPos] = kzbSize
+                                return relPos + kzbSize
+                            }
+                            return relPos + 16L
+                        }
+                        "QNX IFS Startup" -> {
+                            val ifsSize = probeQnxIfsStoredSize(verifyRaf, scanStart + relPos, actualLen - relPos)
+                            if (ifsSize != null && ifsSize > 0L) {
+                                exactSizes[relPos] = ifsSize
+                                return relPos + ifsSize
+                            }
+                            return relPos + 64L
+                        }
+                        "QNX IFS / QFS" -> {
+                            val qfsSize = probeQnx6FsSize(verifyRaf, scanStart + relPos, actualLen - relPos)
+                            if (qfsSize != null && qfsSize > 0L) {
+                                exactSizes[relPos] = qfsSize
+                            }
+                            return relPos + 64L
                         }
                     }
                     return relPos + 512L
@@ -1729,14 +1778,19 @@ object FirmwareEngine {
                     val (relOffset, sigName) = sorted[i]
                     val nextRel = if (i + 1 < sorted.size) sorted[i + 1].first else actualLen
                     val isZip = sigName == "ZIP / APK"
-                    val exactSize = if (isZip) exactZipSizes[relOffset] else null
+                    val exactSize = exactSizes[relOffset]
                     val estSize = exactSize ?: (nextRel - relOffset).coerceAtLeast(1L)
                     val isExact = exactSize != null
 
                     var displaySig = sigName
                     var packageName: String? = null
                     var appLabel: String? = null
-                    val cls: PartClassification
+                    var hitTags: List<String> = when (sigName) {
+                        "Kanzi Binary (.kzb)" -> listOf("KANZI")
+                        "QNX IFS Startup", "QNX IFS / QFS" -> listOf("QNX")
+                        else -> emptyList()
+                    }
+                    var cls: PartClassification
 
                     if (isZip) {
                         val entries = runCatching {
@@ -1795,6 +1849,35 @@ object FirmwareEngine {
                                 isZipHint = true
                             )
                         }
+                    } else if (sigName == "Kanzi Binary (.kzb)") {
+                        cls = PartClassification(
+                            category = PartCategory.APPS,
+                            friendlyTitle = "Kanzi Binary (.kzb)",
+                            summary = if (isExact) {
+                                "Заголовок Kanzi Studio (KZB) • размер контейнера: $estSize Б"
+                            } else {
+                                "Заголовок Kanzi Studio (KZB) • фрагмент до след. границы: $estSize Б"
+                            },
+                            risk = PartRisk.SAFE
+                        )
+                    } else if (sigName == "QNX IFS Startup") {
+                        cls = PartClassification(
+                            category = PartCategory.OS_KERNEL,
+                            friendlyTitle = "QNX IFS Startup",
+                            summary = if (isExact) {
+                                "Сигнатура 0x00FF7EEB (QNX Image File System) • stored_size: $estSize Б"
+                            } else {
+                                "Сигнатура 0x00FF7EEB (QNX Image File System)"
+                            },
+                            risk = PartRisk.CAUTION
+                        )
+                    } else if (sigName == "QNX IFS / QFS") {
+                        cls = PartClassification(
+                            category = PartCategory.OS_KERNEL,
+                            friendlyTitle = "QNX IFS / QFS",
+                            summary = "Сигнатура QNX IFS / Power-Safe QFS ($estSize Б)",
+                            risk = PartRisk.CAUTION
+                        )
                     } else {
                         cls = PartClassifier.classifyFromFile(
                             raf = verifyRaf,
@@ -1803,6 +1886,12 @@ object FirmwareEngine {
                             partName = sigName,
                             isZipHint = false
                         )
+                        if (sigName == "GZIP") {
+                            val gzTags = peekGzipInnerTags(verifyRaf, scanStart + relOffset, estSize)
+                            if (gzTags.isNotEmpty()) {
+                                hitTags = (hitTags + gzTags).distinct()
+                            }
+                        }
                     }
 
                     hits.add(
@@ -1814,7 +1903,8 @@ object FirmwareEngine {
                             classification = cls,
                             packageName = packageName,
                             appLabel = appLabel,
-                            isExactSize = isExact
+                            isExactSize = isExact,
+                            tags = hitTags
                         )
                     )
                 }
@@ -2011,6 +2101,119 @@ object FirmwareEngine {
         val logBlockSize = readUInt32LE(sb, 0x18)
         val revLevel = readUInt32LE(sb, 0x4C)
         return inodesCount > 0L && blocksCount > 0L && logBlockSize <= 6L && revLevel <= 10L
+    }
+
+    private fun isValidKzbHeaderAt(raf: RandomAccessFile, offset: Long, availLen: Long): Boolean {
+        if (offset < 0L || availLen < 4L || offset + 4L > raf.length()) return false
+        val hdr = ByteArray(4)
+        raf.seek(offset)
+        if (readFullyUpTo(raf, hdr, 4) < 4) return false
+        if (hdr[0] != 'K'.code.toByte() || hdr[1] != 'Z'.code.toByte() || hdr[2] != 'B'.code.toByte()) return false
+        val fourth = hdr[3].toInt() and 0xFF
+        return fourth in 0x00..0x0F || fourth == 'F'.code
+    }
+
+    private fun probeKzbContainerSize(raf: RandomAccessFile, offset: Long, availLen: Long): Long? {
+        if (offset < 0L || availLen < 16L || offset + 16L > raf.length()) return null
+        val hdr = ByteArray(16)
+        raf.seek(offset)
+        if (readFullyUpTo(raf, hdr, 16) < 16) return null
+        // Поддержка явного размера контейнера для заголовков KZBF с маркерным полем размера
+        if (hdr[0] == 'K'.code.toByte() && hdr[1] == 'Z'.code.toByte() &&
+            hdr[2] == 'B'.code.toByte() && hdr[3] == 'F'.code.toByte()
+        ) {
+            val headerSz = readUInt32LE(hdr, 4)
+            val totalSz = readUInt32LE(hdr, 8)
+            if (headerSz in 16L..4096L && totalSz in headerSz..availLen) {
+                return totalSz
+            }
+        }
+        return null
+    }
+
+    private fun probeQnxIfsStoredSize(raf: RandomAccessFile, offset: Long, availLen: Long): Long? {
+        if (offset < 0L || availLen < 0x30L || offset + 0x30L > raf.length()) return null
+        val hdr = ByteArray(0x30)
+        raf.seek(offset)
+        if (readFullyUpTo(raf, hdr, 0x30) < 0x30) return null
+        val b0 = hdr[0].toInt() and 0xFF
+        val b1 = hdr[1].toInt() and 0xFF
+        val b2 = hdr[2].toInt() and 0xFF
+        val b3 = hdr[3].toInt() and 0xFF
+        val isLe = b0 == 0xEB && b1 == 0x7E && b2 == 0xFF && b3 == 0x00
+        val isBe = b0 == 0x00 && b1 == 0xFF && b2 == 0x7E && b3 == 0xEB
+        if (!isLe && !isBe) return null
+
+        val hdrSize = if (isLe) readUInt16LE(hdr, 4) else ((b(hdr[4]) shl 8) or b(hdr[5]))
+        val startupSize = if (isLe) readUInt32LE(hdr, 0x20) else readUInt32BE(hdr, 0x20)
+        val storedSize = if (isLe) readUInt32LE(hdr, 0x24) else readUInt32BE(hdr, 0x24)
+        if (hdrSize in 64..4096 && storedSize in 64L..availLen && (startupSize == 0L || startupSize <= storedSize)) {
+            return storedSize
+        }
+        return null
+    }
+
+    private fun probeQnx6FsSize(raf: RandomAccessFile, offset: Long, availLen: Long): Long? {
+        if (offset < 0L || availLen < 0x40L || offset + 0x40L > raf.length()) return null
+        val sb = ByteArray(0x40)
+        raf.seek(offset)
+        if (readFullyUpTo(raf, sb, 0x40) < 0x40) return null
+        val b0 = b(sb[0]); val b1 = b(sb[1]); val b2 = b(sb[2]); val b3 = b(sb[3])
+        val isLe = b0 == 0x22 && b1 == 0x11 && b2 == 0x19 && b3 == 0x68
+        val isBe = b0 == 0x68 && b1 == 0x19 && b2 == 0x11 && b3 == 0x22
+        if (!isLe && !isBe) return null
+        val blkSize = if (isLe) readUInt32LE(sb, 0x30) else readUInt32BE(sb, 0x30)
+        val numBlocks = if (isLe) readUInt32LE(sb, 0x38) else readUInt32BE(sb, 0x38)
+        if (blkSize in setOf(512L, 1024L, 2048L, 4096L) && numBlocks > 0L) {
+            val total = blkSize * numBlocks
+            if (total in blkSize..availLen) return total
+        }
+        return null
+    }
+
+    private fun peekGzipInnerTags(raf: RandomAccessFile, offset: Long, availLen: Long): List<String> {
+        if (offset < 0L || availLen < 18L || offset + 18L > raf.length()) return emptyList()
+        return runCatching {
+            val limit = minOf(availLen, 256L * 1024L).toInt()
+            val raw = ByteArray(limit)
+            raf.seek(offset)
+            val got = readFullyUpTo(raf, raw, limit)
+            if (got < 18) return@runCatching emptyList()
+            java.util.zip.GZIPInputStream(java.io.ByteArrayInputStream(raw, 0, got), 8192).use { gz ->
+                val sample = ByteArray(32 * 1024)
+                var total = 0
+                while (total < sample.size) {
+                    val r = gz.read(sample, total, sample.size - total)
+                    if (r <= 0) break
+                    total += r
+                }
+                if (total < 4) return@use emptyList()
+                val tags = LinkedHashSet<String>()
+                for (i in 0..(total - 4)) {
+                    val s0 = b(sample[i]); val s1 = b(sample[i + 1]); val s2 = b(sample[i + 2]); val s3 = b(sample[i + 3])
+                    if ((s0 == 0xEB && s1 == 0x7E && s2 == 0xFF && s3 == 0x00) ||
+                        (s0 == 0x00 && s1 == 0xFF && s2 == 0x7E && s3 == 0xEB) ||
+                        (s0 == 0x22 && s1 == 0x11 && s2 == 0x19 && s3 == 0x68) ||
+                        (s0 == 0x68 && s1 == 0x19 && s2 == 0x11 && s3 == 0x22)
+                    ) {
+                        tags.add("QNX")
+                    }
+                    if (s0 == 'K'.code && s1 == 'Z'.code && s2 == 'B'.code && (s3 in 0x00..0x0F || s3 == 'F'.code)) {
+                        tags.add("KANZI")
+                    }
+                }
+                tags.toList()
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun b(v: Byte): Int = v.toInt() and 0xFF
+
+    private fun readUInt32BE(buf: ByteArray, offset: Int): Long {
+        return ((buf[offset].toLong() and 0xFFL) shl 24) or
+            ((buf[offset + 1].toLong() and 0xFFL) shl 16) or
+            ((buf[offset + 2].toLong() and 0xFFL) shl 8) or
+            (buf[offset + 3].toLong() and 0xFFL)
     }
 
     fun clearWorkspace(context: Context) {

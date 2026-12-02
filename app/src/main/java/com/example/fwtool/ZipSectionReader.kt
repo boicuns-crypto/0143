@@ -104,6 +104,10 @@ object ZipSectionReader {
 
             ext == "dtb" -> "Конфигурация железа (DTB)"
 
+            ext == "kzb" -> "Заголовок Kanzi Studio (KZB)"
+
+            ext in setOf("ifs", "qfs") || baseName.contains("qnx") -> "Образ QNX IFS / QFS"
+
             ext in setOf("zip", "tar", "gz", "tgz") -> "Вложенный архив"
 
             ext in setOf("png", "jpg", "jpeg", "bmp", "webp", "gif") -> "Графика / логотип"
@@ -311,11 +315,44 @@ object ZipSectionReader {
             return ArchiveContainerType.ZIP to listEntriesFromPartFile(file)
         }
         if (hdrRead >= 3 && header[0] == GZIP_MAGIC[0] && header[1] == GZIP_MAGIC[1] && header[2] == GZIP_MAGIC[2]) {
+            val innerProbe = runCatching {
+                file.inputStream().use { fis ->
+                    GZIPInputStream(fis, 8192).use { gz ->
+                        readLimited(gz, 2048)
+                    }
+                }
+            }.getOrNull()
+
+            val innerDetectedSuffixAndRole: Pair<String, String?> = if (innerProbe != null && innerProbe.size >= 4) {
+                val b0 = innerProbe[0].toInt() and 0xFF
+                val b1 = innerProbe[1].toInt() and 0xFF
+                val b2 = innerProbe[2].toInt() and 0xFF
+                val b3 = innerProbe[3].toInt() and 0xFF
+                when {
+                    (b0 == 0xEB && b1 == 0x7E && b2 == 0xFF && b3 == 0x00) ||
+                        (b0 == 0x00 && b1 == 0xFF && b2 == 0x7E && b3 == 0xEB) ->
+                        ".ifs" to "QNX IFS Startup (0x00FF7EEB) внутри GZIP"
+                    (b0 == 0x22 && b1 == 0x11 && b2 == 0x19 && b3 == 0x68) ||
+                        (b0 == 0x68 && b1 == 0x19 && b2 == 0x11 && b3 == 0x22) ->
+                        ".qfs" to "QNX6 Superblock (QFS) внутри GZIP"
+                    b0 == 'K'.code && b1 == 'Z'.code && b2 == 'B'.code && (b3 in 0x00..0x0F || b3 == 'F'.code) ->
+                        ".kzb" to "Заголовок Kanzi Studio (KZB) внутри GZIP"
+                    innerProbe.size >= 263 && String(innerProbe, 257, 5, StandardCharsets.US_ASCII) == "ustar" ->
+                        ".tar" to "TAR-контейнер внутри GZIP"
+                    else -> ".bin" to null
+                }
+            } else {
+                ".bin" to null
+            }
+
             val innerName = when {
                 lower.endsWith(".tar.gz") -> fileName.dropLast(3)
                 lower.endsWith(".tgz") -> fileName.dropLast(4) + ".tar"
-                lower.endsWith(".gz") -> fileName.dropLast(3).ifBlank { "payload.bin" }
-                else -> "${fileName}_unpacked"
+                lower.endsWith(".gz") -> {
+                    val stem = fileName.dropLast(3).ifBlank { "payload" }
+                    if (stem.contains('.')) stem else "$stem${innerDetectedSuffixAndRole.first}"
+                }
+                else -> "${fileName}_unpacked${innerDetectedSuffixAndRole.first}"
             }
             return ArchiveContainerType.GZIP to listOf(
                 ZipSectionEntry(
@@ -325,7 +362,7 @@ object ZipSectionReader {
                     compressionMethod = -1,
                     localHeaderOffset = 0L,
                     isEncrypted = false,
-                    roleHint = if (innerName.endsWith(".tar", ignoreCase = true)) {
+                    roleHint = innerDetectedSuffixAndRole.second ?: if (innerName.endsWith(".tar", ignoreCase = true)) {
                         "TAR-контейнер внутри GZIP"
                     } else {
                         describeFileRole(innerName)

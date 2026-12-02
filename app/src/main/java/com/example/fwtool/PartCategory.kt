@@ -1,8 +1,10 @@
 package com.example.fwtool
 
+import java.io.ByteArrayInputStream
 import java.io.RandomAccessFile
 import java.nio.charset.StandardCharsets
 import java.util.Locale
+import java.util.zip.GZIPInputStream
 
 enum class PartCategory(
     val displayName: String,
@@ -58,6 +60,10 @@ object PartClassifier {
     private val ELF_MAGIC = byteArrayOf(0x7F, 'E'.code.toByte(), 'L'.code.toByte(), 'F'.code.toByte())
     private val ZIP_MAGIC = byteArrayOf('P'.code.toByte(), 'K'.code.toByte(), 0x03, 0x04)
     private val SPARSE_MAGIC = byteArrayOf(0x3A, 0xFF.toByte(), 0x26, 0xED.toByte())
+    private val QNX_IFS_LE = byteArrayOf(0xEB.toByte(), 0x7E, 0xFF.toByte(), 0x00)
+    private val QNX_IFS_BE = byteArrayOf(0x00, 0xFF.toByte(), 0x7E, 0xEB.toByte())
+    private val QNX6_LE = byteArrayOf(0x22, 0x11, 0x19, 0x68)
+    private val QNX6_BE = byteArrayOf(0x68, 0x19, 0x11, 0x22)
 
     fun classifyFromFile(
         raf: RandomAccessFile,
@@ -111,6 +117,18 @@ object PartClassifier {
             total += read
         }
 
+        if (total >= 3 && sample[0] == 0x1F.toByte() && sample[1] == 0x8B.toByte() && sample[2] == 0x08.toByte()) {
+            val innerProbe = peekGzipPayloadSample(sample, total)
+            if (innerProbe != null && innerProbe.isNotEmpty()) {
+                val innerCls = classifySample(innerProbe, innerProbe.size, partName)
+                if (innerCls.friendlyTitle != "Данные и конфигурация") {
+                    return innerCls.copy(
+                        summary = "Внутри GZIP: ${innerCls.friendlyTitle}. ${innerCls.summary}"
+                    )
+                }
+            }
+        }
+
         return classifySample(sample, total, partName)
     }
 
@@ -155,6 +173,13 @@ object PartClassifier {
                 n.endsWith("/androidmanifest.xml") || n.endsWith("classes.dex")
         }
 
+        val hasKanziAssets = names.any { it.endsWith(".kzb") }
+        val hasQnxImages = names.any { n ->
+            n.endsWith(".ifs") || n.endsWith(".qfs") ||
+                n.contains("qnxifs") || n.contains("qnx4fs") || n.contains("qnx6") ||
+                n.contains("ifs-qnx")
+        }
+
         return when {
             isAndroidApk -> PartClassification(
                 category = PartCategory.APPS,
@@ -174,7 +199,13 @@ object PartClassifier {
                 summary = "Содержит образы загрузчика или разметки памяти. Некорректная замена опасна.",
                 risk = PartRisk.CRITICAL
             )
-            hasMetadataMarkers && !hasScriptOrMcu && !hasAppOrMediaMarkers -> PartClassification(
+            hasQnxImages -> PartClassification(
+                category = PartCategory.OS_KERNEL,
+                friendlyTitle = "QNX IFS / QFS",
+                summary = "Образ файловой системы реального времени QNX (IFS Startup / QFS) (${entries.size} файл.).",
+                risk = PartRisk.CAUTION
+            )
+            hasMetadataMarkers && !hasScriptOrMcu && !hasAppOrMediaMarkers && !hasKanziAssets -> PartClassification(
                 category = PartCategory.DATA_UNKNOWN,
                 friendlyTitle = "Метаданные и контрольные суммы",
                 summary = "Содержит список файлов и контрольные суммы. Магнитола сверяет их перед началом прошивки.",
@@ -197,6 +228,12 @@ object PartClassifier {
                 friendlyTitle = "Драйвера и железо",
                 summary = "Содержит модули ядра (.ko), DTB или прошивки периферийных контроллеров.",
                 risk = PartRisk.CAUTION
+            )
+            hasKanziAssets -> PartClassification(
+                category = PartCategory.APPS,
+                friendlyTitle = "Kanzi Binary (.kzb)",
+                summary = "Скомпилированные пакеты 3D/HMI интерфейса Rightware Kanzi Studio (${entries.size} файл.).",
+                risk = PartRisk.SAFE
             )
             hasAppOrMediaMarkers -> PartClassification(
                 category = PartCategory.APPS,
@@ -238,6 +275,11 @@ object PartClassifier {
         val hasUbifs = containsBytes(sample, length, UBIFS_MAGIC, maxScan = minOf(length, 4096))
         val hasSparse = containsBytes(sample, length, SPARSE_MAGIC, maxScan = minOf(length, 4096))
         val hasExt4 = hasExt4Superblock(sample, length)
+        val hasQnxIfs = containsBytes(sample, length, QNX_IFS_LE, maxScan = minOf(length, 4096)) ||
+            containsBytes(sample, length, QNX_IFS_BE, maxScan = minOf(length, 4096))
+        val hasQnx6 = containsBytes(sample, length, QNX6_LE, maxScan = minOf(length, 16384)) ||
+            containsBytes(sample, length, QNX6_BE, maxScan = minOf(length, 16384))
+        val hasKzb = hasKanziHeader(sample, length, maxScan = minOf(length, 4096))
         val hasElf = startsWithBytes(sample, length, ELF_MAGIC) ||
             containsBytes(sample, length, ELF_MAGIC, maxScan = minOf(length, 1024))
         val hasZip = startsWithBytes(sample, length, ZIP_MAGIC)
@@ -287,6 +329,28 @@ object PartClassifier {
         }
 
         // 2. OS / KERNEL (Осторожно)
+        if (hasQnxIfs) {
+            return PartClassification(
+                category = PartCategory.OS_KERNEL,
+                friendlyTitle = "QNX IFS Startup",
+                summary = "Сигнатура 0x00FF7EEB (QNX Image File System) — загрузочный образ ОС реального времени QNX.",
+                risk = PartRisk.CAUTION
+            )
+        }
+        if (hasQnx6 || containsAny(asciiLower, "qnxifs", "qnx4fs", "qnx6") ||
+            containsAny(nameLower, "qnx", "ifs", "qfs")
+        ) {
+            return PartClassification(
+                category = PartCategory.OS_KERNEL,
+                friendlyTitle = "QNX IFS / QFS",
+                summary = if (hasQnx6) {
+                    "Сигнатура 0x68191122 (QNX6 Power-Safe FS) — файловая система и разделы QNX."
+                } else {
+                    "Образ/раздел файловой системы реального времени QNX (IFS / QFS)."
+                },
+                risk = PartRisk.CAUTION
+            )
+        }
         if (hasAndroidBoot) {
             val isRec = asciiLower.contains("recovery") || nameLower.contains("recovery")
             return PartClassification(
@@ -331,6 +395,14 @@ object PartClassifier {
         ) || containsAny(nameLower, "app", "apk", "priv_app", "logo", "bootanimation")
 
         // 3. APPS / Графика (Безопасно)
+        if (hasKzb || nameLower.endsWith(".kzb")) {
+            return PartClassification(
+                category = PartCategory.APPS,
+                friendlyTitle = "Kanzi Binary (.kzb)",
+                summary = "Заголовок Kanzi Studio (KZB) — скомпилированный пакет 3D/HMI интерфейса Rightware Kanzi.",
+                risk = PartRisk.SAFE
+            )
+        }
         if (hasAppMarkers) {
             return PartClassification(
                 category = PartCategory.APPS,
@@ -467,6 +539,36 @@ object PartClassifier {
             }
         }
         return sb.toString()
+    }
+
+    private fun hasKanziHeader(data: ByteArray, length: Int, maxScan: Int = length): Boolean {
+        val scanLimit = minOf(length, maxScan)
+        if (scanLimit < 4) return false
+        for (i in 0..(scanLimit - 4)) {
+            if (data[i] == 'K'.code.toByte() &&
+                data[i + 1] == 'Z'.code.toByte() &&
+                data[i + 2] == 'B'.code.toByte()
+            ) {
+                val fourth = data[i + 3].toInt() and 0xFF
+                if (fourth in 0x00..0x0F || fourth == 'F'.code) return true
+            }
+        }
+        return false
+    }
+
+    private fun peekGzipPayloadSample(sample: ByteArray, length: Int): ByteArray? {
+        return runCatching {
+            GZIPInputStream(ByteArrayInputStream(sample, 0, length), 4096).use { gz ->
+                val out = ByteArray(16 * 1024)
+                var total = 0
+                while (total < out.size) {
+                    val r = gz.read(out, total, out.size - total)
+                    if (r <= 0) break
+                    total += r
+                }
+                if (total > 0) out.copyOf(total) else null
+            }
+        }.getOrNull()
     }
 
     private fun containsAny(text: String, vararg tokens: String): Boolean =

@@ -1298,6 +1298,33 @@ fun DeepScanResultDialog(
                                         overflow = TextOverflow.Ellipsis
                                     )
 
+                                    if (hit.tags.isNotEmpty()) {
+                                        Row(
+                                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                        ) {
+                                            hit.tags.forEach { tag ->
+                                                Surface(
+                                                    shape = RoundedCornerShape(5.dp),
+                                                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                                                    border = BorderStroke(
+                                                        0.75.dp,
+                                                        MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+                                                    )
+                                                ) {
+                                                    Text(
+                                                        text = tag.uppercase(Locale.US),
+                                                        fontFamily = JetBrainsMonoFontFamily,
+                                                        fontSize = 9.5.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = MaterialTheme.colorScheme.primary,
+                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+
                                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
                                     val sizePrefix = if (hit.isExactSize) "" else "~"
