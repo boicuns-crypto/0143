@@ -19,6 +19,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AccountTree
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.FileOpen
 import androidx.compose.material.icons.rounded.ManageSearch
@@ -66,6 +67,7 @@ fun OverviewTab(
     onOpenPartsTab: () -> Unit = {},
     onOpenImgViewer: () -> Unit = {},
     onOpenBinarySearch: () -> Unit = {},
+    onOpenFirmwareMap: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val analysis = state.analysis
@@ -73,6 +75,7 @@ fun OverviewTab(
         EmptyWorkspaceCard(
             onOpenClick = onOpenClick,
             onOpenBinarySearch = onOpenBinarySearch,
+            onOpenFirmwareMap = onOpenFirmwareMap,
             isBusy = state.isBusy,
             modifier = modifier
         )
@@ -92,7 +95,8 @@ fun OverviewTab(
             onInspectOffset = onInspectOffset,
             onOpenPartsTab = onOpenPartsTab,
             onOpenImgViewer = onOpenImgViewer,
-            onOpenBinarySearch = onOpenBinarySearch
+            onOpenBinarySearch = onOpenBinarySearch,
+            onOpenFirmwareMap = onOpenFirmwareMap
         )
 
         HexDumpCard(
@@ -124,6 +128,7 @@ fun OverviewTab(
 private fun EmptyWorkspaceCard(
     onOpenClick: () -> Unit,
     onOpenBinarySearch: () -> Unit,
+    onOpenFirmwareMap: () -> Unit,
     isBusy: Boolean,
     modifier: Modifier = Modifier
 ) {
@@ -245,6 +250,23 @@ private fun EmptyWorkspaceCard(
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(stringResource(R.string.binary_search_title))
                 }
+
+                OutlinedButton(
+                    onClick = onOpenFirmwareMap,
+                    enabled = !isBusy,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("overview_firmware_map_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.AccountTree,
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(stringResource(R.string.firmware_map_title))
+                }
             }
         }
     }
@@ -278,7 +300,8 @@ private fun FileTelemetryCard(
     onInspectOffset: (Long, String) -> Unit,
     onOpenPartsTab: () -> Unit,
     onOpenImgViewer: () -> Unit,
-    onOpenBinarySearch: () -> Unit
+    onOpenBinarySearch: () -> Unit,
+    onOpenFirmwareMap: () -> Unit
 ) {
     Card(
         modifier = Modifier
@@ -496,6 +519,22 @@ private fun FileTelemetryCard(
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(stringResource(R.string.binary_search_title))
+            }
+
+            OutlinedButton(
+                onClick = onOpenFirmwareMap,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("overview_firmware_map_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.AccountTree,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(stringResource(R.string.firmware_map_title))
             }
         }
     }

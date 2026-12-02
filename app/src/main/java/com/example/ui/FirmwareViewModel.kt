@@ -37,7 +37,9 @@ import com.example.fwtool.EntryPreviewData
 import com.example.fwtool.Ext4Engine
 import com.example.fwtool.Ext4Entry
 import com.example.fwtool.Ext4Superblock
+import com.example.fwtool.FirmwareDetectedType
 import com.example.fwtool.FirmwareEngine
+import com.example.fwtool.FirmwareFullMapper
 import com.example.fwtool.HexRow
 import com.example.fwtool.ImgContainerKind
 import com.example.fwtool.ManifestPart
@@ -79,6 +81,7 @@ enum class ToolTab {
     PARTS,
     ASSISTANTS,
     BINARY_SEARCH,
+    FIRMWARE_MAP,
     MANIFEST,
     LOG
 }
@@ -245,6 +248,8 @@ data class FirmwareUiState(
     val availableExt4Images: List<File> = emptyList(),
     val binarySearch: BinarySearchState = BinarySearchState(),
     val availableBinarySearchTargets: List<BinarySearchTargetOption> = emptyList(),
+    val firmwareMap: FirmwareMapState = FirmwareMapState(),
+    val availableFirmwareMapTargets: List<FirmwareMapTargetOption> = emptyList(),
     val apkEditor: ApkEditorState? = null,
     val safeDisableDialog: SafeDisableDialogState? = null,
     val disabledAppsJournal: DisabledAppsJournalState = DisabledAppsJournalState(),
@@ -269,6 +274,7 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
     }
     private var arscTranslateJob: Job? = null
     private var binarySearchJob: Job? = null
+    private var firmwareMapJob: Job? = null
     private val arscCancelRequested = AtomicBoolean(false)
     private var pendingArscExportItems: List<ArscStringItem>? = null
     private val ext4PatchesByFile = LinkedHashMap<String, List<Ext4PatchRecord>>()
@@ -5607,6 +5613,380 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
             }
             res.onSuccess {
                 showMessage("Отчёт binary_search_report.json экспортирован")
+            }.onFailure { err ->
+                showMessage("Ошибка экспорта JSON: ${err.message}")
+            }
+        }
+    }
+
+    // ==================== Карта прошивки (.bin) ====================
+
+    fun openFirmwareMap(preferredFile: File? = null, preferredTitle: String? = null) {
+        _uiState.update { state ->
+            state.copy(selectedTab = ToolTab.FIRMWARE_MAP)
+        }
+        refreshFirmwareMapTargets(preferredFile = preferredFile, preferredTitle = preferredTitle)
+    }
+
+    fun refreshFirmwareMapTargets(preferredFile: File? = null, preferredTitle: String? = null) {
+        val app = getApplication<Application>()
+        viewModelScope.launch {
+            val options = withContext(Dispatchers.IO) {
+                val list = mutableListOf<FirmwareMapTargetOption>()
+                val origBin = FirmwareEngine.originalBinaryFile(app)
+                val analysis = _uiState.value.analysis
+                if (origBin.exists() && origBin.isFile && origBin.length() > 0L) {
+                    val label = analysis?.fileName?.takeIf { it.isNotBlank() } ?: "original.bin"
+                    list.add(
+                        FirmwareMapTargetOption(
+                            key = "orig_bin",
+                            label = label,
+                            file = origBin,
+                            isCurrentBin = true
+                        )
+                    )
+                }
+
+                workspaceImgDir(app).listFiles()
+                    ?.filter { it.isFile && it.length() > 0L }
+                    ?.sortedByDescending { it.lastModified() }
+                    ?.forEach { img ->
+                        if (list.none { it.file.absolutePath == img.absolutePath }) {
+                            list.add(
+                                FirmwareMapTargetOption(
+                                    key = "img_${img.name.hashCode()}",
+                                    label = img.name,
+                                    file = img,
+                                    isCurrentBin = false
+                                )
+                            )
+                        }
+                    }
+
+                File(FirmwareEngine.workDir(app), "parts").listFiles()
+                    ?.filter { it.isFile && it.length() > 0L }
+                    ?.sortedBy { it.name.lowercase(Locale.US) }
+                    ?.forEach { pf ->
+                        if (list.none { it.file.absolutePath == pf.absolutePath }) {
+                            list.add(
+                                FirmwareMapTargetOption(
+                                    key = "part_${pf.name.hashCode()}",
+                                    label = pf.name,
+                                    file = pf,
+                                    isCurrentBin = false
+                                )
+                            )
+                        }
+                    }
+
+                list
+            }
+
+            val reportFile = FirmwareFullMapper.reportFile(app).takeIf { it.exists() }
+            _uiState.update { state ->
+                val cur = state.firmwareMap
+                val preferredOption = when {
+                    preferredFile != null -> options.firstOrNull {
+                        it.file.absolutePath == preferredFile.absolutePath
+                    } ?: FirmwareMapTargetOption(
+                        key = "preferred_${preferredFile.name.hashCode()}",
+                        label = preferredTitle?.ifBlank { preferredFile.name } ?: preferredFile.name,
+                        file = preferredFile,
+                        isCurrentBin = false
+                    )
+                    cur.selectedTargetFile == null -> options.firstOrNull()
+                    else -> options.firstOrNull { it.key == cur.selectedTargetKey }
+                }
+
+                val mergedOptions = if (preferredOption != null && options.none { it.key == preferredOption.key }) {
+                    listOf(preferredOption) + options
+                } else {
+                    options
+                }
+
+                val nextState = if (preferredOption != null && (preferredFile != null || cur.selectedTargetFile == null)) {
+                    cur.copy(
+                        selectedTargetKey = preferredOption.key,
+                        selectedTargetLabel = preferredOption.label,
+                        selectedTargetFile = preferredOption.file,
+                        selectedIsCurrentBin = preferredOption.isCurrentBin,
+                        savedReportFile = cur.savedReportFile ?: reportFile
+                    )
+                } else {
+                    cur.copy(savedReportFile = cur.savedReportFile ?: reportFile)
+                }
+
+                state.copy(
+                    availableFirmwareMapTargets = mergedOptions,
+                    firmwareMap = nextState
+                )
+            }
+        }
+    }
+
+    fun selectFirmwareMapTarget(option: FirmwareMapTargetOption) {
+        if (_uiState.value.firmwareMap.isScanning) return
+        _uiState.update { state ->
+            state.copy(
+                firmwareMap = state.firmwareMap.copy(
+                    selectedTargetKey = option.key,
+                    selectedTargetLabel = option.label,
+                    selectedTargetFile = option.file,
+                    selectedIsCurrentBin = option.isCurrentBin,
+                    error = null
+                )
+            )
+        }
+    }
+
+    fun openFirmwareMapExternalFileFromUri(uri: Uri) {
+        if (_uiState.value.firmwareMap.isScanning) return
+        val app = getApplication<Application>()
+        _uiState.update { state ->
+            state.copy(
+                firmwareMap = state.firmwareMap.copy(
+                    isScanning = true,
+                    progress = null,
+                    currentStageLabel = "Копирование выбранного файла…",
+                    error = null
+                )
+            )
+        }
+        viewModelScope.launch {
+            val copyResult = withContext(Dispatchers.IO) {
+                runCatching {
+                    val displayName = FirmwareEngine.resolveDisplayName(app, uri)
+                    val safeName = displayName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                        .ifBlank { "firmware_map_input.bin" }
+                    val extDir = File(FirmwareEngine.workDir(app), "firmware_map_inputs").apply { mkdirs() }
+                    val destFile = File(extDir, safeName)
+                    val buf = ByteArray(FirmwareEngine.STREAM_BUFFER_SIZE)
+                    val totalSize = runCatching {
+                        app.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
+                    }.getOrDefault(-1L)
+
+                    var copied = 0L
+                    app.contentResolver.openInputStream(uri)?.use { input ->
+                        destFile.outputStream().use { out ->
+                            while (true) {
+                                val r = input.read(buf)
+                                if (r <= 0) break
+                                out.write(buf, 0, r)
+                                copied += r.toLong()
+                                if (totalSize > 0L) {
+                                    _uiState.update { st ->
+                                        st.copy(
+                                            firmwareMap = st.firmwareMap.copy(
+                                                progress = (copied.toFloat() / totalSize.toFloat()).coerceIn(0f, 1f),
+                                                readBytes = copied,
+                                                totalBytes = totalSize,
+                                                currentStageLabel = "Копирование $displayName…"
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } ?: error("Не удалось открыть выбранный файл")
+
+                    FirmwareMapTargetOption(
+                        key = "external_${destFile.name.hashCode()}",
+                        label = displayName,
+                        file = destFile,
+                        isCurrentBin = false
+                    )
+                }
+            }
+
+            copyResult.onSuccess { opt ->
+                _uiState.update { state ->
+                    val updatedList = listOf(opt) + state.availableFirmwareMapTargets.filter { it.key != opt.key }
+                    state.copy(
+                        availableFirmwareMapTargets = updatedList,
+                        firmwareMap = state.firmwareMap.copy(
+                            selectedTargetKey = opt.key,
+                            selectedTargetLabel = opt.label,
+                            selectedTargetFile = opt.file,
+                            selectedIsCurrentBin = false,
+                            isScanning = false,
+                            progress = null,
+                            readBytes = 0L,
+                            totalBytes = 0L,
+                            currentStageLabel = "",
+                            error = null
+                        ),
+                        snackbarMessage = "Файл ${opt.label} выбран для построения карты"
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update { state ->
+                    state.copy(
+                        firmwareMap = state.firmwareMap.copy(
+                            isScanning = false,
+                            progress = null,
+                            error = err.message ?: "Ошибка чтения файла"
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun updateFirmwareMapFilterQuery(query: String) {
+        _uiState.update { state ->
+            state.copy(firmwareMap = state.firmwareMap.copy(filterQuery = query))
+        }
+    }
+
+    fun toggleFirmwareMapOnlyVagHmi() {
+        _uiState.update { state ->
+            state.copy(firmwareMap = state.firmwareMap.copy(onlyVagHmi = !state.firmwareMap.onlyVagHmi))
+        }
+    }
+
+    fun selectFirmwareMapTypeFilter(type: FirmwareDetectedType?) {
+        _uiState.update { state ->
+            state.copy(firmwareMap = state.firmwareMap.copy(selectedTypeFilter = type))
+        }
+    }
+
+    fun startFirmwareMapScan() {
+        val fm = _uiState.value.firmwareMap
+        if (fm.isScanning) return
+        val targetFile = fm.selectedTargetFile
+        if (targetFile == null || !targetFile.exists()) {
+            _uiState.update {
+                it.copy(firmwareMap = fm.copy(error = "Выберите файл прошивки (.bin / .img) для разбора."))
+            }
+            return
+        }
+
+        val partsHint = if (fm.selectedIsCurrentBin) _uiState.value.parts else emptyList()
+        val displayTitle = fm.selectedTargetLabel.ifBlank { targetFile.name }
+
+        _uiState.update { state ->
+            state.copy(
+                firmwareMap = state.firmwareMap.copy(
+                    isScanning = true,
+                    progress = 0f,
+                    readBytes = 0L,
+                    totalBytes = targetFile.length().coerceAtLeast(1L),
+                    currentStageLabel = "Подготовка разбора $displayTitle…",
+                    error = null
+                )
+            )
+        }
+
+        firmwareMapJob?.cancel()
+        firmwareMapJob = viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    FirmwareFullMapper.mapFirmwareFile(
+                        file = targetFile,
+                        displayName = displayTitle,
+                        manifestPartsHint = partsHint
+                    ) { frac, readBytes, totalBytes, stageLabel ->
+                        _uiState.update { st ->
+                            st.copy(
+                                firmwareMap = st.firmwareMap.copy(
+                                    progress = frac,
+                                    readBytes = readBytes,
+                                    totalBytes = totalBytes,
+                                    currentStageLabel = stageLabel
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+
+            res.onSuccess { mapResult ->
+                val logSummary = buildString {
+                    appendLine("[OK] Карта прошивки: ${mapResult.fileName} (${mapResult.containerKind})")
+                    appendLine("Частей: ${mapResult.totalPartsCount}, вложенных файлов: ${mapResult.totalNestedEntriesCount}, RAW-сигнатур: ${mapResult.totalRawSignaturesCount}, VAG/HMI: ${mapResult.totalVagHmiMatchesCount} (${mapResult.durationMs} мс)")
+                }.trim()
+                _uiState.update { state ->
+                    state.copy(
+                        firmwareMap = state.firmwareMap.copy(
+                            isScanning = false,
+                            progress = null,
+                            currentStageLabel = "",
+                            mapResult = mapResult,
+                            error = null
+                        ),
+                        logText = logSummary,
+                        snackbarMessage = "Карта построена: частей ${mapResult.totalPartsCount}, VAG/HMI: ${mapResult.totalVagHmiMatchesCount}"
+                    )
+                }
+            }.onFailure { err ->
+                if (err is kotlinx.coroutines.CancellationException) {
+                    _uiState.update { state ->
+                        state.copy(
+                            firmwareMap = state.firmwareMap.copy(
+                                isScanning = false,
+                                progress = null,
+                                currentStageLabel = ""
+                            ),
+                            snackbarMessage = "Разбор прошивки остановлен"
+                        )
+                    }
+                } else {
+                    val msg = "Ошибка разбора прошивки: ${err.message}"
+                    _uiState.update { state ->
+                        state.copy(
+                            firmwareMap = state.firmwareMap.copy(
+                                isScanning = false,
+                                progress = null,
+                                currentStageLabel = "",
+                                error = msg
+                            ),
+                            snackbarMessage = msg
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun stopFirmwareMapScan() {
+        firmwareMapJob?.cancel()
+        firmwareMapJob = null
+    }
+
+    fun exportFirmwareMapToWorkspace() {
+        val mapResult = _uiState.value.firmwareMap.mapResult ?: return
+        val app = getApplication<Application>()
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching { FirmwareFullMapper.saveMapToWorkspace(app, mapResult) }
+            }
+            res.onSuccess { file ->
+                _uiState.update { state ->
+                    state.copy(
+                        firmwareMap = state.firmwareMap.copy(savedReportFile = file),
+                        snackbarMessage = "Сохранено: workspace/${file.name} (${file.length() / 1024} КБ)"
+                    )
+                }
+            }.onFailure { err ->
+                showMessage("Ошибка сохранения карты JSON: ${err.message}")
+            }
+        }
+    }
+
+    fun exportFirmwareMapCopyToUri(uri: Uri) {
+        val mapResult = _uiState.value.firmwareMap.mapResult ?: return
+        val app = getApplication<Application>()
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val json = FirmwareFullMapper.serializeMapJson(mapResult)
+                    app.contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(json.toByteArray(StandardCharsets.UTF_8))
+                    } ?: error("Не удалось открыть файл для записи")
+                }
+            }
+            res.onSuccess {
+                showMessage("Карта firmware_full_map.json экспортирована")
             }.onFailure { err ->
                 showMessage("Ошибка экспорта JSON: ${err.message}")
             }

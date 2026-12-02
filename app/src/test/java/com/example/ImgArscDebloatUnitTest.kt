@@ -27,7 +27,9 @@ import com.example.fwtool.DebloatRisk
 import com.example.fwtool.DisabledAppRecord
 import com.example.fwtool.Ext4Engine
 import com.example.fwtool.Ext4Entry
+import com.example.fwtool.FirmwareDetectedType
 import com.example.fwtool.FirmwareEngine
+import com.example.fwtool.FirmwareFullMapper
 import com.example.fwtool.KnownAutoAppsDict
 import com.example.fwtool.ManifestPart
 import com.example.fwtool.McuCanCategory
@@ -2533,5 +2535,293 @@ class ImgArscDebloatUnitTest {
         ) { _, _, _, _, _ -> }
         assertEquals(5, cappedSummary.totalMatches)
         assertTrue(cappedSummary.truncatedByLimit)
+    }
+
+    // ==================== FirmwareFullMapper Tests ====================
+
+    @Test
+    fun firmwareFullMapper_mapsDesaContainerNestedZipTarGzPayloadAndRawSignaturesAcross4Mb() = runBlocking {
+        // Проверка точности маркеров VAG/HMI (без ложных срабатываний на card/repair/review)
+        assertTrue(FirmwareFullMapper.findVagHmiMarkers("card_repair_review_airport.png").isEmpty())
+        val all17 = FirmwareFullMapper.findVagHmiMarkers(
+            "CarService_AirCondition_VagJetta_oem_product_odm_preload_kanzi_qnx_mcu_autosar_adas_hvac_climate_hmi_vw.apk"
+        )
+        assertEquals(17, all17.size)
+
+        // 1. Вложенный payload.bin (CrAU v2 с разделами system, vendor, boot, product, odm, preload)
+        val payloadManifest = ByteArrayOutputStream().apply {
+            fun ByteArrayOutputStream.writeFieldBytes(fieldNum: Int, data: ByteArray) {
+                write((fieldNum shl 3) or 2)
+                var rem = data.size
+                do {
+                    var b = rem and 0x7F
+                    rem = rem ushr 7
+                    if (rem != 0) b = b or 0x80
+                    write(b)
+                } while (rem != 0)
+                write(data)
+            }
+            fun buildPart(name: String, size: Long): ByteArray {
+                val pInfo = ByteArrayOutputStream().apply {
+                    write((1 shl 3) or 0) // size varint
+                    var r = size
+                    do {
+                        var b = (r and 0x7FL).toInt()
+                        r = r ushr 7
+                        if (r != 0L) b = b or 0x80
+                        write(b)
+                    } while (r != 0L)
+                }.toByteArray()
+                return ByteArrayOutputStream().apply {
+                    writeFieldBytes(1, name.toByteArray(StandardCharsets.UTF_8))
+                    writeFieldBytes(7, pInfo)
+                }.toByteArray()
+            }
+            write((3 shl 3) or 0); write(0x80); write(0x20) // block_size = 4096
+            listOf("system", "vendor", "boot", "product", "odm", "preload").forEach { pName ->
+                writeFieldBytes(13, buildPart(pName, 64L * 1024L * 1024L))
+            }
+        }.toByteArray()
+
+        val payloadBinBytes = ByteArrayOutputStream().apply {
+            write("CrAU".toByteArray(StandardCharsets.US_ASCII))
+            // version = 2 (uint64 BE)
+            write(byteArrayOf(0, 0, 0, 0, 0, 0, 0, 2))
+            // manifestSize (uint64 BE)
+            val mLen = payloadManifest.size.toLong()
+            for (shift in 56 downTo 0 step 8) write(((mLen ushr shift) and 0xFFL).toInt())
+            // metadataSignatureSize = 0 (uint32 BE)
+            write(byteArrayOf(0, 0, 0, 0))
+            write(payloadManifest)
+            write(ByteArray(64))
+        }.toByteArray()
+
+        // 2. Вложенный ZIP (ota_bundle.zip) -> kanzi_ui.kzb
+        val nestedZipBytes = ByteArrayOutputStream().use { baos ->
+            ZipOutputStream(baos).use { zos ->
+                zos.putNextEntry(ZipEntry("ui/kanzi_ui.kzb"))
+                zos.write(byteArrayOf('K'.code.toByte(), 'Z'.code.toByte(), 'B'.code.toByte(), 0x01, 0, 0, 0, 0))
+                zos.closeEntry()
+            }
+            baos.toByteArray()
+        }
+
+        // 3. Вложенный .tar.gz -> ifs-qnx-car.bin (QNX IFS magic) + adas_service.elf (ELF64)
+        val tarGzBytes = ByteArrayOutputStream().use { gzOut ->
+            GZIPOutputStream(gzOut).use { gzos ->
+                fun writeTarEntry(name: String, content: ByteArray) {
+                    val hdr = ByteArray(512)
+                    val nb = name.toByteArray(StandardCharsets.UTF_8)
+                    System.arraycopy(nb, 0, hdr, 0, minOf(nb.size, 100))
+                    val sizeOctal = "%011o".format(java.util.Locale.US, content.size)
+                    System.arraycopy(sizeOctal.toByteArray(StandardCharsets.US_ASCII), 0, hdr, 124, 11)
+                    hdr[156] = '0'.code.toByte()
+                    System.arraycopy("ustar".toByteArray(StandardCharsets.US_ASCII), 0, hdr, 257, 5)
+                    gzos.write(hdr)
+                    gzos.write(content)
+                    val rem = (512 - (content.size % 512)) % 512
+                    if (rem > 0) gzos.write(ByteArray(rem))
+                }
+                writeTarEntry("qnx/ifs-qnx-car.bin", byteArrayOf(0xEB.toByte(), 0x7E, 0xFF.toByte(), 0x00, 1, 2, 3, 4))
+                val elfHdr = ByteArray(32).apply {
+                    this[0] = 0x7F; this[1] = 'E'.code.toByte(); this[2] = 'L'.code.toByte(); this[3] = 'F'.code.toByte()
+                    this[4] = 2; this[5] = 1; this[6] = 1
+                }
+                writeTarEntry("bin/adas_service.elf", elfHdr)
+                gzos.write(ByteArray(1024))
+            }
+            gzOut.toByteArray()
+        }
+
+        // 4. Внешний ZIP (desa_part_0.zip)
+        val desaPart0Zip = ByteArrayOutputStream().use { baos ->
+            ZipOutputStream(baos).use { zos ->
+                zos.putNextEntry(ZipEntry("vag_hmi_config.xml"))
+                zos.write("<hmi/>".toByteArray(StandardCharsets.UTF_8))
+                zos.closeEntry()
+
+                zos.putNextEntry(ZipEntry("priv-app/CarCluster.apk"))
+                zos.write(byteArrayOf(0x50, 0x4B, 0x03, 0x04, 20, 0, 0, 0))
+                zos.closeEntry()
+
+                zos.putNextEntry(ZipEntry("ota_bundle.zip"))
+                zos.write(nestedZipBytes)
+                zos.closeEntry()
+
+                zos.putNextEntry(ZipEntry("qnx_ifs_bundle.tar.gz"))
+                zos.write(tarGzBytes)
+                zos.closeEntry()
+
+                zos.putNextEntry(ZipEntry("payload.bin"))
+                zos.write(payloadBinBytes)
+                zos.closeEntry()
+            }
+            baos.toByteArray()
+        }
+
+        // 5. Сырая секция (desa_part_1.bin) > 4 МБ со всеми встроенными сигнатурами, включая EXT4 на стыке 4 МБ
+        val rawPartLen = FirmwareFullMapper.STREAM_CHUNK_SIZE + 8192
+        val rawPartBytes = ByteArray(rawPartLen)
+
+        // EXT4 на границе 4 МБ: start = STREAM_CHUNK_SIZE - 0x430 => magic 0xEF53 окажется на +0x438 (STREAM_CHUNK_SIZE + 8)
+        val ext4Start = FirmwareFullMapper.STREAM_CHUNK_SIZE - 0x430
+        val sbOff = ext4Start + 0x400
+        putU32LE(rawPartBytes, sbOff + 0x00, 128L)
+        putU32LE(rawPartBytes, sbOff + 0x04, 4096L)
+        putU32LE(rawPartBytes, sbOff + 0x18, 2L) // 4096-byte blocks -> 16 MB
+        putU32LE(rawPartBytes, sbOff + 0x20, 8192L)
+        putU32LE(rawPartBytes, sbOff + 0x28, 128L)
+        putU16LE(rawPartBytes, sbOff + 0x38, 0xEF53)
+        putU32LE(rawPartBytes, sbOff + 0x4C, 1L)
+        putU16LE(rawPartBytes, sbOff + 0x58, 256)
+        val vol = "oem_vag".toByteArray(StandardCharsets.US_ASCII)
+        System.arraycopy(vol, 0, rawPartBytes, sbOff + 0x78, vol.size)
+
+        // Остальные сигнатуры в начале сырого раздела:
+        // Android Sparse @ 0x0100
+        putU32LE(rawPartBytes, 0x0100, 0xED26FF3AL)
+        putU16LE(rawPartBytes, 0x0104, 1) // major
+        putU16LE(rawPartBytes, 0x0108, 28) // file_hdr_sz
+        putU16LE(rawPartBytes, 0x010A, 12) // chunk_hdr_sz
+        putU32LE(rawPartBytes, 0x010C, 4096L) // blk_sz
+        putU32LE(rawPartBytes, 0x0110, 100L) // total_blks
+
+        // SquashFS @ 0x0200
+        System.arraycopy("hsqs".toByteArray(StandardCharsets.US_ASCII), 0, rawPartBytes, 0x0200, 4)
+        putU32LE(rawPartBytes, 0x020C, 131072L)
+        putU16LE(rawPartBytes, 0x021C, 4)
+        rawPartBytes[0x0228] = 0x00; rawPartBytes[0x0229] = 0x20 // bytes_used
+
+        // UBIFS / UBI# @ 0x0300
+        System.arraycopy("UBI#".toByteArray(StandardCharsets.US_ASCII), 0, rawPartBytes, 0x0300, 4)
+
+        // QNX IFS @ 0x0400
+        rawPartBytes[0x0400] = 0xEB.toByte(); rawPartBytes[0x0401] = 0x7E
+        rawPartBytes[0x0402] = 0xFF.toByte(); rawPartBytes[0x0403] = 0x00
+
+        // Android Boot @ 0x0500
+        System.arraycopy("ANDROID!".toByteArray(StandardCharsets.US_ASCII), 0, rawPartBytes, 0x0500, 8)
+        putU32LE(rawPartBytes, 0x0508, 16384L)
+        putU32LE(rawPartBytes, 0x0524, 4096L)
+
+        // GZIP @ 0x0600
+        rawPartBytes[0x0600] = 0x1F; rawPartBytes[0x0601] = 0x8B.toByte(); rawPartBytes[0x0602] = 0x08
+
+        // LZ4 @ 0x0700
+        rawPartBytes[0x0700] = 0x04; rawPartBytes[0x0701] = 0x22; rawPartBytes[0x0702] = 0x4D; rawPartBytes[0x0703] = 0x18
+        rawPartBytes[0x0704] = 0x60 // version bits == 01
+
+        // ELF @ 0x0800
+        rawPartBytes[0x0800] = 0x7F; rawPartBytes[0x0801] = 'E'.code.toByte()
+        rawPartBytes[0x0802] = 'L'.code.toByte(); rawPartBytes[0x0803] = 'F'.code.toByte()
+        rawPartBytes[0x0804] = 2; rawPartBytes[0x0805] = 1; rawPartBytes[0x0806] = 1
+
+        // Kanzi Binary @ 0x0900
+        rawPartBytes[0x0900] = 'K'.code.toByte(); rawPartBytes[0x0901] = 'Z'.code.toByte()
+        rawPartBytes[0x0902] = 'B'.code.toByte(); rawPartBytes[0x0903] = 0x02
+
+        // 6. Собираем DESA контейнер с 2 секциями
+        val desaFile = tmpDir.newFile("update_jetta_map_test.bin")
+        val headerAndTableSize = 12 + 2 * 16 + 4 // +4 байта postTable
+        val part0Off = headerAndTableSize.toLong()
+        val part1Off = part0Off + desaPart0Zip.size.toLong()
+
+        val desaOut = ByteArrayOutputStream()
+        val hdr = ByteArray(headerAndTableSize)
+        System.arraycopy("DESA".toByteArray(StandardCharsets.US_ASCII), 0, hdr, 0, 4)
+        putU32LE(hdr, 4, 2L) // partCount
+        putU32LE(hdr, 8, 1L) // version
+        // entry 0
+        putU32LE(hdr, 12, 1L); putU32LE(hdr, 16, 0L); putU32LE(hdr, 20, part0Off); putU32LE(hdr, 24, desaPart0Zip.size.toLong())
+        // entry 1
+        putU32LE(hdr, 28, 2L); putU32LE(hdr, 32, 0L); putU32LE(hdr, 36, part1Off); putU32LE(hdr, 40, rawPartBytes.size.toLong())
+        // postTable bytes
+        hdr[44] = 0xAA.toByte(); hdr[45] = 0xBB.toByte(); hdr[46] = 0xCC.toByte(); hdr[47] = 0xDD.toByte()
+        desaOut.write(hdr)
+        desaOut.write(desaPart0Zip)
+        desaOut.write(rawPartBytes)
+        desaFile.writeBytes(desaOut.toByteArray())
+
+        val map = FirmwareFullMapper.mapFirmwareFile(desaFile, "update_jetta_map_test.bin")
+
+        assertEquals(2L, map.desaPartCount)
+        assertEquals(2, map.totalPartsCount)
+        assertEquals("0x%08X".format(java.util.Locale.US, 44L), map.postTableOffsetHex)
+
+        // Проверка части 0 (ZIP + payload.bin + nested ZIP + .tar.gz)
+        val p0 = map.parts[0]
+        assertEquals("desa_part_0.zip", p0.name)
+        assertEquals("0x%08X".format(java.util.Locale.US, part0Off), p0.offsetHex)
+        assertTrue(p0.isZipContainer)
+        assertEquals(5, p0.zipEntries.size)
+
+        val hmiEntry = p0.zipEntries.first { it.name == "vag_hmi_config.xml" }
+        assertTrue(hmiEntry.vagHmiMarkers.containsAll(listOf("vag", "hmi")))
+
+        val apkEntry = p0.zipEntries.first { it.name == "CarCluster.apk" }
+        assertEquals(FirmwareDetectedType.ZIP_APK, apkEntry.detectedType)
+        assertTrue(apkEntry.vagHmiMarkers.contains("car"))
+
+        val nestedZipNode = p0.zipEntries.first { it.name == "ota_bundle.zip" }
+        assertTrue(nestedZipNode.children.any {
+            it.name == "kanzi_ui.kzb" &&
+                it.detectedType == FirmwareDetectedType.KANZI_BINARY &&
+                it.vagHmiMarkers.contains("kanzi")
+        })
+
+        val tarGzNode = p0.zipEntries.first { it.name == "qnx_ifs_bundle.tar.gz" }
+        assertEquals(FirmwareDetectedType.GZIP, tarGzNode.detectedType)
+        assertTrue(tarGzNode.children.any {
+            it.name == "ifs-qnx-car.bin" &&
+                it.detectedType == FirmwareDetectedType.QNX_IFS &&
+                it.vagHmiMarkers.containsAll(listOf("qnx", "car"))
+        })
+        assertTrue(tarGzNode.children.any {
+            it.name == "adas_service.elf" &&
+                it.detectedType == FirmwareDetectedType.ELF &&
+                it.vagHmiMarkers.contains("adas")
+        })
+
+        val payloadNode = p0.zipEntries.first { it.name == "payload.bin" }
+        assertEquals(FirmwareDetectedType.CRAU_PAYLOAD, payloadNode.detectedType)
+        assertEquals(6, payloadNode.children.size)
+        assertTrue(payloadNode.children.any { it.name == "product.img" && it.vagHmiMarkers.contains("product") })
+        assertTrue(payloadNode.children.any { it.name == "odm.img" && it.vagHmiMarkers.contains("odm") })
+        assertTrue(payloadNode.children.any { it.name == "preload.img" && it.vagHmiMarkers.contains("preload") })
+
+        // Проверка части 1 (сырой бинарник с 10 сигнатурами, включая EXT4 на границе 4 МБ)
+        val p1 = map.parts[1]
+        assertEquals("desa_part_1.bin", p1.name)
+        assertFalse(p1.isZipContainer)
+        assertEquals(FirmwareDetectedType.EXT4, p1.primaryType)
+        val expectedRawTypes = setOf(
+            FirmwareDetectedType.EXT4,
+            FirmwareDetectedType.ANDROID_SPARSE,
+            FirmwareDetectedType.SQUASHFS,
+            FirmwareDetectedType.UBIFS,
+            FirmwareDetectedType.QNX_IFS,
+            FirmwareDetectedType.ANDROID_BOOT,
+            FirmwareDetectedType.GZIP,
+            FirmwareDetectedType.LZ4,
+            FirmwareDetectedType.ELF,
+            FirmwareDetectedType.KANZI_BINARY
+        )
+        val actualRawTypes = p1.rawSignatures.map { it.detectedType }.toSet()
+        assertTrue("Missing raw types: ${expectedRawTypes - actualRawTypes}", actualRawTypes.containsAll(expectedRawTypes))
+        val ext4Hit = p1.rawSignatures.first { it.detectedType == FirmwareDetectedType.EXT4 }
+        assertEquals("0x%08X".format(java.util.Locale.US, part1Off + ext4Start.toLong()), ext4Hit.offsetHex)
+        assertTrue(ext4Hit.name.contains("oem_vag"))
+        assertTrue(ext4Hit.vagHmiMarkers.containsAll(listOf("oem", "vag")))
+
+        // Проверка JSON сериализации для workspace/firmware_full_map.json
+        val json = FirmwareFullMapper.serializeMapJson(map)
+        assertTrue(json.contains("\"schemaVersion\": 1"))
+        assertTrue(json.contains("\"desaPartCount\": 2"))
+        assertTrue(json.contains("\"desa_part_0.zip\""))
+        assertTrue(json.contains("\"desa_part_1.bin\""))
+        assertTrue(json.contains("\"kanzi_ui.kzb\""))
+        assertTrue(json.contains("\"product.img\""))
+        assertTrue(json.contains("\"QNX IFS / QFS\""))
+        assertTrue(json.contains("\"Kanzi Binary\""))
     }
 }

@@ -23,6 +23,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AccountTree
 import androidx.compose.material.icons.rounded.Android
 import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.AutoFixHigh
@@ -185,6 +186,7 @@ fun PartsTab(
     onExtractPayloadPartition: (PayloadPartition) -> Unit = {},
     onOpenPayloadPartition: (PayloadPartition) -> Unit = {},
     onScanMcuCanParts: () -> Unit = {},
+    onOpenFirmwareMap: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     if (!state.hasOriginal) {
@@ -406,6 +408,26 @@ fun PartsTab(
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
                             text = stringResource(R.string.parts_scan_mcu_can),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onOpenFirmwareMap,
+                        enabled = !state.isBusy,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("parts_firmware_map_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.AccountTree,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = stringResource(R.string.firmware_map_title),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )

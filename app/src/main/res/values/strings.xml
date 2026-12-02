@@ -167,6 +167,8 @@
     <string name="assistants_export_json">Экспорт JSON</string>
     <string name="binary_search_title">Бинарный поиск по прошивке</string>
     <string name="binary_search_start">Найти</string>
+    <string name="firmware_map_title">Карта прошивки (.bin)</string>
+    <string name="firmware_map_scan_cta">Разобрать прошивку (.bin)</string>
     <string name="img_boot_export_kernel">Экспорт kernel</string>
     <string name="img_boot_export_ramdisk">Экспорт ramdisk</string>
     <string name="img_boot_view_ramdisk">Просмотр ramdisk</string>

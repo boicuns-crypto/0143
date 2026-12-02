@@ -15,6 +15,8 @@ import com.example.fwtool.DebloatRisk
 import com.example.fwtool.DesaSignatureReport
 import com.example.fwtool.Ext4Entry
 import com.example.fwtool.Ext4Superblock
+import com.example.fwtool.FirmwareDetectedType
+import com.example.fwtool.FirmwareFullMapResult
 import com.example.fwtool.ManifestPart
 import com.example.fwtool.McuCanScanSummary
 import com.example.fwtool.PayloadProps
@@ -181,6 +183,31 @@ data class BinarySearchState(
     val matchesSoFar: Int = 0,
     val summary: BinarySearchSummary? = null,
     val savedReportFile: File? = null,
+    val error: String? = null
+)
+
+data class FirmwareMapTargetOption(
+    val key: String,
+    val label: String,
+    val file: File,
+    val isCurrentBin: Boolean = false
+)
+
+data class FirmwareMapState(
+    val selectedTargetKey: String = "",
+    val selectedTargetLabel: String = "",
+    val selectedTargetFile: File? = null,
+    val selectedIsCurrentBin: Boolean = false,
+    val isScanning: Boolean = false,
+    val progress: Float? = null,
+    val readBytes: Long = 0L,
+    val totalBytes: Long = 0L,
+    val currentStageLabel: String = "",
+    val mapResult: FirmwareFullMapResult? = null,
+    val savedReportFile: File? = null,
+    val filterQuery: String = "",
+    val onlyVagHmi: Boolean = false,
+    val selectedTypeFilter: FirmwareDetectedType? = null,
     val error: String? = null
 )
 

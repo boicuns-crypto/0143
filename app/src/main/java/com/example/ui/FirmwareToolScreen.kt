@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AccountTree
 import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.DirectionsCar
 import androidx.compose.material.icons.outlined.FolderZip
@@ -410,6 +411,18 @@ fun FirmwareToolScreen(
         if (uri != null) viewModel.exportBinarySearchReportCopyToUri(uri)
     }
 
+    val openFirmwareMapFileLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) viewModel.openFirmwareMapExternalFileFromUri(uri)
+    }
+
+    val saveFirmwareMapJsonLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) viewModel.exportFirmwareMapCopyToUri(uri)
+    }
+
     val copyToClipboard: (String) -> Unit = { text ->
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboard.setPrimaryClip(ClipData.newPlainText("Firmware Bin Tool", text))
@@ -467,6 +480,15 @@ fun FirmwareToolScreen(
                         }
                     },
                     actions = {
+                        IconButton(
+                            onClick = { viewModel.openFirmwareMap() },
+                            modifier = Modifier.testTag("topbar_firmware_map_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.AccountTree,
+                                contentDescription = stringResource(R.string.firmware_map_title)
+                            )
+                        }
                         IconButton(
                             onClick = { viewModel.openBinarySearch() },
                             modifier = Modifier.testTag("topbar_binary_search_button")
@@ -629,7 +651,8 @@ fun FirmwareToolScreen(
                                 onInspectOffset = viewModel::inspectHexAt,
                                 onOpenPartsTab = { viewModel.selectTab(ToolTab.PARTS) },
                                 onOpenImgViewer = viewModel::openWorkspaceImgViewer,
-                                onOpenBinarySearch = { viewModel.openBinarySearch() }
+                                onOpenBinarySearch = { viewModel.openBinarySearch() },
+                                onOpenFirmwareMap = { viewModel.openFirmwareMap() }
                             )
                             ToolTab.PARTS -> PartsTab(
                                 state = state,
@@ -662,7 +685,8 @@ fun FirmwareToolScreen(
                                     extractPayloadImgLauncher.launch(partition.imgFileName)
                                 },
                                 onOpenPayloadPartition = viewModel::openPayloadPartitionImg,
-                                onScanMcuCanParts = viewModel::openMcuCanFinderFromBin
+                                onScanMcuCanParts = viewModel::openMcuCanFinderFromBin,
+                                onOpenFirmwareMap = { viewModel.openFirmwareMap() }
                             )
                             ToolTab.ASSISTANTS -> AssistantsScreen(
                                 state = state.assistantsAudit,
@@ -694,6 +718,21 @@ fun FirmwareToolScreen(
                                 onStopSearch = viewModel::stopBinarySearch,
                                 onExportJsonToWorkspace = viewModel::exportBinarySearchReportToWorkspace,
                                 onSaveJsonCopyToUri = { saveBinarySearchJsonLauncher.launch("binary_search_report.json") },
+                                onCopyText = copyToClipboard,
+                                onNavigateBack = { viewModel.selectTab(ToolTab.OVERVIEW) }
+                            )
+                            ToolTab.FIRMWARE_MAP -> FirmwareMapScreen(
+                                state = state.firmwareMap,
+                                availableTargets = state.availableFirmwareMapTargets,
+                                onSelectTarget = viewModel::selectFirmwareMapTarget,
+                                onPickExternalFile = { openFirmwareMapFileLauncher.launch(arrayOf("*/*")) },
+                                onStartMapScan = viewModel::startFirmwareMapScan,
+                                onStopMapScan = viewModel::stopFirmwareMapScan,
+                                onFilterQueryChange = viewModel::updateFirmwareMapFilterQuery,
+                                onToggleOnlyVagHmi = viewModel::toggleFirmwareMapOnlyVagHmi,
+                                onSelectTypeFilter = viewModel::selectFirmwareMapTypeFilter,
+                                onExportJsonToWorkspace = viewModel::exportFirmwareMapToWorkspace,
+                                onSaveJsonCopyToUri = { saveFirmwareMapJsonLauncher.launch("firmware_full_map.json") },
                                 onCopyText = copyToClipboard,
                                 onNavigateBack = { viewModel.selectTab(ToolTab.OVERVIEW) }
                             )
