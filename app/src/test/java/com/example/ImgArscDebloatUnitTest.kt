@@ -30,6 +30,7 @@ import com.example.fwtool.Ext4Entry
 import com.example.fwtool.FirmwareDetectedType
 import com.example.fwtool.FirmwareEngine
 import com.example.fwtool.FirmwareFullMapper
+import com.example.fwtool.FullFirmwareUnpacker
 import com.example.fwtool.KnownAutoAppsDict
 import com.example.fwtool.ManifestPart
 import com.example.fwtool.McuCanCategory
@@ -2823,5 +2824,410 @@ class ImgArscDebloatUnitTest {
         assertTrue(json.contains("\"product.img\""))
         assertTrue(json.contains("\"QNX IFS / QFS\""))
         assertTrue(json.contains("\"Kanzi Binary\""))
+    }
+
+    // ==================== FullFirmwareUnpacker Tests ====================
+
+    @Test
+    fun fullFirmwareUnpacker_unpacks5DesaParts_extractsPayloadImages_autosarStrings_andExt4Highlights() = runBlocking {
+        // Вспомогательный построитель EXT4 с произвольным деревом каталогов и файлов (blockSize=4096)
+        fun buildTreeExt4Bytes(volumeName: String, filePaths: List<String>): ByteArray {
+            val blockSize = 4096
+            val totalBlocks = 64
+            val img = ByteArray(totalBlocks * blockSize)
+            val sbOff = 0x400
+            putU32LE(img, sbOff + 0x00, 64L)
+            putU32LE(img, sbOff + 0x04, totalBlocks.toLong())
+            putU32LE(img, sbOff + 0x18, 2L) // 4096-byte blocks
+            putU32LE(img, sbOff + 0x20, 8192L)
+            putU32LE(img, sbOff + 0x28, 64L)
+            putU16LE(img, sbOff + 0x38, 0xEF53)
+            putU32LE(img, sbOff + 0x4C, 1L)
+            putU16LE(img, sbOff + 0x58, 256)
+            putU32LE(img, sbOff + 0x60, 0x80L)
+            val volBytes = volumeName.toByteArray(StandardCharsets.US_ASCII)
+            System.arraycopy(volBytes, 0, img, sbOff + 0x78, volBytes.size.coerceAtMost(16))
+            putU16LE(img, sbOff + 0xFE, 64)
+
+            val bgdtOff = blockSize
+            putU32LE(img, bgdtOff + 0x08, 2L) // bg_inode_table_lo = block 2
+            val inodeTableOff = 2 * blockSize
+            val inodeSize = 256
+
+            var nextInode = 11
+            var nextDataBlock = 6
+
+            data class DirNode(
+                val inode: Int,
+                val parentInode: Int,
+                val dataBlock: Int,
+                val subDirs: LinkedHashMap<String, DirNode> = LinkedHashMap(),
+                val files: LinkedHashMap<String, Int> = LinkedHashMap()
+            )
+
+            val rootNode = DirNode(inode = 2, parentInode = 2, dataBlock = nextDataBlock++)
+            for (path in filePaths) {
+                val segs = path.trim('/').split('/').filter { it.isNotEmpty() }
+                var cur = rootNode
+                for (i in 0 until segs.size - 1) {
+                    val dName = segs[i]
+                    cur = cur.subDirs.getOrPut(dName) {
+                        DirNode(inode = nextInode++, parentInode = cur.inode, dataBlock = nextDataBlock++)
+                    }
+                }
+                val fName = segs.last()
+                if (!cur.files.containsKey(fName)) {
+                    cur.files[fName] = nextInode++
+                }
+            }
+
+            fun writeInode(inodeNum: Int, mode: Int, size: Long, dataBlock: Int) {
+                val off = inodeTableOff + (inodeNum - 1) * inodeSize
+                putU16LE(img, off + 0x00, mode)
+                putU32LE(img, off + 0x04, size and 0xFFFFFFFFL)
+                putU32LE(img, off + 0x20, 0x80000L)
+                putU32LE(img, off + 0x6C, size ushr 32)
+                val eb = off + 0x28
+                putU16LE(img, eb + 0, 0xF30A)
+                putU16LE(img, eb + 2, 1)
+                putU16LE(img, eb + 4, 4)
+                putU16LE(img, eb + 6, 0)
+                putU32LE(img, eb + 12, 0L)
+                putU16LE(img, eb + 16, 1)
+                putU16LE(img, eb + 18, 0)
+                putU32LE(img, eb + 20, dataBlock.toLong())
+            }
+
+            fun writeDir(node: DirNode) {
+                writeInode(node.inode, 0x41ED, blockSize.toLong(), node.dataBlock)
+                val entries = mutableListOf(
+                    Triple(node.inode, 2, "."),
+                    Triple(node.parentInode, 2, "..")
+                )
+                node.subDirs.forEach { (name, sub) -> entries.add(Triple(sub.inode, 2, name)) }
+                node.files.forEach { (name, ino) ->
+                    entries.add(Triple(ino, 1, name))
+                    val fBlock = nextDataBlock++
+                    writeInode(ino, 0x81A4, 16L, fBlock)
+                    System.arraycopy("DUMMY".toByteArray(StandardCharsets.US_ASCII), 0, img, fBlock * blockSize, 5)
+                }
+
+                var pos = node.dataBlock * blockSize
+                entries.forEachIndexed { idx, (ino, fType, name) ->
+                    val nb = name.toByteArray(StandardCharsets.UTF_8)
+                    val rawLen = ((8 + nb.size + 3) / 4) * 4
+                    val recLen = if (idx == entries.lastIndex) (node.dataBlock + 1) * blockSize - pos else rawLen
+                    putU32LE(img, pos + 0, ino.toLong())
+                    putU16LE(img, pos + 4, recLen)
+                    img[pos + 6] = nb.size.toByte()
+                    img[pos + 7] = fType.toByte()
+                    System.arraycopy(nb, 0, img, pos + 8, nb.size)
+                    pos += recLen
+                }
+                node.subDirs.values.forEach { writeDir(it) }
+            }
+
+            writeDir(rootNode)
+            return img
+        }
+
+        // 1. Образы разделов для payload.bin (system EXT4, vendor EXT4, boot ANDROID!, dtb FDT, vbmeta Unknown)
+        val systemImgBytes = buildTreeExt4Bytes(
+            volumeName = "system",
+            filePaths = listOf(
+                "/oem/vag_cluster_skin.dat",
+                "/preload/JettaGuide.apk",
+                "/car/car_theme.res",
+                "/hmi/hmi_layout.xml",
+                "/system/etc/car_hvac.json",
+                "/system/etc/cgroups.json", // стандартный Android-конфиг — должен быть отфильтрован
+                "/system/etc/selinux/plat_policy.json", // стандартный Android-конфиг
+                "/system/etc/radio_tuner.cfg",
+                "/system/lib64/libebo_can.so",
+                "/system/lib64/libscan.so", // ложное срабатывание "can" — отфильтровать
+                "/system/bin/desay_mcu_svc",
+                "/system/bin/reboot", // ложное срабатывание "ebo" — отфильтровать
+                "/system/bin/sdcard_helper" // ложное срабатывание "car" — отфильтровать
+            )
+        )
+        val vendorImgBytes = buildTreeExt4Bytes(
+            volumeName = "vendor",
+            filePaths = listOf(
+                "/odm/odm_board.ini",
+                "/product/kanzi/cluster_scene.kzb",
+                "/vendor/etc/hmi_settings.pak",
+                "/vendor/qnx/qnx_bridge.qnx",
+                "/vendor/lib64/libcar_air.so",
+                "/vendor/bin/rvc_avm_daemon",
+                "/vendor/etc/task_profiles.json" // стандартный Android-конфиг — отфильтровать
+            )
+        )
+        val bootImgBytes = ByteArray(4096).apply {
+            System.arraycopy("ANDROID!".toByteArray(StandardCharsets.US_ASCII), 0, this, 0, 8)
+            putU32LE(this, 8, 2048L)
+            putU32LE(this, 36, 4096L)
+        }
+        val dtbImgBytes = ByteArray(4096).apply {
+            // FDT magic 0xD00DFEED big-endian + totalsize=256 big-endian
+            this[0] = 0xD0.toByte(); this[1] = 0x0D; this[2] = 0xFE.toByte(); this[3] = 0xED.toByte()
+            this[4] = 0; this[5] = 0; this[6] = 1; this[7] = 0
+        }
+        val vbmetaImgBytes = ByteArray(4096).apply {
+            System.arraycopy("AVB0".toByteArray(StandardCharsets.US_ASCII), 0, this, 0, 4)
+        }
+
+        // Собираем настоящий payload.bin (CrAU v2 с операциями REPLACE=0 и blob'ом данных)
+        val payloadPartDefs = listOf(
+            "system" to systemImgBytes,
+            "vendor" to vendorImgBytes,
+            "boot" to bootImgBytes,
+            "dtb" to dtbImgBytes,
+            "vbmeta" to vbmetaImgBytes
+        )
+        val dataBlob = ByteArrayOutputStream()
+        val payloadManifest = ByteArrayOutputStream().apply {
+            fun ByteArrayOutputStream.writeVarint(v: Long) {
+                var r = v
+                do {
+                    var b = (r and 0x7FL).toInt()
+                    r = r ushr 7
+                    if (r != 0L) b = b or 0x80
+                    write(b)
+                } while (r != 0L)
+            }
+            fun ByteArrayOutputStream.writeFieldBytes(fieldNum: Int, data: ByteArray) {
+                write((fieldNum shl 3) or 2)
+                writeVarint(data.size.toLong())
+                write(data)
+            }
+
+            // block_size = 4096
+            write((3 shl 3) or 0); writeVarint(4096L)
+
+            for ((pName, rawBytes) in payloadPartDefs) {
+                val dataOff = dataBlob.size().toLong()
+                dataBlob.write(rawBytes)
+                val shaBytes = MessageDigest.getInstance("SHA-256").digest(rawBytes)
+                val numBlocks = (rawBytes.size / 4096).toLong()
+
+                val pInfo = ByteArrayOutputStream().apply {
+                    write((1 shl 3) or 0); writeVarint(rawBytes.size.toLong())
+                    writeFieldBytes(2, shaBytes)
+                }.toByteArray()
+
+                val extentBytes = ByteArrayOutputStream().apply {
+                    write((1 shl 3) or 0); writeVarint(0L)
+                    write((2 shl 3) or 0); writeVarint(numBlocks)
+                }.toByteArray()
+
+                val opBytes = ByteArrayOutputStream().apply {
+                    write((1 shl 3) or 0); writeVarint(0L) // REPLACE = 0
+                    write((2 shl 3) or 0); writeVarint(dataOff)
+                    write((3 shl 3) or 0); writeVarint(rawBytes.size.toLong())
+                    writeFieldBytes(6, extentBytes)
+                }.toByteArray()
+
+                val partUpdateBytes = ByteArrayOutputStream().apply {
+                    writeFieldBytes(1, pName.toByteArray(StandardCharsets.UTF_8))
+                    writeFieldBytes(7, pInfo)
+                    writeFieldBytes(8, opBytes)
+                }.toByteArray()
+
+                writeFieldBytes(13, partUpdateBytes)
+            }
+        }.toByteArray()
+
+        val payloadBinBytes = ByteArrayOutputStream().apply {
+            write("CrAU".toByteArray(StandardCharsets.US_ASCII))
+            write(byteArrayOf(0, 0, 0, 0, 0, 0, 0, 2)) // version 2
+            val mLen = payloadManifest.size.toLong()
+            for (s in 56 downTo 0 step 8) write(((mLen ushr s) and 0xFFL).toInt())
+            write(byteArrayOf(0, 0, 0, 0)) // metadataSignatureSize = 0
+            write(payloadManifest)
+            write(dataBlob.toByteArray())
+        }.toByteArray()
+
+        // 2. Собираем 5 частей контейнера Desay SV
+        val part0Zip = ByteArrayOutputStream().use { baos ->
+            ZipOutputStream(baos).use { zos ->
+                zos.putNextEntry(ZipEntry("cert")); zos.write("CERT_DATA".toByteArray()); zos.closeEntry()
+                zos.putNextEntry(ZipEntry("sign")); zos.write("SIGN_DATA".toByteArray()); zos.closeEntry()
+            }
+            baos.toByteArray()
+        }
+
+        // AUTOSAR.bin с ключевыми словами и ложным шумом
+        val autosarLines = listOf(
+            "CAN_HVAC_CtrlMsg_0x3A0",
+            "VagJettaAdasGateway",
+            "DefrostFrontHeatedWindshield",
+            "AccSpeedDistanceSet",
+            "AebFrontCollisionWarn",
+            "BsdLaneChangeAssist",
+            "ParkPilotOpsCamera",
+            "FatigueDriverAlert",
+            "AirConditionClimZone2",
+            "VwMqbHmiCarStatus",
+            // Ложные срабатывания (должны быть отфильтрованы):
+            "cannot_allocate_memory",
+            "access_denied_error",
+            "sdcard_mount_failed",
+            "repair_checksum_ok"
+        ) + (1..230).map { idx -> "CAN_Signal_DiagnosticPayloadFrame_Index_$idx" } // > 200 строк для проверки лимита 200
+
+        val autosarBytes = autosarLines.joinToString("\u0000\u0001\u0002").toByteArray(StandardCharsets.US_ASCII)
+        val part1Zip = ByteArrayOutputStream().use { baos ->
+            ZipOutputStream(baos).use { zos ->
+                zos.putNextEntry(ZipEntry("AUTOSAR.bin")); zos.write(autosarBytes); zos.closeEntry()
+                zos.putNextEntry(ZipEntry("IPL_VAG_MQB.bin")); zos.write(byteArrayOf(1, 2, 3, 4)); zos.closeEntry()
+            }
+            baos.toByteArray()
+        }
+
+        // part_2: сырой бинарник с несколькими ELF заголовками (НЕ должны раздувать JSON!)
+        val part2Raw = ByteArray(16 * 1024).apply {
+            for (k in 0 until 20) {
+                val off = k * 512
+                this[off] = 0x7F; this[off + 1] = 'E'.code.toByte(); this[off + 2] = 'L'.code.toByte(); this[off + 3] = 'F'.code.toByte()
+            }
+        }
+
+        val part3Zip = ByteArrayOutputStream().use { baos ->
+            ZipOutputStream(baos).use { zos ->
+                zos.putNextEntry(ZipEntry("payload.bin")); zos.write(payloadBinBytes); zos.closeEntry()
+            }
+            baos.toByteArray()
+        }
+
+        val part4Raw = "FINAL_FOOTER_PART4".toByteArray(StandardCharsets.US_ASCII)
+
+        // Собираем общий DESA контейнер из 5 частей
+        val partList = listOf(part0Zip, part1Zip, part2Raw, part3Zip, part4Raw)
+        val hdrSize = 12 + partList.size * 16
+        val desaFile = tmpDir.newFile("update_jetta_full_unpack.bin")
+        ByteArrayOutputStream().use { out ->
+            val hdr = ByteArray(hdrSize)
+            System.arraycopy("DESA".toByteArray(StandardCharsets.US_ASCII), 0, hdr, 0, 4)
+            putU32LE(hdr, 4, partList.size.toLong())
+            putU32LE(hdr, 8, 1L)
+            var curOff = hdrSize.toLong()
+            partList.forEachIndexed { idx, bytes ->
+                val eOff = 12 + idx * 16
+                putU32LE(hdr, eOff + 0, (idx + 1).toLong())
+                putU32LE(hdr, eOff + 4, 0L)
+                putU32LE(hdr, eOff + 8, curOff)
+                putU32LE(hdr, eOff + 12, bytes.size.toLong())
+                curOff += bytes.size.toLong()
+            }
+            out.write(hdr)
+            partList.forEach { out.write(it) }
+            desaFile.writeBytes(out.toByteArray())
+        }
+
+        val workDir = tmpDir.newFolder("workspace_unpack_test")
+        var lastFrac = 0f
+        val summary = FullFirmwareUnpacker.unpackAndSummarizeToWorkspace(
+            workDir = workDir,
+            sourceFile = desaFile,
+            displayName = "update_jetta_full_unpack.bin"
+        ) { frac, _ ->
+            lastFrac = frac
+        }
+
+        assertEquals(1.0f, lastFrac, 0.01f)
+
+        // Проверка каталога workspace/unpacked_all/
+        val unpackedAll = File(workDir, FullFirmwareUnpacker.UNPACKED_ALL_DIR_NAME)
+        assertTrue(File(unpackedAll, "part_0/cert").exists())
+        assertTrue(File(unpackedAll, "part_0/sign").exists())
+        assertTrue(File(unpackedAll, "part_1/AUTOSAR.bin").exists())
+        assertTrue(File(unpackedAll, "part_1/IPL_VAG_MQB.bin").exists())
+        assertTrue(File(unpackedAll, "part_2/desa_part_2.bin").exists())
+        assertTrue(File(unpackedAll, "part_3_payload/system.img").exists())
+        assertTrue(File(unpackedAll, "part_3_payload/vendor.img").exists())
+        assertTrue(File(unpackedAll, "part_3_payload/boot.img").exists())
+        assertTrue(File(unpackedAll, "part_3_payload/dtb.img").exists())
+        assertTrue(File(unpackedAll, "part_3_payload/vbmeta.img").exists())
+        assertFalse(File(unpackedAll, "part_3_payload/.payload_tmp.bin").exists())
+        assertTrue(File(unpackedAll, "part_4/desa_part_4.bin").exists())
+
+        // Проверка parts в отчёте
+        assertEquals(5, summary.parts.size)
+        assertEquals(2, summary.parts[0].unpackedFilesCount)
+        assertEquals(5, summary.parts[3].unpackedFilesCount)
+
+        // Проверка payloadPartitions и точного определения типов ФС
+        assertEquals(5, summary.payloadPartitions.size)
+        val byPart = summary.payloadPartitions.associateBy { it.name }
+        assertEquals("EXT4", byPart["system"]?.fsType)
+        assertEquals(true, byPart["system"]?.sha256Matched)
+        assertEquals("EXT4", byPart["vendor"]?.fsType)
+        assertEquals("Android Boot", byPart["boot"]?.fsType)
+        assertEquals("DTB", byPart["dtb"]?.fsType)
+        assertEquals("Unknown", byPart["vbmeta"]?.fsType)
+
+        // Проверка AUTOSAR строк (лимит 200, ключевые слова есть, шум отфильтрован)
+        assertEquals(200, summary.autosarStrings.size)
+        assertTrue(summary.autosarStringsTotalMatched > 200)
+        assertTrue(summary.autosarStrings.contains("CAN_HVAC_CtrlMsg_0x3A0"))
+        assertTrue(summary.autosarStrings.contains("VagJettaAdasGateway"))
+        assertTrue(summary.autosarStrings.contains("DefrostFrontHeatedWindshield"))
+        assertTrue(summary.autosarStrings.contains("AccSpeedDistanceSet"))
+        assertTrue(summary.autosarStrings.contains("AebFrontCollisionWarn"))
+        assertTrue(summary.autosarStrings.contains("BsdLaneChangeAssist"))
+        assertTrue(summary.autosarStrings.contains("ParkPilotOpsCamera"))
+        assertTrue(summary.autosarStrings.contains("FatigueDriverAlert"))
+        assertFalse(summary.autosarStrings.contains("cannot_allocate_memory"))
+        assertFalse(summary.autosarStrings.contains("access_denied_error"))
+        assertFalse(summary.autosarStrings.contains("sdcard_mount_failed"))
+
+        // Проверка EXT4 highlights (пункты a, b, c)
+        val hl = summary.systemAndVendorHighlights
+        assertEquals(listOf("system.img", "vendor.img"), hl.scannedExt4Images)
+        assertTrue(hl.customRootDirs.containsAll(
+            listOf(
+                "system.img:/oem/vag_cluster_skin.dat",
+                "system.img:/preload/JettaGuide.apk",
+                "system.img:/car/car_theme.res",
+                "system.img:/hmi/hmi_layout.xml",
+                "vendor.img:/odm/odm_board.ini",
+                "vendor.img:/product/kanzi/cluster_scene.kzb"
+            )
+        ))
+        assertTrue(hl.specialAssetsAndConfigs.containsAll(
+            listOf(
+                "system.img:/system/etc/car_hvac.json",
+                "system.img:/system/etc/radio_tuner.cfg",
+                "vendor.img:/odm/odm_board.ini",
+                "vendor.img:/product/kanzi/cluster_scene.kzb",
+                "vendor.img:/vendor/etc/hmi_settings.pak",
+                "vendor.img:/vendor/qnx/qnx_bridge.qnx"
+            )
+        ))
+        assertFalse(hl.specialAssetsAndConfigs.contains("system.img:/system/etc/cgroups.json"))
+        assertFalse(hl.specialAssetsAndConfigs.contains("system.img:/system/etc/selinux/plat_policy.json"))
+        assertFalse(hl.specialAssetsAndConfigs.contains("vendor.img:/vendor/etc/task_profiles.json"))
+
+        assertTrue(hl.automotiveBinariesAndLibs.containsAll(
+            listOf(
+                "system.img:/system/lib64/libebo_can.so",
+                "system.img:/system/bin/desay_mcu_svc",
+                "vendor.img:/vendor/lib64/libcar_air.so",
+                "vendor.img:/vendor/bin/rvc_avm_daemon"
+            )
+        ))
+        assertFalse(hl.automotiveBinariesAndLibs.contains("system.img:/system/bin/reboot"))
+        assertFalse(hl.automotiveBinariesAndLibs.contains("system.img:/system/bin/sdcard_helper"))
+        assertFalse(hl.automotiveBinariesAndLibs.contains("system.img:/system/lib64/libscan.so"))
+
+        // Проверка компактного JSON-отчёта workspace/full_unpack_summary.json
+        val summaryFile = File(workDir, FullFirmwareUnpacker.SUMMARY_FILE_NAME)
+        assertTrue(summaryFile.exists())
+        val json = summaryFile.readText(StandardCharsets.UTF_8)
+        assertTrue(json.contains("\"payloadPartitions\""))
+        assertTrue(json.contains("\"autosarStrings\""))
+        assertTrue(json.contains("\"systemAndVendorHighlights\""))
+        assertFalse(json.contains("\"rawSignatures\""))
+        assertTrue(summaryFile.length() < 64 * 1024L)
     }
 }

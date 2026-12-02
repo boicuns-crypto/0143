@@ -40,6 +40,7 @@ import com.example.fwtool.Ext4Superblock
 import com.example.fwtool.FirmwareDetectedType
 import com.example.fwtool.FirmwareEngine
 import com.example.fwtool.FirmwareFullMapper
+import com.example.fwtool.FullFirmwareUnpacker
 import com.example.fwtool.HexRow
 import com.example.fwtool.ImgContainerKind
 import com.example.fwtool.ManifestPart
@@ -275,6 +276,7 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
     private var arscTranslateJob: Job? = null
     private var binarySearchJob: Job? = null
     private var firmwareMapJob: Job? = null
+    private var fullUnpackJob: Job? = null
     private val arscCancelRequested = AtomicBoolean(false)
     private var pendingArscExportItems: List<ArscStringItem>? = null
     private val ext4PatchesByFile = LinkedHashMap<String, List<Ext4PatchRecord>>()
@@ -5683,6 +5685,7 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
             }
 
             val reportFile = FirmwareFullMapper.reportFile(app).takeIf { it.exists() }
+            val unpackReport = FullFirmwareUnpacker.summaryFile(app).takeIf { it.exists() }
             _uiState.update { state ->
                 val cur = state.firmwareMap
                 val preferredOption = when {
@@ -5710,10 +5713,14 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                         selectedTargetLabel = preferredOption.label,
                         selectedTargetFile = preferredOption.file,
                         selectedIsCurrentBin = preferredOption.isCurrentBin,
-                        savedReportFile = cur.savedReportFile ?: reportFile
+                        savedReportFile = cur.savedReportFile ?: reportFile,
+                        unpackReportFile = cur.unpackReportFile ?: unpackReport
                     )
                 } else {
-                    cur.copy(savedReportFile = cur.savedReportFile ?: reportFile)
+                    cur.copy(
+                        savedReportFile = cur.savedReportFile ?: reportFile,
+                        unpackReportFile = cur.unpackReportFile ?: unpackReport
+                    )
                 }
 
                 state.copy(
@@ -5725,7 +5732,7 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun selectFirmwareMapTarget(option: FirmwareMapTargetOption) {
-        if (_uiState.value.firmwareMap.isScanning) return
+        if (_uiState.value.firmwareMap.isScanning || _uiState.value.firmwareMap.isUnpackingAll) return
         _uiState.update { state ->
             state.copy(
                 firmwareMap = state.firmwareMap.copy(
@@ -5733,14 +5740,15 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                     selectedTargetLabel = option.label,
                     selectedTargetFile = option.file,
                     selectedIsCurrentBin = option.isCurrentBin,
-                    error = null
+                    error = null,
+                    unpackError = null
                 )
             )
         }
     }
 
     fun openFirmwareMapExternalFileFromUri(uri: Uri) {
-        if (_uiState.value.firmwareMap.isScanning) return
+        if (_uiState.value.firmwareMap.isScanning || _uiState.value.firmwareMap.isUnpackingAll) return
         val app = getApplication<Application>()
         _uiState.update { state ->
             state.copy(
@@ -5852,7 +5860,7 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
 
     fun startFirmwareMapScan() {
         val fm = _uiState.value.firmwareMap
-        if (fm.isScanning) return
+        if (fm.isScanning || fm.isUnpackingAll) return
         val targetFile = fm.selectedTargetFile
         if (targetFile == null || !targetFile.exists()) {
             _uiState.update {
@@ -5989,6 +5997,135 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                 showMessage("Карта firmware_full_map.json экспортирована")
             }.onFailure { err ->
                 showMessage("Ошибка экспорта JSON: ${err.message}")
+            }
+        }
+    }
+
+    fun startFullUnpack() {
+        val fm = _uiState.value.firmwareMap
+        if (fm.isScanning || fm.isUnpackingAll) return
+        val targetFile = fm.selectedTargetFile
+        if (targetFile == null || !targetFile.exists()) {
+            _uiState.update {
+                it.copy(firmwareMap = fm.copy(unpackError = "Выберите файл прошивки (.bin) для полной распаковки."))
+            }
+            return
+        }
+
+        val partsHint = if (fm.selectedIsCurrentBin) _uiState.value.parts else emptyList()
+        val displayTitle = fm.selectedTargetLabel.ifBlank { targetFile.name }
+        val app = getApplication<Application>()
+
+        _uiState.update { state ->
+            state.copy(
+                firmwareMap = state.firmwareMap.copy(
+                    isUnpackingAll = true,
+                    unpackProgress = 0.01f,
+                    unpackStageLabel = "Подготовка полной распаковки $displayTitle…",
+                    unpackError = null
+                )
+            )
+        }
+
+        fullUnpackJob?.cancel()
+        fullUnpackJob = viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    FullFirmwareUnpacker.unpackAndSummarize(
+                        context = app,
+                        sourceFile = targetFile,
+                        displayName = displayTitle,
+                        manifestPartsHint = partsHint
+                    ) { frac, stageLabel ->
+                        _uiState.update { st ->
+                            st.copy(
+                                firmwareMap = st.firmwareMap.copy(
+                                    unpackProgress = frac,
+                                    unpackStageLabel = stageLabel
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+
+            res.onSuccess { summary ->
+                val reportFile = File(summary.reportFilePath).takeIf { it.exists() }
+                    ?: FullFirmwareUnpacker.summaryFile(app).takeIf { it.exists() }
+                val logSummary = buildString {
+                    appendLine("[OK] Полная распаковка завершена: ${summary.sourceFileName} (${summary.durationMs} мс)")
+                    appendLine("Частей: ${summary.parts.size}, разделов payload.bin: ${summary.payloadPartitions.size}, строк AUTOSAR: ${summary.autosarStrings.size}, EXT4-образов: ${summary.systemAndVendorHighlights.scannedExt4Images.size}")
+                    appendLine("Папка: workspace/${FullFirmwareUnpacker.UNPACKED_ALL_DIR_NAME}/ • Отчёт: workspace/${FullFirmwareUnpacker.SUMMARY_FILE_NAME}")
+                }.trim()
+                _uiState.update { state ->
+                    state.copy(
+                        firmwareMap = state.firmwareMap.copy(
+                            isUnpackingAll = false,
+                            unpackProgress = null,
+                            unpackStageLabel = "",
+                            unpackSummary = summary,
+                            unpackReportFile = reportFile,
+                            unpackError = null
+                        ),
+                        logText = logSummary,
+                        snackbarMessage = "Распаковано в unpacked_all/, отчёт full_unpack_summary.json готов"
+                    )
+                }
+                refreshFirmwareMapTargets()
+            }.onFailure { err ->
+                if (err is kotlinx.coroutines.CancellationException) {
+                    _uiState.update { state ->
+                        state.copy(
+                            firmwareMap = state.firmwareMap.copy(
+                                isUnpackingAll = false,
+                                unpackProgress = null,
+                                unpackStageLabel = ""
+                            ),
+                            snackbarMessage = "Полная распаковка остановлена"
+                        )
+                    }
+                } else {
+                    val msg = "Ошибка полной распаковки: ${err.message}"
+                    _uiState.update { state ->
+                        state.copy(
+                            firmwareMap = state.firmwareMap.copy(
+                                isUnpackingAll = false,
+                                unpackProgress = null,
+                                unpackStageLabel = "",
+                                unpackError = msg
+                            ),
+                            snackbarMessage = msg
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun stopFullUnpack() {
+        fullUnpackJob?.cancel()
+        fullUnpackJob = null
+    }
+
+    fun exportFullUnpackSummaryCopyToUri(uri: Uri) {
+        val fm = _uiState.value.firmwareMap
+        val app = getApplication<Application>()
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val json = fm.unpackSummary?.let { FullFirmwareUnpacker.serializeSummaryJson(it) }
+                        ?: fm.unpackReportFile?.takeIf { it.exists() }?.readText(StandardCharsets.UTF_8)
+                        ?: FullFirmwareUnpacker.summaryFile(app).takeIf { it.exists() }?.readText(StandardCharsets.UTF_8)
+                        ?: error("Файл full_unpack_summary.json ещё не создан")
+                    app.contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(json.toByteArray(StandardCharsets.UTF_8))
+                    } ?: error("Не удалось открыть файл для записи")
+                }
+            }
+            res.onSuccess {
+                showMessage("Отчёт full_unpack_summary.json сохранён")
+            }.onFailure { err ->
+                showMessage("Ошибка сохранения full_unpack_summary.json: ${err.message}")
             }
         }
     }

@@ -423,6 +423,12 @@ fun FirmwareToolScreen(
         if (uri != null) viewModel.exportFirmwareMapCopyToUri(uri)
     }
 
+    val saveFullUnpackJsonLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) viewModel.exportFullUnpackSummaryCopyToUri(uri)
+    }
+
     val copyToClipboard: (String) -> Unit = { text ->
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboard.setPrimaryClip(ClipData.newPlainText("Firmware Bin Tool", text))
@@ -728,11 +734,14 @@ fun FirmwareToolScreen(
                                 onPickExternalFile = { openFirmwareMapFileLauncher.launch(arrayOf("*/*")) },
                                 onStartMapScan = viewModel::startFirmwareMapScan,
                                 onStopMapScan = viewModel::stopFirmwareMapScan,
+                                onStartFullUnpack = viewModel::startFullUnpack,
+                                onStopFullUnpack = viewModel::stopFullUnpack,
                                 onFilterQueryChange = viewModel::updateFirmwareMapFilterQuery,
                                 onToggleOnlyVagHmi = viewModel::toggleFirmwareMapOnlyVagHmi,
                                 onSelectTypeFilter = viewModel::selectFirmwareMapTypeFilter,
                                 onExportJsonToWorkspace = viewModel::exportFirmwareMapToWorkspace,
                                 onSaveJsonCopyToUri = { saveFirmwareMapJsonLauncher.launch("firmware_full_map.json") },
+                                onSaveUnpackSummaryCopyToUri = { saveFullUnpackJsonLauncher.launch("full_unpack_summary.json") },
                                 onCopyText = copyToClipboard,
                                 onNavigateBack = { viewModel.selectTab(ToolTab.OVERVIEW) }
                             )

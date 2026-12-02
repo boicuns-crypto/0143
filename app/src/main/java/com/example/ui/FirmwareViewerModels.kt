@@ -17,6 +17,7 @@ import com.example.fwtool.Ext4Entry
 import com.example.fwtool.Ext4Superblock
 import com.example.fwtool.FirmwareDetectedType
 import com.example.fwtool.FirmwareFullMapResult
+import com.example.fwtool.FullUnpackSummary
 import com.example.fwtool.ManifestPart
 import com.example.fwtool.McuCanScanSummary
 import com.example.fwtool.PayloadProps
@@ -208,7 +209,13 @@ data class FirmwareMapState(
     val filterQuery: String = "",
     val onlyVagHmi: Boolean = false,
     val selectedTypeFilter: FirmwareDetectedType? = null,
-    val error: String? = null
+    val error: String? = null,
+    val isUnpackingAll: Boolean = false,
+    val unpackProgress: Float? = null,
+    val unpackStageLabel: String = "",
+    val unpackSummary: FullUnpackSummary? = null,
+    val unpackReportFile: File? = null,
+    val unpackError: String? = null
 )
 
 data class ArscTranslatorState(

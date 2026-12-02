@@ -97,22 +97,28 @@ fun FirmwareMapScreen(
     onPickExternalFile: () -> Unit,
     onStartMapScan: () -> Unit,
     onStopMapScan: () -> Unit,
+    onStartFullUnpack: () -> Unit,
+    onStopFullUnpack: () -> Unit,
     onFilterQueryChange: (String) -> Unit,
     onToggleOnlyVagHmi: () -> Unit,
     onSelectTypeFilter: (FirmwareDetectedType?) -> Unit,
     onExportJsonToWorkspace: () -> Unit,
     onSaveJsonCopyToUri: () -> Unit,
+    onSaveUnpackSummaryCopyToUri: () -> Unit,
     onCopyText: (String) -> Unit,
     onNavigateBack: () -> Unit
 ) {
     val context = LocalContext.current
+    var previewJsonTitle by remember { mutableStateOf("firmware_full_map.json") }
     var previewJsonText by remember { mutableStateOf<String?>(null) }
+    var expandUnpackDetails by remember { mutableStateOf(true) }
     val expandedPartKeys = remember(state.mapResult?.generatedAtIso) {
         mutableStateMapOf<String, Boolean>()
     }
     val expandedNestedKeys = remember(state.mapResult?.generatedAtIso) {
         mutableStateMapOf<String, Boolean>()
     }
+    val isAnyBusy = state.isScanning || state.isUnpackingAll
 
     val map = state.mapResult
     val filteredParts = remember(map, state.filterQuery, state.onlyVagHmi, state.selectedTypeFilter) {
@@ -177,7 +183,7 @@ fun FirmwareMapScreen(
                     ) {
                         IconButton(
                             onClick = onNavigateBack,
-                            enabled = !state.isScanning,
+                            enabled = !isAnyBusy,
                             modifier = Modifier
                                 .size(48.dp)
                                 .testTag("firmware_map_back_button")
@@ -232,7 +238,7 @@ fun FirmwareMapScreen(
                             val isSelected = state.selectedTargetKey == target.key
                             FilterChip(
                                 selected = isSelected,
-                                onClick = { if (!state.isScanning) onSelectTarget(target) },
+                                onClick = { if (!isAnyBusy) onSelectTarget(target) },
                                 label = {
                                     Text(
                                         text = target.label,
@@ -248,7 +254,7 @@ fun FirmwareMapScreen(
                         }
                         OutlinedButton(
                             onClick = onPickExternalFile,
-                            enabled = !state.isScanning,
+                            enabled = !isAnyBusy,
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                             modifier = Modifier
                                 .heightIn(min = 48.dp)
@@ -271,7 +277,7 @@ fun FirmwareMapScreen(
                     ) {
                         Button(
                             onClick = onStartMapScan,
-                            enabled = !state.isScanning && state.selectedTargetFile != null,
+                            enabled = !isAnyBusy && state.selectedTargetFile != null,
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                             modifier = Modifier
                                 .weight(1.4f)
@@ -328,6 +334,113 @@ fun FirmwareMapScreen(
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
+                        }
+                    }
+
+                    // Кнопка «Полная распаковка .bin» (в workspace/unpacked_all + full_unpack_summary.json)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilledTonalButton(
+                            onClick = onStartFullUnpack,
+                            enabled = !isAnyBusy && state.selectedTargetFile != null,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                            modifier = Modifier
+                                .weight(1.4f)
+                                .heightIn(min = 48.dp)
+                                .testTag("firmware_map_full_unpack_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.FolderZip,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = stringResource(R.string.firmware_full_unpack_cta),
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        if (state.isUnpackingAll) {
+                            Button(
+                                onClick = onStopFullUnpack,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = MaterialTheme.colorScheme.error,
+                                    contentColor = MaterialTheme.colorScheme.onError
+                                ),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                                modifier = Modifier
+                                    .weight(0.75f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("firmware_map_unpack_stop_button")
+                            ) {
+                                Icon(Icons.Rounded.Stop, null, Modifier.size(18.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text(stringResource(R.string.arsc_stop_translate), fontSize = 12.5.sp)
+                            }
+                        }
+                    }
+
+                    // Прогресс полной распаковки .bin
+                    AnimatedVisibility(visible = state.isUnpackingAll) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("firmware_map_unpack_progress_box"),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            val pct = state.unpackProgress?.let { "${(it * 100).toInt()}%" } ?: "…"
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Распаковка: $pct",
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Text(
+                                    text = state.unpackStageLabel.ifBlank { "Обработка контейнера…" },
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontSize = 10.5.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(start = 8.dp)
+                                )
+                            }
+                            val p = state.unpackProgress
+                            if (p != null) {
+                                LinearProgressIndicator(
+                                    progress = { p.coerceIn(0f, 1f) },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            } else {
+                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                            }
+                        }
+                    }
+
+                    state.unpackError?.let { err ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = err,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.padding(10.dp)
+                            )
                         }
                     }
 
@@ -428,6 +541,7 @@ fun FirmwareMapScreen(
                                     }
                                     OutlinedButton(
                                         onClick = {
+                                            previewJsonTitle = reportFile.name
                                             previewJsonText = runCatching {
                                                 val raw = reportFile.readText(Charsets.UTF_8)
                                                 if (raw.length > 80_000) raw.substring(0, 80_000) + "\n…" else raw
@@ -457,8 +571,171 @@ fun FirmwareMapScreen(
             }
         }
 
+        // 1.5 Результат «Полная распаковка .bin» + кнопка «Поделиться full_unpack_summary.json»
+        val unpackSummary = state.unpackSummary
+        val unpackReportFile = state.unpackReportFile
+        if (unpackSummary != null || (unpackReportFile != null && unpackReportFile.exists())) {
+            item(key = "firmware_full_unpack_summary_card") {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("firmware_map_unpack_summary_card"),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)
+                    ),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f))
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { expandUnpackDetails = !expandUnpackDetails }
+                                .heightIn(min = 48.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.FolderZip,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Полная распаковка (.bin) → unpacked_all/",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                                val subtitle = if (unpackSummary != null) {
+                                    "Частей: ${unpackSummary.parts.size} • Разделов payload: ${unpackSummary.payloadPartitions.size} • AUTOSAR: ${unpackSummary.autosarStrings.size} • ${unpackSummary.durationMs} мс"
+                                } else {
+                                    val kb = (unpackReportFile?.length() ?: 0L) / 1024L
+                                    "Готовый отчёт: workspace/full_unpack_summary.json ($kb КБ)"
+                                }
+                                Text(
+                                    text = subtitle,
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontSize = 10.5.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            if (unpackSummary != null) {
+                                Icon(
+                                    imageVector = if (expandUnpackDetails) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                    contentDescription = if (expandUnpackDetails) "Свернуть" else "Развернуть",
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+
+                        AnimatedVisibility(visible = unpackSummary != null && expandUnpackDetails) {
+                            if (unpackSummary != null) {
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    if (unpackSummary.payloadPartitions.isNotEmpty()) {
+                                        Text(
+                                            text = "Разделы payload.bin (${unpackSummary.payloadPartitions.size}):",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                        FlowRow(
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            unpackSummary.payloadPartitions.forEach { pp ->
+                                                Surface(
+                                                    shape = RoundedCornerShape(6.dp),
+                                                    color = MaterialTheme.colorScheme.surface,
+                                                    border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant)
+                                                ) {
+                                                    Text(
+                                                        text = "${pp.name}: ${pp.fsType} (${formatByteSize(pp.sizeBytes)})",
+                                                        fontFamily = JetBrainsMonoFontFamily,
+                                                        fontSize = 10.sp,
+                                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    val hl = unpackSummary.systemAndVendorHighlights
+                                    Text(
+                                        text = "EXT4 (${hl.scannedExt4Images.size}): спец. папки ${hl.customRootDirsCount} • ассеты/конфиги ${hl.specialAssetsAndConfigsCount} • авто-бинарники/.so ${hl.automotiveBinariesAndLibsCount}",
+                                        fontFamily = JetBrainsMonoFontFamily,
+                                        fontSize = 10.5.sp,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                                    )
+
+                                    if (unpackSummary.autosarStrings.isNotEmpty()) {
+                                        Text(
+                                            text = "AUTOSAR.bin (${unpackSummary.autosarStrings.size} из ${unpackSummary.autosarStringsTotalMatched}): ${unpackSummary.autosarStrings.take(5).joinToString(" | ")}",
+                                            fontFamily = JetBrainsMonoFontFamily,
+                                            fontSize = 10.sp,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (unpackReportFile != null && unpackReportFile.exists()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Button(
+                                    onClick = { shareMapReport(context, unpackReportFile) },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                    modifier = Modifier
+                                        .weight(1.6f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("firmware_map_share_unpack_summary_button")
+                                ) {
+                                    Icon(Icons.Rounded.Share, null, Modifier.size(16.dp))
+                                    Spacer(Modifier.width(5.dp))
+                                    Text(
+                                        text = stringResource(R.string.firmware_full_unpack_share),
+                                        fontSize = 11.5.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        previewJsonTitle = unpackReportFile.name
+                                        previewJsonText = runCatching {
+                                            val raw = unpackReportFile.readText(Charsets.UTF_8)
+                                            if (raw.length > 80_000) raw.substring(0, 80_000) + "\n…" else raw
+                                        }.getOrElse { "Ошибка: ${it.message}" }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                    modifier = Modifier.heightIn(min = 48.dp)
+                                ) {
+                                    Icon(Icons.Rounded.Visibility, "Открыть JSON", Modifier.size(16.dp))
+                                }
+                                OutlinedButton(
+                                    onClick = onSaveUnpackSummaryCopyToUri,
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                    modifier = Modifier.heightIn(min = 48.dp)
+                                ) {
+                                    Icon(Icons.Rounded.FileDownload, "Сохранить копию", Modifier.size(16.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // 2. Пустое состояние до запуска
-        if (map == null && !state.isScanning) {
+        if (map == null && !state.isScanning && unpackSummary == null && !state.isUnpackingAll) {
             item(key = "firmware_map_empty_state") {
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceContainer,
@@ -483,7 +760,7 @@ fun FirmwareMapScreen(
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            text = "Нажмите «Разобрать прошивку (.bin)», чтобы прочитать таблицу DESA, оглавление ZIP/TAR/payload.bin без распаковки на диск и просканировать сырые секции на EXT4, Sparse, SquashFS, UBIFS, QNX, Boot, ELF, Kanzi (.kzb) и маркеры VAG/HMI.",
+                            text = "Нажмите «Разобрать прошивку (.bin)» для структурного обзора без распаковки или «Полная распаковка .bin» для извлечения всех частей, payload.bin, строк AUTOSAR и анализа EXT4.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -654,7 +931,7 @@ fun FirmwareMapScreen(
             onDismissRequest = { previewJsonText = null },
             title = {
                 Text(
-                    text = "firmware_full_map.json",
+                    text = previewJsonTitle,
                     fontFamily = JetBrainsMonoFontFamily,
                     fontSize = 14.sp
                 )
