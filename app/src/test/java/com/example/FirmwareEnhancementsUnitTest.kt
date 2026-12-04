@@ -11,6 +11,7 @@ import com.example.fwtool.ManifestPart
 import com.example.fwtool.McuCanFinderEngine
 import com.example.fwtool.PartCategory
 import com.example.fwtool.PartRisk
+import com.example.fwtool.TargetPackagesCollector
 import com.example.fwtool.UsefulArtifactsCollector
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -21,12 +22,14 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.util.Random
 import java.util.zip.GZIPOutputStream
 import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
 class FirmwareEnhancementsUnitTest {
@@ -431,7 +434,136 @@ class FirmwareEnhancementsUnitTest {
         assertTrue(fixedWarnings.any { it.contains("Превышение фиксированного размера слота") })
     }
 
+    // ==================== 4. Сбор 7 целевых пакетов (APK + конфиги) с сохранением путей ====================
+
+    @Test
+    fun targetPackagesCollector_copiesAll7TargetPackagesPreservingPathsAndCreatesIndexAndZip() = runBlocking {
+        val workDir = tmpDir.newFolder("fw_dev_pkg_work")
+        val partsDir = File(workDir, "parts").apply { mkdirs() }
+        val unpackedPayloadsDir = File(workDir, "unpacked_all/part_3_payload").apply { mkdirs() }
+
+        // Шифрованный ZIP в parts должен учитываться в skippedEncryptedOrUnextractedCount и не падать
+        File(partsDir, "encrypted_oem.zip").writeBytes(
+            buildSingleEntryZipWithEncryptionFlag("secret.bin", "encrypted".toByteArray(), encrypted = true)
+        )
+
+        // Образ system.img: 6 APK + конфиги + шум
+        val systemImgBytes = buildExt4ImageWithContents(
+            volumeName = "system",
+            files = linkedMapOf(
+                "system/priv-app/CarService/CarService.apk" to buildSyntheticApkWithPackage("com.android.car"),
+                "system/priv-app/SvAdapter/SvAdapter.apk" to buildSyntheticApkWithPackage("com.desaysv.svadapter"),
+                "system/app/DsvEngMode/DsvEngMode.apk" to buildSyntheticApkWithPackage("com.desaysv.dsvengmode"),
+                "system/priv-app/DriverAssist/DriverAssist.apk" to buildSyntheticApkWithPackage("com.ebo.driverassistance"),
+                // Имя APK без 'adasmaster', проверяем распознавание по AndroidManifest.xml внутри APK
+                "system/app/EboAdas/EboAdas.apk" to buildSyntheticApkWithPackage("com.ebo.adasmaster"),
+                "system/priv-app/GeneralCarService/GeneralCarService.apk" to buildSyntheticApkWithPackage("com.ebo.generalcarservice"),
+                // Посторонний AOSP APK (не должен попасть в dev_packages)
+                "system/priv-app/Settings/Settings.apk" to buildSyntheticApkWithPackage("com.android.settings"),
+                // Связанные XML-конфиги
+                "system/etc/permissions/privapp-permissions-ebo.xml" to """
+                    <permissions>
+                        <privapp-permissions package="com.ebo.driverassistance"><permission name="android.permission.INTERACT_ACROSS_USERS"/></privapp-permissions>
+                        <privapp-permissions package="com.ebo.adasmaster"><permission name="android.permission.WRITE_SECURE_SETTINGS"/></privapp-permissions>
+                        <privapp-permissions package="com.ebo.generalcarservice"><permission name="android.permission.CAR_CONTROL_AUDIO_VOLUME"/></privapp-permissions>
+                    </permissions>
+                """.trimIndent().toByteArray(StandardCharsets.UTF_8),
+                "system/etc/sysconfig/desaysv_whitelist.xml" to """
+                    <config>
+                        <allow-in-power-save package="com.desaysv.svadapter" />
+                        <allow-in-power-save package="com.desaysv.dsvengmode" />
+                    </config>
+                """.trimIndent().toByteArray(StandardCharsets.UTF_8),
+                // Стоковый шум (не должен попасть)
+                "system/etc/permissions/platform.xml" to "<permissions><feature name=\"android.software.webview\"/></permissions>".toByteArray(StandardCharsets.UTF_8)
+            )
+        )
+        val systemImgFile = File(unpackedPayloadsDir, "system.img").apply { writeBytes(systemImgBytes) }
+
+        // Образ vendor.img: com.ebo.mycar + sibling-конфиг + init.rc для com.android.car + values-ru шум
+        val vendorImgBytes = buildExt4ImageWithContents(
+            volumeName = "vendor",
+            files = linkedMapOf(
+                "vendor/app/MyCar/MyCar.apk" to buildSyntheticApkWithPackage("com.ebo.mycar"),
+                "vendor/app/MyCar/mycar_cfg.json" to """{"hvac":"dual","ui":"kanzi"}""".toByteArray(StandardCharsets.UTF_8),
+                "vendor/app/MyCar/res/values-ru/strings.xml" to "<resources><string name=\"app_name\">MyCar</string></resources>".toByteArray(StandardCharsets.UTF_8),
+                "vendor/etc/init/carservice.rc" to "service carservice /system/bin/carservice\n    # com.android.car\n".toByteArray(StandardCharsets.UTF_8)
+            )
+        )
+        val vendorImgFile = File(unpackedPayloadsDir, "vendor.img").apply { writeBytes(vendorImgBytes) }
+
+        val summary = TargetPackagesCollector.collectFromWorkspace(
+            workDir = workDir,
+            additionalExt4Images = listOf(systemImgFile, vendorImgFile)
+        )
+
+        assertEquals(7, summary.packageStatuses.size)
+        for (pkgId in TargetPackagesCollector.TARGET_PACKAGE_IDS) {
+            val st = summary.packageStatuses.firstOrNull { it.packageId == pkgId }
+            assertNotNull("Missing status for $pkgId", st)
+            assertTrue("Expected APK for $pkgId, got $st", st!!.foundApkCount >= 1)
+            assertTrue("Expected config for $pkgId, got $st", st.foundConfigCount >= 1)
+        }
+
+        val devDir = File(workDir, TargetPackagesCollector.DEV_PACKAGES_DIR_NAME)
+        assertTrue(devDir.exists())
+        // Пути сохранены внутри dev_packages/<imgName>/<originalPath>
+        assertTrue(File(devDir, "system.img/system/priv-app/CarService/CarService.apk").exists())
+        assertTrue(File(devDir, "system.img/system/app/EboAdas/EboAdas.apk").exists())
+        assertTrue(File(devDir, "system.img/system/etc/permissions/privapp-permissions-ebo.xml").exists())
+        assertTrue(File(devDir, "system.img/system/etc/sysconfig/desaysv_whitelist.xml").exists())
+        assertTrue(File(devDir, "vendor.img/vendor/app/MyCar/MyCar.apk").exists())
+        assertTrue(File(devDir, "vendor.img/vendor/app/MyCar/mycar_cfg.json").exists())
+        assertTrue(File(devDir, "vendor.img/vendor/etc/init/carservice.rc").exists())
+
+        // Посторонний AOSP APK и стоковый шум не скопированы
+        assertFalse(File(devDir, "system.img/system/priv-app/Settings/Settings.apk").exists())
+        assertFalse(File(devDir, "system.img/system/etc/permissions/platform.xml").exists())
+        assertFalse(File(devDir, "vendor.img/vendor/app/MyCar/res/values-ru/strings.xml").exists())
+
+        assertTrue(summary.skippedEncryptedOrUnextractedCount >= 1)
+
+        val indexTxt = File(summary.indexTxtFilePath).readText(StandardCharsets.UTF_8)
+        val indexJson = File(summary.indexJsonFilePath).readText(StandardCharsets.UTF_8)
+        for (pkgId in TargetPackagesCollector.TARGET_PACKAGE_IDS) {
+            assertTrue("INDEX.txt should mention $pkgId", indexTxt.contains(pkgId))
+            assertTrue("INDEX.json should mention $pkgId", indexJson.contains(pkgId))
+        }
+        assertTrue(indexTxt.contains("manifest=com.ebo.adasmaster"))
+        assertTrue(indexJson.contains("\"detectedApkPackageName\": \"com.ebo.adasmaster\""))
+        assertTrue(indexJson.contains("system.img/system/etc/permissions/privapp-permissions-ebo.xml"))
+
+        // Проверка экспорта папки в ZIP с сохранением путей
+        val zipOut = ByteArrayOutputStream()
+        val zippedCount = TargetPackagesCollector.exportDirectoryToZip(devDir, zipOut)
+        assertTrue(zippedCount >= 13) // 7 APK + 4 конфига + INDEX.txt + INDEX.json
+        val zipEntries = mutableSetOf<String>()
+        ZipInputStream(ByteArrayInputStream(zipOut.toByteArray())).use { zis ->
+            while (true) {
+                val e = zis.nextEntry ?: break
+                zipEntries.add(e.name)
+                zis.closeEntry()
+            }
+        }
+        assertTrue(zipEntries.contains("INDEX.txt"))
+        assertTrue(zipEntries.contains("INDEX.json"))
+        assertTrue(zipEntries.contains("system.img/system/app/EboAdas/EboAdas.apk"))
+        assertTrue(zipEntries.contains("vendor.img/vendor/app/MyCar/mycar_cfg.json"))
+    }
+
     // ==================== Test Helpers ====================
+
+    private fun buildSyntheticApkWithPackage(packageName: String): ByteArray {
+        return ByteArrayOutputStream().use { baos ->
+            ZipOutputStream(baos).use { zos ->
+                zos.putNextEntry(ZipEntry("AndroidManifest.xml"))
+                val xml = """<?xml version="1.0" encoding="utf-8"?><manifest package="$packageName" versionName="1.0"/>"""
+                zos.write(xml.toByteArray(StandardCharsets.UTF_8))
+                zos.closeEntry()
+            }
+            baos.toByteArray()
+        }
+    }
 
     private fun buildSingleEntryZipWithEncryptionFlag(
         entryName: String,

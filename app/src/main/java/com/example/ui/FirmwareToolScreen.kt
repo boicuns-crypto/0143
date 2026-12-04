@@ -441,6 +441,24 @@ fun FirmwareToolScreen(
         if (uri != null) viewModel.exportUsefulArtifactsIndexCopyToUri(uri, asJson = false)
     }
 
+    val saveDevPackagesZipLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/zip")
+    ) { uri ->
+        if (uri != null) viewModel.exportDevPackagesZipToUri(uri)
+    }
+
+    val saveDevPackagesIndexJsonLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) viewModel.exportDevPackagesIndexCopyToUri(uri, asJson = true)
+    }
+
+    val saveDevPackagesIndexTxtLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri ->
+        if (uri != null) viewModel.exportDevPackagesIndexCopyToUri(uri, asJson = false)
+    }
+
     val copyToClipboard: (String) -> Unit = { text ->
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboard.setPrimaryClip(ClipData.newPlainText("Firmware Bin Tool", text))
@@ -749,6 +767,7 @@ fun FirmwareToolScreen(
                                 onStartFullUnpack = viewModel::startFullUnpack,
                                 onStopFullUnpack = viewModel::stopFullUnpack,
                                 onCollectUsefulArtifacts = viewModel::collectUsefulArtifacts,
+                                onCollectDevPackages = viewModel::collectTargetDevPackages,
                                 onFilterQueryChange = viewModel::updateFirmwareMapFilterQuery,
                                 onToggleOnlyVagHmi = viewModel::toggleFirmwareMapOnlyVagHmi,
                                 onSelectTypeFilter = viewModel::selectFirmwareMapTypeFilter,
@@ -757,6 +776,9 @@ fun FirmwareToolScreen(
                                 onSaveUnpackSummaryCopyToUri = { saveFullUnpackJsonLauncher.launch("full_unpack_summary.json") },
                                 onSaveArtifactsIndexJsonToUri = { saveArtifactsIndexJsonLauncher.launch("INDEX.json") },
                                 onSaveArtifactsIndexTxtToUri = { saveArtifactsIndexTxtLauncher.launch("INDEX.txt") },
+                                onSaveDevPackagesZipToUri = { saveDevPackagesZipLauncher.launch("dev_packages.zip") },
+                                onSaveDevPackagesIndexJsonToUri = { saveDevPackagesIndexJsonLauncher.launch("dev_packages_INDEX.json") },
+                                onSaveDevPackagesIndexTxtToUri = { saveDevPackagesIndexTxtLauncher.launch("dev_packages_INDEX.txt") },
                                 onCopyText = copyToClipboard,
                                 onNavigateBack = { viewModel.selectTab(ToolTab.OVERVIEW) }
                             )

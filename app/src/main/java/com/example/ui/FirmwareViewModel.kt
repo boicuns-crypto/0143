@@ -55,6 +55,7 @@ import com.example.fwtool.PayloadRepackEngine
 import com.example.fwtool.PreBuildSummary
 import com.example.fwtool.RamdiskCpioEntry
 import com.example.fwtool.SafeDisableEngine
+import com.example.fwtool.TargetPackagesCollector
 import com.example.fwtool.UsefulArtifactsCollector
 import com.example.fwtool.WorkspaceRepackOutcome
 import com.example.fwtool.WrongZipPasswordException
@@ -279,6 +280,7 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
     private var firmwareMapJob: Job? = null
     private var fullUnpackJob: Job? = null
     private var collectArtifactsJob: Job? = null
+    private var collectDevPackagesJob: Job? = null
     private val arscCancelRequested = AtomicBoolean(false)
     private var pendingArscExportItems: List<ArscStringItem>? = null
     private val ext4PatchesByFile = LinkedHashMap<String, List<Ext4PatchRecord>>()
@@ -5718,6 +5720,8 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
             val unpackReport = FullFirmwareUnpacker.summaryFile(app).takeIf { it.exists() }
             val indexTxt = UsefulArtifactsCollector.indexTxtFile(app).takeIf { it.exists() }
             val indexJson = UsefulArtifactsCollector.indexJsonFile(app).takeIf { it.exists() }
+            val devPkgTxt = TargetPackagesCollector.indexTxtFile(app).takeIf { it.exists() }
+            val devPkgJson = TargetPackagesCollector.indexJsonFile(app).takeIf { it.exists() }
             _uiState.update { state ->
                 val cur = state.firmwareMap
                 val preferredOption = when {
@@ -5748,14 +5752,18 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                         savedReportFile = cur.savedReportFile ?: reportFile,
                         unpackReportFile = cur.unpackReportFile ?: unpackReport,
                         artifactsIndexTxtFile = cur.artifactsIndexTxtFile ?: indexTxt,
-                        artifactsIndexJsonFile = cur.artifactsIndexJsonFile ?: indexJson
+                        artifactsIndexJsonFile = cur.artifactsIndexJsonFile ?: indexJson,
+                        devPackagesIndexTxtFile = cur.devPackagesIndexTxtFile ?: devPkgTxt,
+                        devPackagesIndexJsonFile = cur.devPackagesIndexJsonFile ?: devPkgJson
                     )
                 } else {
                     cur.copy(
                         savedReportFile = cur.savedReportFile ?: reportFile,
                         unpackReportFile = cur.unpackReportFile ?: unpackReport,
                         artifactsIndexTxtFile = cur.artifactsIndexTxtFile ?: indexTxt,
-                        artifactsIndexJsonFile = cur.artifactsIndexJsonFile ?: indexJson
+                        artifactsIndexJsonFile = cur.artifactsIndexJsonFile ?: indexJson,
+                        devPackagesIndexTxtFile = cur.devPackagesIndexTxtFile ?: devPkgTxt,
+                        devPackagesIndexJsonFile = cur.devPackagesIndexJsonFile ?: devPkgJson
                     )
                 }
 
@@ -6283,6 +6291,149 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                 showMessage(if (asJson) "INDEX.json сохранён" else "INDEX.txt сохранён")
             }.onFailure { err ->
                 showMessage("Ошибка экспорта индекса: ${err.message}")
+            }
+        }
+    }
+
+    fun collectTargetDevPackages() {
+        val fm = _uiState.value.firmwareMap
+        if (fm.isScanning || fm.isUnpackingAll || fm.isCollectingArtifacts || fm.isCollectingDevPackages) return
+        val app = getApplication<Application>()
+        val extraImgs = _uiState.value.availableExt4Images.filter { it.exists() && it.isFile }
+
+        _uiState.update { state ->
+            state.copy(
+                firmwareMap = state.firmwareMap.copy(
+                    isCollectingDevPackages = true,
+                    devPackagesCollectProgress = 0.02f,
+                    devPackagesCollectStageLabel = "Поиск 7 целевых пакетов (APK + конфиги)…",
+                    devPackagesError = null
+                )
+            )
+        }
+
+        collectDevPackagesJob?.cancel()
+        collectDevPackagesJob = viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    TargetPackagesCollector.collectFromContext(
+                        context = app,
+                        additionalExt4Images = extraImgs
+                    ) { frac, stage ->
+                        _uiState.update { st ->
+                            st.copy(
+                                firmwareMap = st.firmwareMap.copy(
+                                    devPackagesCollectProgress = frac,
+                                    devPackagesCollectStageLabel = stage
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+
+            res.onSuccess { summary ->
+                val txtFile = File(summary.indexTxtFilePath).takeIf { it.exists() }
+                val jsonFile = File(summary.indexJsonFilePath).takeIf { it.exists() }
+                val foundPkgCount = summary.packageStatuses.count { it.totalCount > 0 }
+                val logSummary = buildString {
+                    appendLine("[OK] Сбор 7 пакетов разработки завершён: ${summary.totalCopiedCount} файлов (${summary.durationMs} мс)")
+                    appendLine("Пакетов найдено: $foundPkgCount/${summary.packageStatuses.size} | APK: ${summary.apksCount} | Конфиги: ${summary.configsCount}")
+                    summary.packageStatuses.forEach { st ->
+                        appendLine("  • ${st.packageId}: ${st.statusLabel}")
+                    }
+                    appendLine("Папка с путями: workspace/${TargetPackagesCollector.DEV_PACKAGES_DIR_NAME}/ (INDEX.txt, INDEX.json)")
+                }.trim()
+                _uiState.update { state ->
+                    state.copy(
+                        firmwareMap = state.firmwareMap.copy(
+                            isCollectingDevPackages = false,
+                            devPackagesCollectProgress = null,
+                            devPackagesCollectStageLabel = "",
+                            devPackagesSummary = summary,
+                            devPackagesIndexTxtFile = txtFile,
+                            devPackagesIndexJsonFile = jsonFile,
+                            devPackagesError = null
+                        ),
+                        logText = logSummary,
+                        snackbarMessage = "Собрано ${summary.totalCopiedCount} файлов ($foundPkgCount/7 пакетов) в dev_packages/"
+                    )
+                }
+            }.onFailure { err ->
+                if (err is kotlinx.coroutines.CancellationException) {
+                    _uiState.update { state ->
+                        state.copy(
+                            firmwareMap = state.firmwareMap.copy(
+                                isCollectingDevPackages = false,
+                                devPackagesCollectProgress = null,
+                                devPackagesCollectStageLabel = ""
+                            ),
+                            snackbarMessage = "Сбор пакетов разработки остановлен"
+                        )
+                    }
+                } else {
+                    val msg = "Ошибка сбора пакетов разработки: ${err.message}"
+                    _uiState.update { state ->
+                        state.copy(
+                            firmwareMap = state.firmwareMap.copy(
+                                isCollectingDevPackages = false,
+                                devPackagesCollectProgress = null,
+                                devPackagesCollectStageLabel = "",
+                                devPackagesError = msg
+                            ),
+                            snackbarMessage = msg
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun exportDevPackagesIndexCopyToUri(uri: Uri, asJson: Boolean) {
+        val fm = _uiState.value.firmwareMap
+        val app = getApplication<Application>()
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val text = if (asJson) {
+                        fm.devPackagesSummary?.let { TargetPackagesCollector.serializeIndexJson(it) }
+                            ?: fm.devPackagesIndexJsonFile?.takeIf { it.exists() }?.readText(StandardCharsets.UTF_8)
+                            ?: TargetPackagesCollector.indexJsonFile(app).takeIf { it.exists() }?.readText(StandardCharsets.UTF_8)
+                            ?: error("Файл INDEX.json ещё не создан")
+                    } else {
+                        fm.devPackagesSummary?.let { TargetPackagesCollector.serializeIndexTxt(it) }
+                            ?: fm.devPackagesIndexTxtFile?.takeIf { it.exists() }?.readText(StandardCharsets.UTF_8)
+                            ?: TargetPackagesCollector.indexTxtFile(app).takeIf { it.exists() }?.readText(StandardCharsets.UTF_8)
+                            ?: error("Файл INDEX.txt ещё не создан")
+                    }
+                    app.contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(text.toByteArray(StandardCharsets.UTF_8))
+                    } ?: error("Не удалось открыть файл для записи")
+                }
+            }
+            res.onSuccess {
+                showMessage(if (asJson) "dev_packages/INDEX.json сохранён" else "dev_packages/INDEX.txt сохранён")
+            }.onFailure { err ->
+                showMessage("Ошибка экспорта индекса пакетов: ${err.message}")
+            }
+        }
+    }
+
+    fun exportDevPackagesZipToUri(uri: Uri) {
+        val app = getApplication<Application>()
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val dir = TargetPackagesCollector.targetDir(app)
+                    app.contentResolver.openOutputStream(uri)?.use { out ->
+                        TargetPackagesCollector.exportDirectoryToZip(dir, out)
+                    } ?: error("Не удалось открыть архив для записи")
+                }
+            }
+            res.onSuccess { count ->
+                showMessage("Экспортировано в ZIP: $count файлов с сохранением путей")
+            }.onFailure { err ->
+                showMessage("Ошибка экспорта ZIP: ${err.message}")
             }
         }
     }

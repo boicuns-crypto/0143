@@ -100,6 +100,7 @@ fun FirmwareMapScreen(
     onStartFullUnpack: () -> Unit,
     onStopFullUnpack: () -> Unit,
     onCollectUsefulArtifacts: () -> Unit,
+    onCollectDevPackages: () -> Unit,
     onFilterQueryChange: (String) -> Unit,
     onToggleOnlyVagHmi: () -> Unit,
     onSelectTypeFilter: (FirmwareDetectedType?) -> Unit,
@@ -108,6 +109,9 @@ fun FirmwareMapScreen(
     onSaveUnpackSummaryCopyToUri: () -> Unit,
     onSaveArtifactsIndexJsonToUri: () -> Unit,
     onSaveArtifactsIndexTxtToUri: () -> Unit,
+    onSaveDevPackagesZipToUri: () -> Unit,
+    onSaveDevPackagesIndexJsonToUri: () -> Unit,
+    onSaveDevPackagesIndexTxtToUri: () -> Unit,
     onCopyText: (String) -> Unit,
     onNavigateBack: () -> Unit
 ) {
@@ -116,13 +120,15 @@ fun FirmwareMapScreen(
     var previewJsonText by remember { mutableStateOf<String?>(null) }
     var expandUnpackDetails by remember { mutableStateOf(true) }
     var expandArtifactsDetails by remember { mutableStateOf(true) }
+    var expandDevPackagesDetails by remember { mutableStateOf(true) }
     val expandedPartKeys = remember(state.mapResult?.generatedAtIso) {
         mutableStateMapOf<String, Boolean>()
     }
     val expandedNestedKeys = remember(state.mapResult?.generatedAtIso) {
         mutableStateMapOf<String, Boolean>()
     }
-    val isAnyBusy = state.isScanning || state.isUnpackingAll || state.isCollectingArtifacts
+    val isAnyBusy = state.isScanning || state.isUnpackingAll ||
+        state.isCollectingArtifacts || state.isCollectingDevPackages
 
     val map = state.mapResult
     val filteredParts = remember(map, state.filterQuery, state.onlyVagHmi, state.selectedTypeFilter) {
@@ -458,6 +464,88 @@ fun FirmwareMapScreen(
                     }
 
                     state.artifactsError?.let { err ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = err,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.padding(10.dp)
+                            )
+                        }
+                    }
+
+                    // Кнопка «Собрать 7 пакетов (APK + конфиги)» в dev_packages/
+                    OutlinedButton(
+                        onClick = onCollectDevPackages,
+                        enabled = !isAnyBusy,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("firmware_map_collect_dev_packages_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DirectionsCar,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = stringResource(R.string.firmware_collect_dev_packages_cta),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    AnimatedVisibility(visible = state.isCollectingDevPackages) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("firmware_map_dev_packages_progress_box"),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            val pct = state.devPackagesCollectProgress?.let { "${(it * 100).toInt()}%" } ?: "…"
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Сбор 7 пакетов: $pct",
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Text(
+                                    text = state.devPackagesCollectStageLabel.ifBlank { "Индексация образов…" },
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontSize = 10.5.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(start = 8.dp)
+                                )
+                            }
+                            val p = state.devPackagesCollectProgress
+                            if (p != null) {
+                                LinearProgressIndicator(
+                                    progress = { p.coerceIn(0f, 1f) },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            } else {
+                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                            }
+                        }
+                    }
+
+                    state.devPackagesError?.let { err ->
                         Surface(
                             color = MaterialTheme.colorScheme.errorContainer,
                             shape = RoundedCornerShape(8.dp),
@@ -993,9 +1081,186 @@ fun FirmwareMapScreen(
             }
         }
 
+        // 1.85 Результат «Сбор 7 целевых пакетов» → dev_packages/ + INDEX.txt / INDEX.json / ZIP
+        val devPackagesSummary = state.devPackagesSummary
+        val devPkgTxtFile = state.devPackagesIndexTxtFile
+        val devPkgJsonFile = state.devPackagesIndexJsonFile
+        if (devPackagesSummary != null ||
+            (devPkgTxtFile != null && devPkgTxtFile.exists()) ||
+            (devPkgJsonFile != null && devPkgJsonFile.exists())
+        ) {
+            item(key = "firmware_dev_packages_card") {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("firmware_map_dev_packages_card"),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)
+                    ),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f))
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { expandDevPackagesDetails = !expandDevPackagesDetails }
+                                .heightIn(min = 48.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.DirectionsCar,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Пакеты разработки → dev_packages/",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                                val subtitle = if (devPackagesSummary != null) {
+                                    val foundCount = devPackagesSummary.packageStatuses.count { it.totalCount > 0 }
+                                    "Найдено пакетов: $foundCount/${devPackagesSummary.packageStatuses.size} • APK: ${devPackagesSummary.apksCount}, конфиги: ${devPackagesSummary.configsCount} (всего ${devPackagesSummary.totalCopiedCount})"
+                                } else {
+                                    "Индекс готов: workspace/dev_packages/INDEX.txt"
+                                }
+                                Text(
+                                    text = subtitle,
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontSize = 10.5.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            if (devPackagesSummary != null) {
+                                Icon(
+                                    imageVector = if (expandDevPackagesDetails) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                    contentDescription = if (expandDevPackagesDetails) "Свернуть" else "Развернуть",
+                                    tint = MaterialTheme.colorScheme.secondary
+                                )
+                            }
+                        }
+
+                        AnimatedVisibility(visible = devPackagesSummary != null && expandDevPackagesDetails) {
+                            if (devPackagesSummary != null) {
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    devPackagesSummary.packageStatuses.forEach { st ->
+                                        val isFound = st.totalCount > 0
+                                        Text(
+                                            text = "${if (isFound) "✓" else "–"} ${st.packageId} — ${st.statusLabel}",
+                                            fontFamily = JetBrainsMonoFontFamily,
+                                            fontSize = 10.sp,
+                                            fontWeight = if (isFound) FontWeight.SemiBold else FontWeight.Normal,
+                                            color = if (isFound) {
+                                                MaterialTheme.colorScheme.onSecondaryContainer
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    if (devPackagesSummary.items.isNotEmpty()) {
+                                        HorizontalDivider(
+                                            modifier = Modifier.padding(vertical = 2.dp),
+                                            color = MaterialTheme.colorScheme.outlineVariant
+                                        )
+                                        devPackagesSummary.items.take(5).forEach { rec ->
+                                            Text(
+                                                text = "• [${rec.kind}] ${rec.copiedRelativePath}",
+                                                fontFamily = JetBrainsMonoFontFamily,
+                                                fontSize = 10.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            FilledTonalButton(
+                                onClick = onSaveDevPackagesZipToUri,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                modifier = Modifier
+                                    .weight(1.2f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("firmware_map_export_dev_packages_zip_button")
+                            ) {
+                                Icon(Icons.Rounded.FolderZip, null, Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("ZIP", fontSize = 11.5.sp, maxLines = 1)
+                            }
+                            val shareTarget = devPkgTxtFile?.takeIf { it.exists() }
+                                ?: devPkgJsonFile?.takeIf { it.exists() }
+                            if (shareTarget != null) {
+                                OutlinedButton(
+                                    onClick = { shareMapReport(context, shareTarget) },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("firmware_map_share_dev_packages_index_button")
+                                ) {
+                                    Icon(Icons.Rounded.Share, "Поделиться INDEX.txt", Modifier.size(16.dp))
+                                }
+                            }
+                            if (devPkgTxtFile != null && devPkgTxtFile.exists()) {
+                                OutlinedButton(
+                                    onClick = {
+                                        previewJsonTitle = "dev_packages/INDEX.txt"
+                                        previewJsonText = runCatching {
+                                            val raw = devPkgTxtFile.readText(Charsets.UTF_8)
+                                            if (raw.length > 80_000) raw.substring(0, 80_000) + "\n…" else raw
+                                        }.getOrElse { "Ошибка: ${it.message}" }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("firmware_map_preview_dev_packages_index_button")
+                                ) {
+                                    Icon(Icons.Rounded.Visibility, "Открыть INDEX.txt", Modifier.size(16.dp))
+                                }
+                                OutlinedButton(
+                                    onClick = onSaveDevPackagesIndexTxtToUri,
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("firmware_map_save_dev_packages_txt_button")
+                                ) {
+                                    Icon(Icons.Rounded.FileDownload, "Сохранить INDEX.txt", Modifier.size(16.dp))
+                                }
+                            }
+                            if (devPkgJsonFile != null && devPkgJsonFile.exists()) {
+                                OutlinedButton(
+                                    onClick = onSaveDevPackagesIndexJsonToUri,
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("firmware_map_save_dev_packages_json_button")
+                                ) {
+                                    Text("JSON", fontFamily = JetBrainsMonoFontFamily, fontSize = 11.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // 2. Пустое состояние до запуска
         if (map == null && !state.isScanning && unpackSummary == null && !state.isUnpackingAll &&
-            artifactsSummary == null && !state.isCollectingArtifacts
+            artifactsSummary == null && !state.isCollectingArtifacts &&
+            devPackagesSummary == null && !state.isCollectingDevPackages
         ) {
             item(key = "firmware_map_empty_state") {
                 Surface(

@@ -53,13 +53,15 @@ object UsefulArtifactsCollector {
 
     val REAL_AUTO_MARKERS: List<String> = listOf(
         "hvac", "clima", "climatronic", "defrost", "windshield", "rvc", "adas", "lane",
-        "2q0980653", "svadapter", "dsvengmode", "generalcarservice", "carplayapp", "carlifeapp",
+        "2q0980653", "svadapter", "dsvengmode", "generalcarservice", "driverassistance",
+        "adasmaster", "mycar", "android.car", "carplayapp", "carlifeapp",
         "carplay", "carlife", "desay", "vag", "jetta", "kanzi", "qnx", "autosar", "mcu", "avm",
         "ebd", "ebocar", "ebosetting", "vehicle"
     )
 
     private val STRICT_OEM_PERMISSION_AND_CONFIG_MARKERS: List<String> = listOf(
         "2q0980653", "svadapter", "dsvengmode", "generalcarservice",
+        "driverassistance", "adasmaster", "mycar", "android.car",
         "carplayapp", "carlifeapp", "carplay", "carlife",
         "desay", "vag", "jetta", "hvac", "clima", "climatronic",
         "defrost", "windshield", "adas", "kanzi", "qnx", "autosar", "ebo"
