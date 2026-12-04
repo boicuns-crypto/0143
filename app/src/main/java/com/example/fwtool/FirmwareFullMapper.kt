@@ -44,6 +44,8 @@ data class FirmwareMapNestedNode(
     val detectedType: FirmwareDetectedType = FirmwareDetectedType.UNKNOWN,
     val offsetHex: String? = null,
     val details: String = "",
+    val isEncrypted: Boolean = false,
+    val isUnextracted: Boolean = false,
     val vagHmiMarkers: List<String> = emptyList(),
     val children: List<FirmwareMapNestedNode> = emptyList()
 )
@@ -57,6 +59,8 @@ data class FirmwareMapPartNode(
     val desaId: Long? = null,
     val desaFlags: Long? = null,
     val isZipContainer: Boolean = false,
+    val isEncrypted: Boolean = false,
+    val isUnextracted: Boolean = false,
     val primaryType: FirmwareDetectedType = FirmwareDetectedType.UNKNOWN,
     val summary: String = "",
     val vagHmiMarkers: List<String> = emptyList(),
@@ -103,7 +107,14 @@ object FirmwareFullMapper {
 
     private val KNOWN_AUTO_COMPOUNDS = listOf(
         "carplay", "carlife", "carlink", "carinfo", "carservice", "carset",
-        "carsetting", "carmode", "carstatus", "aircond", "aircondition", "vwapp"
+        "carsetting", "carmode", "carstatus", "aircond", "aircondition", "vwapp",
+        "generalcarservice", "carplayapp", "carlifeapp", "svadapter", "dsvengmode",
+        "2q0980653", "climatronic", "clima", "defrost", "windshield"
+    )
+
+    private val EXTRA_VAG_MARKERS = listOf(
+        "defrost", "windshield", "rvc", "lane",
+        "2q0980653", "svadapter", "dsvengmode", "generalcarservice", "carplayapp", "carlifeapp"
     )
 
     // Таблица быстрого отсечения первых байт при 4 МБ потоковом сканировании
@@ -132,7 +143,7 @@ object FirmwareFullMapper {
         val found = LinkedHashSet<String>()
         val lower = text.lowercase(Locale.US)
 
-        for (term in VAG_HMI_MARKERS) {
+        for (term in VAG_HMI_MARKERS + EXTRA_VAG_MARKERS) {
             var searchFrom = 0
             while (searchFrom <= text.length - term.length) {
                 val idx = lower.indexOf(term, searchFrom)
@@ -155,12 +166,16 @@ object FirmwareFullMapper {
             }
         }
 
-        // Дополнительные слитные автомобильные названия (carplay, aircondition и т.д.)
+        // Дополнительные слитные автомобильные названия (carplay, aircondition, clima, svadapter и т.д.)
         for (compound in KNOWN_AUTO_COMPOUNDS) {
             if (lower.contains(compound)) {
-                if (compound.startsWith("car")) found.add("car")
-                if (compound.startsWith("air")) found.add("air")
-                if (compound.startsWith("vw")) found.add("vw")
+                when {
+                    compound == "clima" || compound == "climatronic" -> found.add("climate")
+                    compound.startsWith("car") -> found.add("car")
+                    compound.startsWith("air") -> found.add("air")
+                    compound.startsWith("vw") -> found.add("vw")
+                    else -> found.add(compound)
+                }
             }
         }
 
@@ -321,9 +336,15 @@ object FirmwareFullMapper {
                         }.toList()
 
                         val nestedPayloadCount = zipEntries.count { it.detectedType == FirmwareDetectedType.CRAU_PAYLOAD }
+                        val encryptedEntriesCount = zipEntries.count { it.isEncrypted }
+                        val cdReadFailed = zipEntries.isEmpty() && clampedSize > 22L
+                        val partEncrypted = encryptedEntriesCount > 0 || looksEncryptedName(seg.name)
+                        val partUnextracted = cdReadFailed || encryptedEntriesCount > 0
                         val summary = buildString {
                             append("ZIP-секция • файлов: ${zipEntries.size}")
                             if (nestedPayloadCount > 0) append(" • payload.bin: $nestedPayloadCount")
+                            if (encryptedEntriesCount > 0) append(" • ЗАШИФРОВАНО: $encryptedEntriesCount")
+                            if (cdReadFailed) append(" • НЕ РАСПАКОВАНО (повреждённый/закрытый ZIP)")
                         }
 
                         mappedParts.add(
@@ -336,6 +357,8 @@ object FirmwareFullMapper {
                                 desaId = seg.desaId,
                                 desaFlags = seg.desaFlags,
                                 isZipContainer = true,
+                                isEncrypted = partEncrypted,
+                                isUnextracted = partUnextracted,
                                 primaryType = FirmwareDetectedType.ZIP_APK,
                                 summary = summary,
                                 vagHmiMarkers = partMarkers,
@@ -377,6 +400,12 @@ object FirmwareFullMapper {
                         }
 
                         val primaryType = choosePrimaryRawType(rawHits)
+                        val entropy = if (primaryType == FirmwareDetectedType.UNKNOWN && rawHits.isEmpty() && clampedSize >= 256L) {
+                            estimateRafEntropy(raf, seg.offset, clampedSize)
+                        } else 0.0
+                        val partEncrypted = looksEncryptedName(seg.name) ||
+                            (primaryType == FirmwareDetectedType.UNKNOWN && rawHits.isEmpty() && entropy >= 7.85)
+                        val partUnextracted = partEncrypted || ext4ChildEntries.isEmpty()
                         val partMarkers = LinkedHashSet<String>().apply {
                             addAll(findVagHmiMarkers(seg.name))
                             rawHits.forEach { addAll(collectNodeMarkers(it)) }
@@ -392,6 +421,11 @@ object FirmwareFullMapper {
                             if (ext4ChildEntries.isNotEmpty()) {
                                 append(" • объектов EXT4: ${ext4ChildEntries.size}")
                             }
+                            if (partEncrypted) {
+                                append(" • ЗАШИФРОВАНО (не открывать как EXT4/Boot)")
+                            } else if (partUnextracted && primaryType != FirmwareDetectedType.EXT4) {
+                                append(" • НЕ РАСПАКОВАНО")
+                            }
                         }
 
                         mappedParts.add(
@@ -404,6 +438,8 @@ object FirmwareFullMapper {
                                 desaId = seg.desaId,
                                 desaFlags = seg.desaFlags,
                                 isZipContainer = false,
+                                isEncrypted = partEncrypted,
+                                isUnextracted = partUnextracted,
                                 primaryType = primaryType,
                                 summary = summary,
                                 vagHmiMarkers = partMarkers,
@@ -511,10 +547,16 @@ object FirmwareFullMapper {
                 )
 
             var detectedType = inferTypeFromFileName(ze.fileName)
-            var details = ze.roleHint
+            val nodeEncrypted = ze.isEncrypted || looksEncryptedName(ze.fileName)
+            var nodeUnextracted = nodeEncrypted
+            var details = if (nodeEncrypted) {
+                "[ЗАШИФРОВАНО • НЕ РАСПАКОВАНО] ${ze.roleHint}"
+            } else {
+                ze.roleHint
+            }
             var children = emptyList<FirmwareMapNestedNode>()
 
-            if (shouldSniffHeader) {
+            if (shouldSniffHeader && !nodeEncrypted) {
                 try {
                     ZipSectionReader.openEntryInputStreamFromRaf(raf, baseOffset, sectionSize, ze) { input ->
                         val probe = readUpToBytes(input, 2048)
@@ -530,6 +572,8 @@ object FirmwareFullMapper {
                                     children = payloadNodes
                                     if (payloadNodes.isNotEmpty()) {
                                         details = "Android OTA CrAU • разделов: ${payloadNodes.size}"
+                                    } else {
+                                        nodeUnextracted = true
                                     }
                                 }
                                 lower.endsWith(".tar.gz") || lower.endsWith(".tgz") ||
@@ -538,6 +582,8 @@ object FirmwareFullMapper {
                                     children = inspectGzipStreamWithoutDisk(probe, input, entryPath, depth = 1)
                                     if (children.isNotEmpty()) {
                                         details = "GZIP/TAR • вложено: ${children.size}"
+                                    } else {
+                                        nodeUnextracted = true
                                     }
                                 }
                                 lower.endsWith(".tar") || hasTarUstarMagic(probe) -> {
@@ -545,6 +591,8 @@ object FirmwareFullMapper {
                                     children = inspectTarStream(ConcatInputStream(probe, input), entryPath, depth = 1)
                                     if (children.isNotEmpty()) {
                                         details = "TAR • файлов: ${children.size}"
+                                    } else {
+                                        nodeUnextracted = true
                                     }
                                 }
                                 lower.endsWith(".zip") || (!lower.endsWith(".apk") && !lower.endsWith(".jar") &&
@@ -554,6 +602,8 @@ object FirmwareFullMapper {
                                     children = inspectNestedZipStream(ConcatInputStream(probe, input), entryPath, depth = 1)
                                     if (children.isNotEmpty()) {
                                         details = "Вложенный ZIP • файлов: ${children.size}"
+                                    } else {
+                                        nodeUnextracted = true
                                     }
                                 }
                             }
@@ -561,7 +611,11 @@ object FirmwareFullMapper {
                     }
                 } catch (e: Throwable) {
                     if (e is CancellationException) throw e
+                    nodeUnextracted = true
+                    details = "[НЕ РАСПАКОВАНО] $details"
                 }
+            } else if (!nodeEncrypted && ze.uncompressedSize > 0L && detectedType in UNEXTRACTED_CONTAINER_TYPES) {
+                nodeUnextracted = true
             }
 
             val markers = findVagHmiMarkers("${ze.fileName} $details")
@@ -574,6 +628,8 @@ object FirmwareFullMapper {
                     detectedType = detectedType,
                     offsetHex = formatHexOffset(baseOffset + ze.localHeaderOffset),
                     details = details,
+                    isEncrypted = nodeEncrypted,
+                    isUnextracted = nodeUnextracted,
                     vagHmiMarkers = markers,
                     children = children
                 )
@@ -1076,14 +1132,26 @@ object FirmwareFullMapper {
                 (buf[pos + 2].toInt() and 0xFF) == 0x7E &&
                 (buf[pos + 3].toInt() and 0xFF) == 0xEB)
         ) {
+            val isLe = b == 0xEB
+            val storedSize = if (pos + 0x30 <= validLen) {
+                val hdrSize = if (isLe) readU16LE(buf, pos + 4) else readU16BE(buf, pos + 4)
+                val startupSz = if (isLe) readU32LE(buf, pos + 0x20) else readU32BE(buf, pos + 0x20)
+                val ss = if (isLe) readU32LE(buf, pos + 0x24) else readU32BE(buf, pos + 0x24)
+                if (hdrSize in 64..4096 && ss >= 64L && (startupSz == 0L || startupSz <= ss)) ss else 0L
+            } else 0L
             val absStart = bufAbsOffset + pos.toLong()
+            val details = if (storedSize > 0L) {
+                "Сигнатура 0x00FF7EEB (QNX Image File System) • stored_size: $storedSize Б"
+            } else {
+                "Сигнатура 0x00FF7EEB (QNX Image File System)"
+            }
             return absStart to FirmwareMapNestedNode(
                 name = "QNX IFS Startup",
                 path = "$partName @ ${formatHexOffset(absStart)}",
-                sizeBytes = 0L,
+                sizeBytes = storedSize,
                 detectedType = FirmwareDetectedType.QNX_IFS,
                 offsetHex = formatHexOffset(absStart),
-                details = "Сигнатура 0x00FF7EEB (QNX Image File System)",
+                details = details,
                 vagHmiMarkers = listOf("qnx")
             )
         }
@@ -1096,11 +1164,19 @@ object FirmwareFullMapper {
                 (buf[pos + 2].toInt() and 0xFF) == 0x11 &&
                 (buf[pos + 3].toInt() and 0xFF) == 0x22)
         ) {
+            val isLe = b == 0x22
+            val qfsBytes = if (pos + 0x40 <= validLen) {
+                val blkSz = if (isLe) readU32LE(buf, pos + 0x30) else readU32BE(buf, pos + 0x30)
+                val nBlks = if (isLe) readU32LE(buf, pos + 0x38) else readU32BE(buf, pos + 0x38)
+                if (blkSz in setOf(512L, 1024L, 2048L, 4096L) && nBlks in 1L..(Long.MAX_VALUE / blkSz)) {
+                    blkSz * nBlks
+                } else 0L
+            } else 0L
             val absStart = bufAbsOffset + pos.toLong()
             return absStart to FirmwareMapNestedNode(
                 name = "QNX6 Superblock (QFS)",
                 path = "$partName @ ${formatHexOffset(absStart)}",
-                sizeBytes = 0L,
+                sizeBytes = qfsBytes,
                 detectedType = FirmwareDetectedType.QNX_IFS,
                 offsetHex = formatHexOffset(absStart),
                 details = "Сигнатура 0x68191122 (QNX6 Power-Safe FS)",
@@ -1262,13 +1338,23 @@ object FirmwareFullMapper {
             val fourth = buf[pos + 3].toInt() and 0xFF
             if (fourth in 0x00..0x0F || fourth == 'F'.code) {
                 val absStart = bufAbsOffset + pos.toLong()
+                val kzbSize = if (fourth == 'F'.code && pos + 16 <= validLen) {
+                    val hdrSz = readU32LE(buf, pos + 4)
+                    val totalSz = readU32LE(buf, pos + 8)
+                    if (hdrSz in 16L..4096L && totalSz >= hdrSz) totalSz else 0L
+                } else 0L
+                val kzbDetails = if (kzbSize > 0L) {
+                    "Заголовок Kanzi Studio (KZB) • контейнер: $kzbSize Б"
+                } else {
+                    "Заголовок Kanzi Studio (KZB)"
+                }
                 return absStart to FirmwareMapNestedNode(
                     name = "Kanzi Binary (.kzb)",
                     path = "$partName @ ${formatHexOffset(absStart)}",
-                    sizeBytes = 0L,
+                    sizeBytes = kzbSize,
                     detectedType = FirmwareDetectedType.KANZI_BINARY,
                     offsetHex = formatHexOffset(absStart),
-                    details = "Заголовок Kanzi Studio (KZB)",
+                    details = kzbDetails,
                     vagHmiMarkers = listOf("kanzi")
                 )
             }
@@ -1430,6 +1516,50 @@ object FirmwareFullMapper {
         } catch (_: Throwable) {
             false
         } finally {
+            runCatching { raf.seek(saved) }
+        }
+    }
+
+    private val UNEXTRACTED_CONTAINER_TYPES = setOf(
+        FirmwareDetectedType.ANDROID_SPARSE,
+        FirmwareDetectedType.SQUASHFS,
+        FirmwareDetectedType.UBIFS,
+        FirmwareDetectedType.QNX_IFS,
+        FirmwareDetectedType.KANZI_BINARY,
+        FirmwareDetectedType.LZ4
+    )
+
+    private fun looksEncryptedName(name: String): Boolean {
+        val low = name.lowercase(Locale.US)
+        return low.endsWith(".enc") || low.contains("encrypt") || low.contains("cipher")
+    }
+
+    private fun estimateRafEntropy(raf: RandomAccessFile, offset: Long, size: Long): Double {
+        if (offset < 0L || size <= 0L) return 0.0
+        val saved = raf.filePointer
+        return runCatching {
+            val sampleLen = minOf(size, 8192L).toInt()
+            val buf = ByteArray(sampleLen)
+            raf.seek(offset)
+            var got = 0
+            while (got < sampleLen) {
+                val r = raf.read(buf, got, sampleLen - got)
+                if (r <= 0) break
+                got += r
+            }
+            if (got <= 0) return@runCatching 0.0
+            val counts = IntArray(256)
+            for (i in 0 until got) counts[buf[i].toInt() and 0xFF]++
+            var h = 0.0
+            val n = got.toDouble()
+            for (c in counts) {
+                if (c > 0) {
+                    val p = c / n
+                    h -= p * (kotlin.math.ln(p) / kotlin.math.ln(2.0))
+                }
+            }
+            h
+        }.getOrDefault(0.0).also {
             runCatching { raf.seek(saved) }
         }
     }
@@ -1697,6 +1827,8 @@ object FirmwareFullMapper {
             part.desaId?.let { sb.append("      \"desaId\": ").append(it).append(",\n") }
             part.desaFlags?.let { sb.append("      \"desaFlags\": ").append(it).append(",\n") }
             sb.append("      \"isZipContainer\": ").append(part.isZipContainer).append(",\n")
+            sb.append("      \"isEncrypted\": ").append(part.isEncrypted).append(",\n")
+            sb.append("      \"isUnextracted\": ").append(part.isUnextracted).append(",\n")
             sb.append("      \"primaryType\": \"").append(escapeJson(part.primaryType.label)).append("\",\n")
             sb.append("      \"summary\": \"").append(escapeJson(part.summary)).append("\",\n")
             sb.append("      \"vagHmiMarkers\": ")
@@ -1737,6 +1869,8 @@ object FirmwareFullMapper {
                 sb.append(childIndent).append("  \"offsetHex\": \"").append(escapeJson(it)).append("\",\n")
             }
             sb.append(childIndent).append("  \"details\": \"").append(escapeJson(node.details)).append("\",\n")
+            if (node.isEncrypted) sb.append(childIndent).append("  \"isEncrypted\": true,\n")
+            if (node.isUnextracted) sb.append(childIndent).append("  \"isUnextracted\": true,\n")
             sb.append(childIndent).append("  \"vagHmiMarkers\": ")
             appendJsonStringArray(sb, node.vagHmiMarkers)
             sb.append(",\n")

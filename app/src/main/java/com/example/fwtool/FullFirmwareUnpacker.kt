@@ -20,7 +20,11 @@ data class FullUnpackPartReport(
     val outputDir: String,
     val unpackedFiles: List<String>,
     val unpackedFilesCount: Int,
-    val truncated: Boolean = false
+    val truncated: Boolean = false,
+    val encryptedFiles: List<String> = emptyList(),
+    val isEncryptedSection: Boolean = false,
+    val isUnextractedSection: Boolean = false,
+    val unextractedNote: String? = null
 )
 
 data class FullUnpackPayloadPartition(
@@ -29,7 +33,8 @@ data class FullUnpackPayloadPartition(
     val sizeBytes: Long,
     val fsType: String,
     val sha256Matched: Boolean? = null,
-    val errorNote: String? = null
+    val errorNote: String? = null,
+    val isEncryptedOrUnextracted: Boolean = false
 )
 
 data class FullUnpackExt4Highlights(
@@ -69,24 +74,27 @@ object FullFirmwareUnpacker {
     private const val STREAM_CHUNK_SIZE = 4 * 1024 * 1024
 
     val AUTOSAR_KEYWORDS: List<String> = listOf(
-        "can", "hvac", "air", "clim", "defrost", "heat",
-        "acc", "aeb", "front", "lane", "bsd", "park", "fatigue",
-        "vag", "vw", "jetta", "hmi", "car", "adas"
+        "can", "hvac", "air", "clim", "clima", "defrost", "heat", "windshield",
+        "acc", "aeb", "front", "lane", "bsd", "park", "fatigue", "rvc",
+        "vag", "vw", "jetta", "hmi", "car", "adas",
+        "2q0980653", "svadapter", "dsvengmode", "generalcarservice", "carplayapp", "carlifeapp"
     )
 
     private val SHORT_BOUNDARY_KEYWORDS = setOf(
-        "can", "air", "acc", "aeb", "bsd", "vag", "vw", "hmi", "car"
+        "can", "air", "acc", "aeb", "bsd", "rvc", "vag", "vw", "hmi", "car"
     )
 
     private val HIGH_PRIORITY_AUTOSAR_TERMS = setOf(
-        "hvac", "clim", "defrost", "heat", "acc", "aeb", "bsd", "lane",
-        "park", "fatigue", "vag", "vw", "jetta", "hmi", "adas", "can"
+        "hvac", "clim", "clima", "defrost", "heat", "windshield", "acc", "aeb", "bsd", "lane",
+        "park", "fatigue", "rvc", "vag", "vw", "jetta", "hmi", "adas", "can",
+        "2q0980653", "svadapter", "dsvengmode", "generalcarservice", "carplayapp", "carlifeapp"
     )
 
     private val KNOWN_AUTO_COMPOUNDS = listOf(
         "carplay", "carlife", "carlink", "carinfo", "carservice", "carset",
+        "generalcarservice", "carplayapp", "carlifeapp", "svadapter", "dsvengmode", "2q0980653",
         "carsetting", "carmode", "carstatus", "cartype", "canbus", "canfd",
-        "aircond", "aircondition", "vwapp", "ebocar", "ebonavi", "ebosetting",
+        "aircond", "aircondition", "climatronic", "vwapp", "ebocar", "ebonavi", "ebosetting",
         "desaysv", "libcar", "libcan", "libhvac", "libmcu", "librvc", "libavm",
         "libadas", "libhmi", "libvag", "libvw", "libair"
     )
@@ -99,12 +107,25 @@ object FullFirmwareUnpacker {
     private val CONFIG_EXTS = setOf("cfg", "ini", "json")
 
     val BIN_LIB_KEYWORDS: List<String> = listOf(
-        "car", "hvac", "air", "clim", "adas", "vag", "vw", "jetta",
-        "ebo", "desay", "kanzi", "hmi", "can", "mcu", "rvc", "avm"
+        "car", "hvac", "air", "clim", "clima", "defrost", "windshield",
+        "adas", "lane", "vag", "vw", "jetta", "ebo", "desay", "kanzi",
+        "hmi", "can", "mcu", "rvc", "avm",
+        "2q0980653", "svadapter", "dsvengmode", "generalcarservice", "carplayapp", "carlifeapp"
     )
 
     private val SHORT_BIN_LIB_KEYWORDS = setOf(
         "car", "air", "vag", "vw", "ebo", "hmi", "can", "mcu", "rvc", "avm"
+    )
+
+    private val STRICT_OEM_CONFIG_MARKERS = listOf(
+        "2q0980653", "svadapter", "dsvengmode", "generalcarservice",
+        "carplay", "carlife", "desay", "vag", "jetta", "hvac",
+        "clima", "defrost", "windshield", "adas", "kanzi", "qnx", "ebo"
+    )
+
+    private val NOISY_AUTOSAR_FRAGMENTS = listOf(
+        "can not", "cannot", "can't", "appops", "app_ops", "bitops", "chmod",
+        "accelerometer", "theme park", "national park", "car park", "park_avenue"
     )
 
     private val STOCK_ANDROID_CONFIG_PATH_MARKERS = listOf(
@@ -262,11 +283,15 @@ object FullFirmwareUnpacker {
                     }
                     val partDir = File(unpackedRoot, partFolderName).apply { mkdirs() }
                     val unpackedRelPaths = mutableListOf<String>()
+                    val encryptedRelPaths = mutableListOf<String>()
 
                     var payloadEntry: ZipSectionEntry? = null
                     val regularEntries = mutableListOf<ZipSectionEntry>()
                     for (entry in cdEntries) {
-                        if (entry.isEncrypted) continue
+                        if (entry.isEncrypted || FirmwareEngine.looksEncryptedByName(entry.fileName)) {
+                            encryptedRelPaths.add("$partFolderName/${entry.fileName.trimStart('/')}")
+                            continue
+                        }
                         if (entry.fileName.substringAfterLast('/').equals("payload.bin", ignoreCase = true) && payloadEntry == null) {
                             payloadEntry = entry
                         } else {
@@ -303,7 +328,9 @@ object FullFirmwareUnpacker {
                                 autosarRelPath = rel
                             }
                             if ((baseLower.endsWith(".img") || baseLower.endsWith(".bin")) &&
-                                runCatching { Ext4Engine.isExt4Image(targetOut) }.getOrDefault(false)
+                                !Ext4Engine.isSparseImage(targetOut) &&
+                                runCatching { Ext4Engine.isExt4Image(targetOut) }.getOrDefault(false) &&
+                                FirmwareEngine.classifyUnopenableAsExt4OrBootReason(targetOut) == null
                             ) {
                                 discoveredExt4Files[targetOut.absolutePath] = targetOut
                             }
@@ -365,6 +392,13 @@ object FullFirmwareUnpacker {
                     }
 
                     val cappedList = unpackedRelPaths.take(JSON_FILES_LIST_CAP)
+                    val zipFailedOrEmpty = cdEntries.isEmpty() && clampedSize > 22L
+                    val hasEnc = encryptedRelPaths.isNotEmpty() || FirmwareEngine.looksEncryptedByName(seg.name)
+                    val unextractedNote = when {
+                        hasEnc -> "Зашифрованных записей в ZIP: ${encryptedRelPaths.size} (пропущены, не распакованы)"
+                        zipFailedOrEmpty -> "ZIP-оглавление недоступно или зашифровано — файлы не распакованы"
+                        else -> null
+                    }
                     partReports.add(
                         FullUnpackPartReport(
                             index = seg.index,
@@ -373,7 +407,11 @@ object FullFirmwareUnpacker {
                             outputDir = partFolderName,
                             unpackedFiles = cappedList,
                             unpackedFilesCount = unpackedRelPaths.size,
-                            truncated = unpackedRelPaths.size > JSON_FILES_LIST_CAP
+                            truncated = unpackedRelPaths.size > JSON_FILES_LIST_CAP,
+                            encryptedFiles = encryptedRelPaths.take(JSON_FILES_LIST_CAP),
+                            isEncryptedSection = hasEnc,
+                            isUnextractedSection = hasEnc || zipFailedOrEmpty,
+                            unextractedNote = unextractedNote
                         )
                     )
                 } else if (isDirectCrAu) {
@@ -444,13 +482,24 @@ object FullFirmwareUnpacker {
                     }
 
                     val relPath = "$partFolderName/$safeName"
-                    if (runCatching { Ext4Engine.isExt4Image(destFile) }.getOrDefault(false)) {
+                    val unopenableReason = FirmwareEngine.classifyUnopenableAsExt4OrBootReason(destFile)
+                    val isPlainExt4 = unopenableReason == null &&
+                        !Ext4Engine.isSparseImage(destFile) &&
+                        runCatching { Ext4Engine.isExt4Image(destFile) }.getOrDefault(false)
+                    if (isPlainExt4) {
                         discoveredExt4Files[destFile.absolutePath] = destFile
                     }
                     if (autosarFile == null && safeName.lowercase(Locale.US).contains("autosar")) {
                         autosarFile = destFile
                         autosarRelPath = relPath
                     }
+                    val isRawEncrypted = FirmwareEngine.looksEncryptedByName(safeName) ||
+                        runCatching {
+                            RandomAccessFile(destFile, "r").use { destRaf ->
+                                FirmwareEngine.detectSectionEncrypted(destRaf, 0L, destFile.length(), safeName, false)
+                            }
+                        }.getOrDefault(false)
+                    val isRawUnextracted = unopenableReason != null
 
                     partReports.add(
                         FullUnpackPartReport(
@@ -460,7 +509,10 @@ object FullFirmwareUnpacker {
                             outputDir = partFolderName,
                             unpackedFiles = listOf(relPath),
                             unpackedFilesCount = 1,
-                            truncated = false
+                            truncated = false,
+                            isEncryptedSection = isRawEncrypted,
+                            isUnextractedSection = isRawUnextracted,
+                            unextractedNote = unopenableReason
                         )
                     )
                 }
@@ -574,6 +626,8 @@ object FullFirmwareUnpacker {
             } else {
                 "Unknown"
             }
+            val isPartitionUnextractedOrEncrypted = errNote != null || fsType == "Unknown" ||
+                (fsType != "EXT4" && fsType != "Android Boot" && fsType != "DTB")
 
             results.add(
                 Triple(
@@ -585,7 +639,8 @@ object FullFirmwareUnpacker {
                         sizeBytes = actualSize,
                         fsType = fsType,
                         sha256Matched = shaMatched,
-                        errorNote = errNote
+                        errorNote = errNote,
+                        isEncryptedOrUnextracted = isPartitionUnextractedOrEncrypted
                     )
                 )
             )
@@ -596,7 +651,7 @@ object FullFirmwareUnpacker {
 
     fun detectImageFsType(imgFile: File): String {
         if (!imgFile.exists() || imgFile.length() < 4L) return "Unknown"
-        if (runCatching { Ext4Engine.isExt4Image(imgFile) }.getOrDefault(false)) {
+        if (!Ext4Engine.isSparseImage(imgFile) && runCatching { Ext4Engine.isExt4Image(imgFile) }.getOrDefault(false)) {
             return "EXT4"
         }
         if (isAndroidBootOrVendorBoot(imgFile)) {
@@ -740,6 +795,8 @@ object FullFirmwareUnpacker {
 
     internal fun scoreAutosarString(text: String): Int {
         if (text.length !in 5..80) return 0
+        val low = text.lowercase(Locale.US)
+        if (NOISY_AUTOSAR_FRAGMENTS.any { low.contains(it) }) return 0
         val matched = findKeywordMatches(
             text = text,
             keywords = AUTOSAR_KEYWORDS,
@@ -748,6 +805,12 @@ object FullFirmwareUnpacker {
             allowEboPrefix = false
         )
         if (matched.isEmpty()) return 0
+        val onlyNoisyShort = matched.all { it in setOf("can", "acc", "park") }
+        if (onlyNoisyShort) {
+            // Пропускаем разговорные строки в нижнем регистре с одиночным "can"/"acc"/"park"
+            if (text.count { it == ' ' } >= 2 && text.indexOf('_') < 0) return 0
+            if (matched == listOf("can") && !text.contains("CAN") && text.indexOf('_') < 0) return 0
+        }
         var score = matched.size * 10
         for (kw in matched) {
             if (kw in HIGH_PRIORITY_AUTOSAR_TERMS) score += 5
@@ -848,6 +911,22 @@ object FullFirmwareUnpacker {
     }
 
     internal fun isStandardAndroidConfig(lowerPath: String, lowerFileName: String, originalPath: String): Boolean {
+        // Системные permission/vintf/selinux дескрипторы Android отфильтровываются первыми,
+        // если в них нет явных OEM/VAG/Desay маркеров (svadapter, generalcarservice, 2q0980653 и др.)
+        val isPermissionOrFrameworkDescriptor = lowerPath.contains("/permissions/") ||
+            lowerPath.contains("/sysconfig/") ||
+            lowerPath.contains("/vintf/") ||
+            lowerPath.contains("/selinux/") ||
+            lowerFileName.startsWith("privapp-permissions") ||
+            lowerFileName.startsWith("android.hardware.") ||
+            lowerFileName.startsWith("android.software.") ||
+            lowerFileName.startsWith("android.frameworks.") ||
+            lowerFileName.startsWith("com.android.") ||
+            lowerFileName == "platform.xml"
+        if (isPermissionOrFrameworkDescriptor) {
+            return STRICT_OEM_CONFIG_MARKERS.none { lowerPath.contains(it) }
+        }
+
         // Если путь содержит явные маркеры авто/VAG/HMI/Kanzi/Desay — не отбрасываем
         val autoHits = findKeywordMatches(
             text = originalPath,
@@ -860,10 +939,6 @@ object FullFirmwareUnpacker {
 
         if (lowerFileName in STOCK_ANDROID_CONFIG_FILE_NAMES) return true
         if (STOCK_ANDROID_CONFIG_PATH_MARKERS.any { lowerPath.contains(it) }) return true
-        if (lowerFileName.startsWith("android.hardware.") ||
-            lowerFileName.startsWith("android.frameworks.") ||
-            lowerFileName.startsWith("com.android.")
-        ) return true
         return false
     }
 
@@ -958,6 +1033,16 @@ object FullFirmwareUnpacker {
             sb.append("      \"outputDir\": \"").append(escapeJson(p.outputDir)).append("\",\n")
             sb.append("      \"unpackedFilesCount\": ").append(p.unpackedFilesCount).append(",\n")
             if (p.truncated) sb.append("      \"truncated\": true,\n")
+            if (p.isEncryptedSection) sb.append("      \"isEncryptedSection\": true,\n")
+            if (p.isUnextractedSection) sb.append("      \"isUnextractedSection\": true,\n")
+            p.unextractedNote?.let { note ->
+                sb.append("      \"unextractedNote\": \"").append(escapeJson(note)).append("\",\n")
+            }
+            if (p.encryptedFiles.isNotEmpty()) {
+                sb.append("      \"encryptedFiles\": ")
+                appendJsonStringArray(sb, p.encryptedFiles, "      ")
+                sb.append(",\n")
+            }
             sb.append("      \"unpackedFiles\": ")
             appendJsonStringArray(sb, p.unpackedFiles, "      ")
             sb.append('\n')
@@ -973,6 +1058,9 @@ object FullFirmwareUnpacker {
             sb.append("      \"imgFileName\": \"").append(escapeJson(pp.imgFileName)).append("\",\n")
             sb.append("      \"sizeBytes\": ").append(pp.sizeBytes).append(",\n")
             sb.append("      \"fsType\": \"").append(escapeJson(pp.fsType)).append("\"")
+            if (pp.isEncryptedOrUnextracted) {
+                sb.append(",\n      \"isEncryptedOrUnextracted\": true")
+            }
             pp.sha256Matched?.let {
                 sb.append(",\n      \"sha256Matched\": ").append(it)
             }

@@ -66,7 +66,17 @@ object McuCanFinderEngine {
         "serial_car",
         "serialport",
         "tty",
-        "carcontrol"
+        "carcontrol",
+        "2q0980653",
+        "svadapter",
+        "dsvengmode",
+        "generalcarservice",
+        "carplayapp",
+        "carlifeapp",
+        "clima",
+        "defrost",
+        "windshield",
+        "adas"
     )
 
     private val PATH_TOKEN_KEYWORDS = setOf(
@@ -74,7 +84,15 @@ object McuCanFinderEngine {
         "mcu",
         "vhal",
         "hvac",
-        "car"
+        "car",
+        "rvc",
+        "lane"
+    )
+
+    private val STRICT_OEM_PERMISSION_MARKERS = listOf(
+        "2q0980653", "svadapter", "dsvengmode", "generalcarservice",
+        "carplayapp", "carlifeapp", "desay", "vag", "jetta", "hvac",
+        "clima", "defrost", "windshield", "adas"
     )
 
     private val TEXT_CONFIG_EXTS = setOf(
@@ -109,7 +127,13 @@ object McuCanFinderEngine {
         "mcu_update",
         "mcu_version",
         "aircondition",
-        "AirCondition"
+        "AirCondition",
+        "2Q0980653",
+        "SvAdapter",
+        "DsvEngMode",
+        "GeneralCarService",
+        "CarPlayApp",
+        "CarLifeApp"
     )
 
     private val NATIVE_MARKER_BYTES: List<Pair<String, ByteArray>> = NATIVE_MARKERS.map { m ->
@@ -633,33 +657,55 @@ object McuCanFinderEngine {
     private fun isCandidateSystemFile(entry: Ext4Entry): Boolean {
         val low = entry.fullPath.lowercase(Locale.US)
         val ext = entry.name.substringAfterLast('.', "").lowercase(Locale.US)
-        if (low.contains("/etc/init/") || low.endsWith(".rc") || low.contains("/vintf/")) {
+        val isStockDescriptor = low.contains("/etc/permissions/") ||
+            low.contains("/etc/sysconfig/") ||
+            low.contains("/etc/vintf/") ||
+            entry.name.startsWith("privapp-permissions", ignoreCase = true) ||
+            entry.name.startsWith("android.hardware.", ignoreCase = true) ||
+            entry.name.startsWith("android.software.", ignoreCase = true)
+        if (isStockDescriptor) {
+            return STRICT_OEM_PERMISSION_MARKERS.any { low.contains(it) } &&
+                entry.size in 1L..MAX_TEXT_READ_BYTES.toLong()
+        }
+        if (low.contains("/etc/init/") || low.endsWith(".rc")) {
             return entry.size in 1L..MAX_TEXT_READ_BYTES.toLong()
         }
         if (matchesMcuCanPath(low)) return true
         if (ext in TEXT_CONFIG_EXTS && (low.contains("/etc/") || low.contains("/vendor/"))) {
             return low.contains("car") || low.contains("auto") || low.contains("serial") ||
-                low.contains("tty") || low.contains("device") || low.contains("board")
+                low.contains("tty") || low.contains("device") || low.contains("board") ||
+                STRICT_OEM_PERMISSION_MARKERS.any { low.contains(it) }
         }
         return false
     }
 
-    private fun matchesMcuCanPath(pathOrPkg: String): Boolean {
+    internal fun matchesMcuCanPath(pathOrPkg: String): Boolean {
         val low = pathOrPkg.lowercase(Locale.US)
         if (PATH_KEYWORDS.any { low.contains(it) }) return true
         val tokens = low.split('/', '.', '_', '-', ' ', ':').filter { it.isNotEmpty() }
         return tokens.any { it in PATH_TOKEN_KEYWORDS }
     }
 
-    private fun lineContainsMcuCanSignal(line: String): Boolean {
+    internal fun lineContainsMcuCanSignal(line: String): Boolean {
         val low = line.lowercase(Locale.US)
         return low.contains("mcu") ||
             low.contains("canbus") ||
             low.contains("can_bus") ||
+            low.contains("can_id") ||
             low.contains("vehicle") ||
             low.contains("vhal") ||
             low.contains("hvac") ||
-            low.contains("climate") ||
+            low.contains("clima") ||
+            low.contains("defrost") ||
+            low.contains("windshield") ||
+            low.contains("rvc") ||
+            low.contains("adas") ||
+            low.contains("2q0980653") ||
+            low.contains("svadapter") ||
+            low.contains("dsvengmode") ||
+            low.contains("generalcarservice") ||
+            low.contains("carplayapp") ||
+            low.contains("carlifeapp") ||
             low.contains("/dev/tty") ||
             low.contains("/dev/can") ||
             low.contains("generalcar") ||

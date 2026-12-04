@@ -22,6 +22,7 @@ import com.example.fwtool.ManifestPart
 import com.example.fwtool.McuCanScanSummary
 import com.example.fwtool.PayloadProps
 import com.example.fwtool.RamdiskCpioEntry
+import com.example.fwtool.UsefulArtifactsCollectionSummary
 import com.example.fwtool.ZipSectionEntry
 import java.io.File
 
@@ -215,7 +216,14 @@ data class FirmwareMapState(
     val unpackStageLabel: String = "",
     val unpackSummary: FullUnpackSummary? = null,
     val unpackReportFile: File? = null,
-    val unpackError: String? = null
+    val unpackError: String? = null,
+    val isCollectingArtifacts: Boolean = false,
+    val artifactsCollectProgress: Float? = null,
+    val artifactsCollectStageLabel: String = "",
+    val artifactsCollectionSummary: UsefulArtifactsCollectionSummary? = null,
+    val artifactsIndexTxtFile: File? = null,
+    val artifactsIndexJsonFile: File? = null,
+    val artifactsError: String? = null
 )
 
 data class ArscTranslatorState(

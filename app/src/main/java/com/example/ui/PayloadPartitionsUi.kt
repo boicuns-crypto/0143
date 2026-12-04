@@ -464,13 +464,39 @@ private fun PayloadPartitionCard(
                     }
                 }
 
-                Text(
-                    text = formatSizeMb(partition.sizeBytes),
-                    fontFamily = JetBrainsMonoFontFamily,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.primary
-                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val isNonExt4OrBoot = partition.category == PartCategory.DATA_UNKNOWN ||
+                        partition.category == PartCategory.DRIVERS ||
+                        (partition.category == PartCategory.BOOTLOADER &&
+                            !partition.name.equals("boot", ignoreCase = true) &&
+                            !partition.name.equals("recovery", ignoreCase = true))
+                    if (isNonExt4OrBoot) {
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            modifier = Modifier.testTag("payload_unextracted_badge_$index")
+                        ) {
+                            Text(
+                                text = "НЕ EXT4/BOOT",
+                                fontFamily = JetBrainsMonoFontFamily,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
+                    Text(
+                        text = formatSizeMb(partition.sizeBytes),
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {

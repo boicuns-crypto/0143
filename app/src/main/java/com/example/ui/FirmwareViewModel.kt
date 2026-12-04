@@ -55,6 +55,7 @@ import com.example.fwtool.PayloadRepackEngine
 import com.example.fwtool.PreBuildSummary
 import com.example.fwtool.RamdiskCpioEntry
 import com.example.fwtool.SafeDisableEngine
+import com.example.fwtool.UsefulArtifactsCollector
 import com.example.fwtool.WorkspaceRepackOutcome
 import com.example.fwtool.WrongZipPasswordException
 import com.example.fwtool.ZipArchiveHelper
@@ -277,6 +278,7 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
     private var binarySearchJob: Job? = null
     private var firmwareMapJob: Job? = null
     private var fullUnpackJob: Job? = null
+    private var collectArtifactsJob: Job? = null
     private val arscCancelRequested = AtomicBoolean(false)
     private var pendingArscExportItems: List<ArscStringItem>? = null
     private val ext4PatchesByFile = LinkedHashMap<String, List<Ext4PatchRecord>>()
@@ -1123,6 +1125,19 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun openZipSectionContents(part: ManifestPart) {
+        if (!part.isZipSection && part.isEncrypted) {
+            _uiState.update {
+                it.copy(
+                    zipSectionViewer = ZipSectionViewerState(
+                        part = part,
+                        stack = emptyList(),
+                        isLoading = false,
+                        error = "Секция ${part.name} помечена как зашифрованная и не является открытым ZIP-архивом."
+                    )
+                )
+            }
+            return
+        }
         _uiState.update {
             it.copy(
                 zipSectionViewer = ZipSectionViewerState(
@@ -1137,9 +1152,15 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                 runCatching { FirmwareEngine.inspectZipSection(getApplication(), part) }
             }
             result.onSuccess { entries ->
+                val encCount = entries.count { it.isEncrypted }
+                val sub = if (encCount > 0) {
+                    "${part.name} • ЗАШИФРОВАНО: $encCount"
+                } else {
+                    part.name
+                }
                 val rootLevel = ArchiveLevel(
                     title = part.friendlyTitle.ifBlank { part.name },
-                    subtitle = part.name,
+                    subtitle = sub,
                     sourceFile = null,
                     baseOffset = part.offset,
                     sectionSize = part.size,
@@ -1152,7 +1173,12 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                             part = part,
                             stack = listOf(rootLevel),
                             isLoading = false
-                        )
+                        ),
+                        logText = if (encCount > 0) {
+                            "[ВНИМАНИЕ] В ${part.name} найдены зашифрованные записи ($encCount шт.) — прямое извлечение и открытие заблокировано."
+                        } else {
+                            it.logText
+                        }
                     )
                 }
             }.onFailure { err ->
@@ -3669,8 +3695,12 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
             val result = withContext(Dispatchers.IO) {
                 runCatching {
                     val persistedPatches = inMemoryPatches ?: loadPatchRecordsForImg(imgFile)
+                    val unopenableReason = FirmwareEngine.classifyUnopenableAsExt4OrBootReason(imgFile)
+                    if (unopenableReason != null) {
+                        error(unopenableReason)
+                    }
                     when {
-                        Ext4Engine.isExt4Image(imgFile) -> {
+                        !Ext4Engine.isSparseImage(imgFile) && Ext4Engine.isExt4Image(imgFile) -> {
                             val sb = Ext4Engine.parseSuperblock(imgFile)
                             val rootEntries = Ext4Engine.listDirectory(imgFile, sb, "/")
                             val quickPaths = Ext4Engine.findExistingQuickPaths(imgFile, sb)
@@ -3680,14 +3710,8 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                             val bootHeader = BootImgEngine.parseHeader(imgFile)
                             Triple(null, (emptyList<Ext4Entry>() to emptyList<String>()) to persistedPatches, bootHeader)
                         }
-                        Ext4Engine.isSparseImage(imgFile) -> {
-                            error(
-                                "Файл является Android Sparse Image (0xED26FF3A). " +
-                                    "Для просмотра EXT4 конвертируйте его через simg2img или откройте raw EXT4/.img из CrAU payload.bin."
-                            )
-                        }
                         else -> {
-                            error("Неизвестный формат .img: не найдены сигнатуры EXT4 (0xEF53) или Android Boot (ANDROID!)")
+                            error("Неизвестный формат ${imgFile.name}: сигнатуры EXT4 (0xEF53) и Android Boot (ANDROID!) не обнаружены.")
                         }
                     }
                 }
@@ -4891,12 +4915,19 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                 val list = mutableListOf<File>()
                 val imgDir = workspaceImgDir(app)
                 imgDir.listFiles()
-                    ?.filter { it.isFile && it.length() > 4096L && Ext4Engine.isExt4Image(it) }
+                    ?.filter {
+                        it.isFile && it.length() > 4096L &&
+                            FirmwareEngine.classifyUnopenableAsExt4OrBootReason(it) == null &&
+                            Ext4Engine.isExt4Image(it)
+                    }
                     ?.sortedByDescending { it.lastModified() }
                     ?.let { list.addAll(it) }
 
                 val orig = FirmwareEngine.originalBinaryFile(app)
-                if (orig.exists() && orig.length() > 4096L && Ext4Engine.isExt4Image(orig)) {
+                if (orig.exists() && orig.length() > 4096L &&
+                    FirmwareEngine.classifyUnopenableAsExt4OrBootReason(orig) == null &&
+                    Ext4Engine.isExt4Image(orig)
+                ) {
                     if (list.none { it.absolutePath == orig.absolutePath }) {
                         list.add(orig)
                     }
@@ -4950,6 +4981,7 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             val sbResult = withContext(Dispatchers.IO) {
                 runCatching {
+                    FirmwareEngine.classifyUnopenableAsExt4OrBootReason(file)?.let { error(it) }
                     if (!Ext4Engine.isExt4Image(file)) {
                         error("Файл ${file.name} не является EXT4-образом (system.img / vendor.img).")
                     }
@@ -5036,9 +5068,7 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                         }
                     } ?: error("Не удалось открыть выбранный файл")
 
-                    if (Ext4Engine.isSparseImage(destFile)) {
-                        error("Образ $displayName в формате Android Sparse. Сначала распакуйте raw EXT4 образ.")
-                    }
+                    FirmwareEngine.classifyUnopenableAsExt4OrBootReason(destFile)?.let { error(it) }
                     if (!Ext4Engine.isExt4Image(destFile)) {
                         error("Файл $displayName не является EXT4-образом (system.img / vendor.img).")
                     }
@@ -5686,6 +5716,8 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
 
             val reportFile = FirmwareFullMapper.reportFile(app).takeIf { it.exists() }
             val unpackReport = FullFirmwareUnpacker.summaryFile(app).takeIf { it.exists() }
+            val indexTxt = UsefulArtifactsCollector.indexTxtFile(app).takeIf { it.exists() }
+            val indexJson = UsefulArtifactsCollector.indexJsonFile(app).takeIf { it.exists() }
             _uiState.update { state ->
                 val cur = state.firmwareMap
                 val preferredOption = when {
@@ -5714,12 +5746,16 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                         selectedTargetFile = preferredOption.file,
                         selectedIsCurrentBin = preferredOption.isCurrentBin,
                         savedReportFile = cur.savedReportFile ?: reportFile,
-                        unpackReportFile = cur.unpackReportFile ?: unpackReport
+                        unpackReportFile = cur.unpackReportFile ?: unpackReport,
+                        artifactsIndexTxtFile = cur.artifactsIndexTxtFile ?: indexTxt,
+                        artifactsIndexJsonFile = cur.artifactsIndexJsonFile ?: indexJson
                     )
                 } else {
                     cur.copy(
                         savedReportFile = cur.savedReportFile ?: reportFile,
-                        unpackReportFile = cur.unpackReportFile ?: unpackReport
+                        unpackReportFile = cur.unpackReportFile ?: unpackReport,
+                        artifactsIndexTxtFile = cur.artifactsIndexTxtFile ?: indexTxt,
+                        artifactsIndexJsonFile = cur.artifactsIndexJsonFile ?: indexJson
                     )
                 }
 
@@ -6126,6 +6162,127 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                 showMessage("Отчёт full_unpack_summary.json сохранён")
             }.onFailure { err ->
                 showMessage("Ошибка сохранения full_unpack_summary.json: ${err.message}")
+            }
+        }
+    }
+
+    fun collectUsefulArtifacts() {
+        val fm = _uiState.value.firmwareMap
+        if (fm.isScanning || fm.isUnpackingAll || fm.isCollectingArtifacts) return
+        val app = getApplication<Application>()
+        val extraImgs = _uiState.value.availableExt4Images.filter { it.exists() && it.isFile }
+
+        _uiState.update { state ->
+            state.copy(
+                firmwareMap = state.firmwareMap.copy(
+                    isCollectingArtifacts = true,
+                    artifactsCollectProgress = 0.02f,
+                    artifactsCollectStageLabel = "Подготовка отбора полезных артефактов…",
+                    artifactsError = null
+                )
+            )
+        }
+
+        collectArtifactsJob?.cancel()
+        collectArtifactsJob = viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    UsefulArtifactsCollector.collectFromContext(
+                        context = app,
+                        additionalExt4Images = extraImgs
+                    ) { frac, stage ->
+                        _uiState.update { st ->
+                            st.copy(
+                                firmwareMap = st.firmwareMap.copy(
+                                    artifactsCollectProgress = frac,
+                                    artifactsCollectStageLabel = stage
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+
+            res.onSuccess { summary ->
+                val txtFile = File(summary.indexTxtFilePath).takeIf { it.exists() }
+                val jsonFile = File(summary.indexJsonFilePath).takeIf { it.exists() }
+                val logSummary = buildString {
+                    appendLine("[OK] Собраны полезные артефакты: ${summary.totalCopiedCount} файлов (${summary.durationMs} мс)")
+                    appendLine("APK: ${summary.apksCount} | XML/конфиги: ${summary.xmlConfigsCount} | OEM права: ${summary.permissionsCount} | Отчёты: ${summary.reportsCount} | Прочее: ${summary.miscFirmwareCount}")
+                    appendLine("Отфильтровано стокового шума: ${summary.skippedStockNoiseCount}, пропущено зашифрованных/нераспакованных: ${summary.skippedEncryptedOrUnextractedCount}")
+                    appendLine("Папка: workspace/${UsefulArtifactsCollector.USEFUL_ARTIFACTS_DIR_NAME}/ (INDEX.txt, INDEX.json)")
+                }.trim()
+                _uiState.update { state ->
+                    state.copy(
+                        firmwareMap = state.firmwareMap.copy(
+                            isCollectingArtifacts = false,
+                            artifactsCollectProgress = null,
+                            artifactsCollectStageLabel = "",
+                            artifactsCollectionSummary = summary,
+                            artifactsIndexTxtFile = txtFile,
+                            artifactsIndexJsonFile = jsonFile,
+                            artifactsError = null
+                        ),
+                        logText = logSummary,
+                        snackbarMessage = "Собрано ${summary.totalCopiedCount} файлов в useful_artifacts/"
+                    )
+                }
+            }.onFailure { err ->
+                if (err is kotlinx.coroutines.CancellationException) {
+                    _uiState.update { state ->
+                        state.copy(
+                            firmwareMap = state.firmwareMap.copy(
+                                isCollectingArtifacts = false,
+                                artifactsCollectProgress = null,
+                                artifactsCollectStageLabel = ""
+                            ),
+                            snackbarMessage = "Сбор полезных файлов остановлен"
+                        )
+                    }
+                } else {
+                    val msg = "Ошибка сбора артефактов: ${err.message}"
+                    _uiState.update { state ->
+                        state.copy(
+                            firmwareMap = state.firmwareMap.copy(
+                                isCollectingArtifacts = false,
+                                artifactsCollectProgress = null,
+                                artifactsCollectStageLabel = "",
+                                artifactsError = msg
+                            ),
+                            snackbarMessage = msg
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun exportUsefulArtifactsIndexCopyToUri(uri: Uri, asJson: Boolean) {
+        val fm = _uiState.value.firmwareMap
+        val app = getApplication<Application>()
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val text = if (asJson) {
+                        fm.artifactsCollectionSummary?.let { UsefulArtifactsCollector.serializeIndexJson(it) }
+                            ?: fm.artifactsIndexJsonFile?.takeIf { it.exists() }?.readText(StandardCharsets.UTF_8)
+                            ?: UsefulArtifactsCollector.indexJsonFile(app).takeIf { it.exists() }?.readText(StandardCharsets.UTF_8)
+                            ?: error("Файл INDEX.json ещё не создан")
+                    } else {
+                        fm.artifactsCollectionSummary?.let { UsefulArtifactsCollector.serializeIndexTxt(it) }
+                            ?: fm.artifactsIndexTxtFile?.takeIf { it.exists() }?.readText(StandardCharsets.UTF_8)
+                            ?: UsefulArtifactsCollector.indexTxtFile(app).takeIf { it.exists() }?.readText(StandardCharsets.UTF_8)
+                            ?: error("Файл INDEX.txt ещё не создан")
+                    }
+                    app.contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(text.toByteArray(StandardCharsets.UTF_8))
+                    } ?: error("Не удалось открыть файл для записи")
+                }
+            }
+            res.onSuccess {
+                showMessage(if (asJson) "INDEX.json сохранён" else "INDEX.txt сохранён")
+            }.onFailure { err ->
+                showMessage("Ошибка экспорта индекса: ${err.message}")
             }
         }
     }

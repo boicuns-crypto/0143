@@ -168,7 +168,8 @@ object BinarySearchEngine {
                     BinarySearchMode.DEEP -> {
                         val file = target.file
                         val lowName = target.displayTitle.lowercase(Locale.US)
-                        val isExt4 = runCatching { Ext4Engine.isExt4Image(file) }.getOrDefault(false)
+                        val isExt4 = FirmwareEngine.classifyUnopenableAsExt4OrBootReason(file) == null &&
+                            runCatching { Ext4Engine.isExt4Image(file) }.getOrDefault(false)
                         val isZipContainer = target.parts.any { it.isZipSection } ||
                             isZipMagicFile(file) ||
                             lowName.endsWith(".apk") ||

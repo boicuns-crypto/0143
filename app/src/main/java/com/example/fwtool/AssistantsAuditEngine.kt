@@ -186,6 +186,8 @@ object AssistantsAuditEngine {
         AssistantCategory.CLIMATE_DEFROST to listOf(
             shortRule("hvac"),
             subRule("climate"),
+            subRule("clima"),
+            subRule("climatronic"),
             subRule("defrost"),
             subRule("defog"),
             subRule("heated"),
@@ -206,11 +208,58 @@ object AssistantsAuditEngine {
             subRule("vehicleproperty"),
             subRule("carproperty"),
             shortRule("adas"),
+            subRule("2q0980653"),
+            subRule("svadapter"),
+            subRule("dsvengmode"),
+            subRule("generalcarservice"),
+            subRule("carplayapp"),
+            subRule("carlifeapp"),
             subRule("carconfig"),
             subRule("car_type"),
             subRule("config_car"),
             shortRule("can", skipArscLowercaseWord = true)
         )
+    )
+
+    private val NOISY_SHORT_KEYWORDS = setOf("can", "acc", "mod", "ops", "park")
+
+    private val STRICT_OEM_PATH_MARKERS = listOf(
+        "2q0980653", "svadapter", "dsvengmode", "generalcarservice",
+        "carplayapp", "carlifeapp", "carplay", "carlife", "desay",
+        "vag", "jetta", "hvac", "clima", "defrost", "windshield",
+        "adas", "kanzi", "ebo", "car_config", "carconfig", "generalcar"
+    )
+
+    private val STOCK_ANDROID_ETC_DIRS = listOf(
+        "/etc/permissions/", "/etc/sysconfig/", "/etc/vintf/",
+        "/etc/selinux/", "/etc/security/", "/etc/seccomp_policy/",
+        "/etc/default-permissions/"
+    )
+
+    private val STRONG_AUTO_CONTEXT_TERMS = listOf(
+        "hvac", "clima", "defrost", "defog", "windshield", "rvc", "adas", "lane",
+        "radar", "cruise", "vehicle", "2q0980653", "svadapter", "dsvengmode",
+        "generalcarservice", "carplay", "carlife", "mcu", "obd", "aeb", "bsd",
+        "bsm", "rcta", "lka", "ldw", "avm", "pla", "vag", "vw", "jetta", "desay",
+        "mqb", "can_id", "canbus", "carproperty", "vehicleproperty",
+        "空调", "除霜", "除雾", "巡航", "雷达", "泊车", "风挡", "碰撞", "车道", "盲区"
+    )
+
+    private val NOISY_TECH_IDENTIFIERS = listOf(
+        "appops", "app_ops", "bitops", "mathops", "tensorops", "sysops", "netops", "devops",
+        "chmod", "fmod", "kmod", "mod_time", "dark_mod", "night_mod", "light_mod",
+        "accelerometer", "acc_sensor", "imu_acc", "oauth_acc", "google_acc",
+        "acc_token", "accuracy", "accessibility", "account",
+        "theme_park", "national_park", "state_park", "car_park", "park_avenue",
+        "theme park", "national park", "state park", "car park", "app ops", "file ops", "math ops", "bit ops"
+    )
+
+    private val SKIP_DEX_PACKAGE_PREFIXES = listOf(
+        "Ljava/", "Ljavax/", "Ldalvik/", "Lkotlin/", "Lkotlinx/", "Landroidx/",
+        "Lcom/google/android/gms/", "Lokhttp3/",
+        "Landroid/os/", "Landroid/view/", "Landroid/widget/", "Landroid/app/",
+        "Landroid/content/", "Landroid/text/", "Landroid/util/",
+        "Landroid/accessibilityservice/", "Landroid/accounts/"
     )
 
     private val CONFIG_EXTENSIONS = setOf("prop", "xml", "json", "ini", "cfg", "conf")
@@ -319,6 +368,7 @@ object AssistantsAuditEngine {
             return false
         }
         val low = entry.fullPath.lowercase(Locale.US)
+        val nameLow = entry.name.lowercase(Locale.US)
         if (low == "/system/build.prop" ||
             low == "/vendor/build.prop" ||
             low == "/build.prop" ||
@@ -331,11 +381,24 @@ object AssistantsAuditEngine {
             low.startsWith("/vendor/etc/") ||
             low.startsWith("/etc/") ||
             low.startsWith("/system/vendor/etc/") ||
-            low.startsWith("/system/system/etc/")
+            low.startsWith("/system/system/etc/") ||
+            low.startsWith("/product/etc/") ||
+            low.startsWith("/odm/etc/") ||
+            low.startsWith("/oem/etc/")
         if (!inEtc) return false
 
         val ext = entry.name.substringAfterLast('.', "").lowercase(Locale.US)
-        return ext in CONFIG_EXTENSIONS
+        if (ext !in CONFIG_EXTENSIONS) return false
+
+        val isStockDescriptorPath = STOCK_ANDROID_ETC_DIRS.any { low.contains(it) } ||
+            nameLow.startsWith("privapp-permissions") ||
+            nameLow.startsWith("android.hardware.") ||
+            nameLow.startsWith("android.software.") ||
+            nameLow == "platform.xml"
+        if (isStockDescriptorPath) {
+            return STRICT_OEM_PATH_MARKERS.any { low.contains(it) }
+        }
+        return true
     }
 
     internal fun analyzeConfigText(
@@ -343,9 +406,24 @@ object AssistantsAuditEngine {
         content: String
     ): List<AssistantMatchEntry> {
         val collector = PerSourceMatchCollector()
+        val isXml = filePath.endsWith(".xml", ignoreCase = true)
         for (rawLine in content.lineSequence()) {
             val line = rawLine.trim()
-            if (line.length < 3 || line.startsWith("#")) continue
+            if (line.length < 3 || line.startsWith("#") || line.startsWith("<!--")) continue
+            if (isXml) {
+                val lowLine = line.lowercase(Locale.US)
+                val isStockXmlBoilerplate = (
+                    lowLine.startsWith("<?xml") ||
+                        lowLine.startsWith("<permissions") ||
+                        lowLine.startsWith("</permissions") ||
+                        lowLine.startsWith("<privapp-permissions") ||
+                        lowLine.startsWith("</privapp-permissions") ||
+                        lowLine.startsWith("<feature name=\"android.") ||
+                        lowLine.startsWith("<permission name=\"android.") ||
+                        lowLine.startsWith("<library name=\"android.")
+                    ) && STRICT_OEM_PATH_MARKERS.none { lowLine.contains(it) }
+                if (isStockXmlBoilerplate) continue
+            }
             collector.collectMatches(
                 text = line,
                 sourceType = AssistantSourceType.PROP_ETC,
@@ -438,11 +516,13 @@ object AssistantsAuditEngine {
                         }
                         if (tempDex.length() >= 0x70L && tempDex.length() <= MAX_DEX_FILE_BYTES) {
                             scanDexStringIdsTable(tempDex) { dexStr ->
-                                collector.collectMatches(
-                                    text = dexStr,
-                                    sourceType = AssistantSourceType.DEX,
-                                    packageOrPath = packageLabel
-                                )
+                                if (SKIP_DEX_PACKAGE_PREFIXES.none { dexStr.startsWith(it) }) {
+                                    collector.collectMatches(
+                                        text = dexStr,
+                                        sourceType = AssistantSourceType.DEX,
+                                        packageOrPath = packageLabel
+                                    )
+                                }
                             }
                         }
                     } catch (_: Throwable) {
@@ -586,21 +666,55 @@ object AssistantsAuditEngine {
             }
 
             if (leftOk && rightOk) {
-                if (rule.skipArscLowercaseWord && sourceType == AssistantSourceType.ARSC) {
-                    // В строках интерфейса (ARSC) игнорируем обычное английское слово "can" в нижнем регистре,
-                    // но принимаем "CAN" в верхнем регистре или в технических идентификаторах (can_bus, CanData)
-                    val matchedSlice = text.substring(idx, end)
-                    val isUpperCan = matchedSlice == "CAN"
-                    val isIdentifierStyle = (idx > 0 && (text[idx - 1] == '_' || text[idx - 1] == '.')) ||
-                        (end < text.length && (text[end] == '_' || text[end].isUpperCase()))
-                    if (!isUpperCan && !isIdentifierStyle) {
-                        searchFrom = idx + 1
-                        continue
-                    }
+                if (kw in NOISY_SHORT_KEYWORDS &&
+                    isShortWordFalsePositive(text, textLower, idx, end, kw, sourceType)
+                ) {
+                    searchFrom = idx + 1
+                    continue
                 }
                 return true
             }
             searchFrom = idx + 1
+        }
+        return false
+    }
+
+    private fun isShortWordFalsePositive(
+        text: String,
+        textLower: String,
+        idx: Int,
+        end: Int,
+        kw: String,
+        sourceType: AssistantSourceType
+    ): Boolean {
+        val matchedSlice = text.substring(idx, end)
+        val hasIdentifierSyntax = text.indexOf('_') >= 0 || text.indexOf('=') >= 0 ||
+            text.indexOf('/') >= 0 || text.contains(".xml", ignoreCase = true) ||
+            text.contains(".prop", ignoreCase = true)
+        val hasStrongAutoContext = STRONG_AUTO_CONTEXT_TERMS.any { textLower.contains(it) }
+
+        if (NOISY_TECH_IDENTIFIERS.any { textLower.contains(it) } && !hasStrongAutoContext) {
+            return true
+        }
+
+        if (kw == "can") {
+            val isUpperCan = matchedSlice == "CAN"
+            val isTechCanToken = (idx > 0 && (text[idx - 1] == '_' || text[idx - 1] == '.')) ||
+                (end < text.length && (text[end] == '_' || text[end].isUpperCase()))
+            if (!isUpperCan && !isTechCanToken) {
+                return true
+            }
+            if (textLower.contains("can not") || textLower.contains("cannot") || textLower.contains("can't")) {
+                return true
+            }
+        }
+
+        val spaceCount = text.count { it == ' ' }
+        if (spaceCount >= 2 && !hasIdentifierSyntax && !hasStrongAutoContext) {
+            val isAllUpperToken = matchedSlice == matchedSlice.uppercase(Locale.US) && matchedSlice.length >= 3
+            if (!isAllUpperToken || sourceType == AssistantSourceType.ARSC) {
+                return true
+            }
         }
         return false
     }

@@ -71,10 +71,14 @@ data class ManifestPart(
     val isExtracted: Boolean,
     val extractedSize: Long?,
     val isModified: Boolean,
-    val origSha256: String = ""
+    val origSha256: String = "",
+    val isEncrypted: Boolean = false
 ) {
     val sizeDeltaBytes: Long?
         get() = if (isExtracted && extractedSize != null) extractedSize - size else null
+
+    val isUnextractedOrEncrypted: Boolean
+        get() = isEncrypted || !isExtracted
 }
 
 data class PreBuildSummary(
@@ -82,7 +86,9 @@ data class PreBuildSummary(
     val parts: List<ManifestPart>,
     val anySizeChanged: Boolean,
     val modifiedCount: Int,
-    val oversizedParts: List<ManifestPart>
+    val oversizedParts: List<ManifestPart>,
+    val hasRawBinaryOrBootSections: Boolean = false,
+    val buildWarnings: List<String> = emptyList()
 )
 
 data class DesaCrcResult(
@@ -641,6 +647,12 @@ object FirmwareEngine {
                     false
                 }
 
+                val partEncrypted = if (part.has("is_encrypted")) {
+                    part.optBoolean("is_encrypted", false)
+                } else {
+                    detectSectionEncrypted(raf, offset, minOf(size, (fileLen - offset).coerceAtLeast(0L)), name, isZipHint)
+                }
+
                 result.add(
                     ManifestPart(
                         name = name,
@@ -655,7 +667,8 @@ object FirmwareEngine {
                         isExtracted = extracted,
                         extractedSize = extractedSize,
                         isModified = modified,
-                        origSha256 = origSha256
+                        origSha256 = origSha256,
+                        isEncrypted = partEncrypted
                     )
                 )
             }
@@ -889,6 +902,57 @@ object FirmwareEngine {
         }
     }
 
+    fun computeBuildControlWarnings(
+        isDesa: Boolean,
+        parts: List<ManifestPart>,
+        oversizedParts: List<ManifestPart>
+    ): List<String> {
+        val warnings = mutableListOf<String>()
+        if (oversizedParts.isNotEmpty() && !isDesa) {
+            val names = oversizedParts.joinToString(", ") { it.name }
+            warnings.add("Превышение фиксированного размера слота: $names. Сборка завершится ошибкой без уменьшения размера.")
+        }
+
+        val modifiedRawParts = parts.filter {
+            !it.isZipSection && it.isModified && (it.extractedSize ?: it.size) != it.size
+        }
+        if (modifiedRawParts.isNotEmpty()) {
+            val desc = modifiedRawParts.joinToString(", ") { p ->
+                val actual = p.extractedSize ?: p.size
+                "${p.name} (${p.size} → $actual Б)"
+            }
+            if (isDesa) {
+                warnings.add("Изменён размер бинарных разделов ($desc): таблица смещений DESA будет пересчитана последовательно; проверьте выравнивание QNX/Boot/MCU.")
+            } else {
+                warnings.add("Изменён размер не-ZIP разделов ($desc): свободный остаток слота дополняется pad-байтом для сохранения смещений.")
+            }
+        }
+
+        val unalignedParts = parts.filter { p ->
+            !p.isZipSection && p.isModified && ((p.extractedSize ?: p.size) % 4L != 0L)
+        }
+        if (unalignedParts.isNotEmpty()) {
+            val names = unalignedParts.joinToString(", ") { "${it.name} (${it.extractedSize ?: it.size} Б)" }
+            warnings.add("Выравнивание не кратно 4 байтам: $names — убедитесь, что бинарный блок/QNX/KZB не требует 4-байтового или страничного выравнивания.")
+        }
+
+        if (isDesa) {
+            val hasSigPart = parts.any {
+                it.name.equals("desa_part_0.zip", ignoreCase = true) ||
+                    it.category == PartCategory.BOOTLOADER
+            }
+            if (hasSigPart) {
+                warnings.add("Контроль целостности DESA: CRC32 контейнера пересчитывается автоматически; для подписанных секций обновите RSA-подпись в desa_part_0.zip (cert/sign).")
+            } else {
+                warnings.add("Контроль целостности DESA: CRC32 заголовка и тела контейнера будет пересчитан при сборке.")
+            }
+        } else if (parts.any { !it.isZipSection && it.isModified }) {
+            warnings.add("Контрольная сумма контейнера будет пересчитана (если формат поддерживается); подписи OEM-разделов не переподписываются автоматически.")
+        }
+
+        return warnings.distinct()
+    }
+
     fun preparePreBuildSummary(context: Context): PreBuildSummary {
         syncManifestModificationFlags(context)
         val isDesa = isDesaWorkspace(context)
@@ -900,12 +964,20 @@ object FirmwareEngine {
         } else {
             parts.filter { it.isExtracted && (it.extractedSize ?: 0L) > it.size }
         }
+        val hasRawModified = parts.any { !it.isZipSection && it.isModified }
+        val warnings = computeBuildControlWarnings(
+            isDesa = isDesa,
+            parts = parts,
+            oversizedParts = oversized
+        )
         return PreBuildSummary(
             isDesa = isDesa,
             parts = parts,
             anySizeChanged = anySizeChanged,
             modifiedCount = modifiedCount,
-            oversizedParts = oversized
+            oversizedParts = oversized,
+            hasRawBinaryOrBootSections = hasRawModified,
+            buildWarnings = warnings
         )
     }
 
@@ -1152,6 +1224,15 @@ object FirmwareEngine {
                             appendLine(sig.diagnosticMessage.lines().lastOrNull().orEmpty())
                         }
                     }
+                }
+                val manifestParts = runCatching { readManifestParts(context) }.getOrDefault(emptyList())
+                val rawChangedUnaligned = manifestParts.filter {
+                    !it.isZipSection && it.isModified && ((it.extractedSize ?: it.size) % 4L != 0L)
+                }
+                if (rawChangedUnaligned.isNotEmpty()) {
+                    appendLine(
+                        "Внимание (выравнивание): ${rawChangedUnaligned.joinToString(", ") { it.name }} не кратны 4 байтам."
+                    )
                 }
                 appendLine("Собрано: $outSize байт")
                 appendLine("Вшито разделов: ${outcome.patchedCount}")
@@ -1444,6 +1525,9 @@ object FirmwareEngine {
         entry: ZipSectionEntry,
         level: Int
     ): Triple<File, ArchiveContainerType, List<ZipSectionEntry>> {
+        if (entry.isEncrypted) {
+            error("Запись ${entry.displayName} зашифрована (GP bit 0) — прямое извлечение и открытие невозможны.")
+        }
         val (file, off, sz) = resolveZipSectionSource(context, sourceFile, part, baseOffset, sectionSize)
         val safeName = sanitizePartLabel(entry.displayName.substringBeforeLast('.', entry.displayName))
         val ext = entry.displayName.substringAfterLast('.', "").lowercase(Locale.US)
@@ -1479,6 +1563,9 @@ object FirmwareEngine {
         sectionSize: Long,
         entry: ZipSectionEntry
     ): Pair<File, PayloadManifestInfo> {
+        if (entry.isEncrypted) {
+            error("Запись ${entry.displayName} зашифрована (GP bit 0) — извлечение payload.bin невозможно.")
+        }
         val (file, off, sz) = resolveZipSectionSource(context, sourceFile, part, baseOffset, sectionSize)
         val cacheDir = File(context.cacheDir, "payload_cache").apply { mkdirs() }
         val destFile = File(cacheDir, "payload_from_archive.bin")
@@ -1954,6 +2041,38 @@ object FirmwareEngine {
         }
     }
 
+    fun extractDeepScanHitToStream(
+        sourceFile: File,
+        baseOffset: Long,
+        hit: DeepScanHit,
+        output: OutputStream
+    ): Long {
+        val startPos = baseOffset + hit.relativeOffset
+        require(startPos >= 0L && startPos < sourceFile.length()) {
+            "Фрагмент выходит за границы файла"
+        }
+        val copyLen = minOf(hit.estimatedSize, (sourceFile.length() - startPos).coerceAtLeast(0L))
+        require(copyLen > 0L) { "Фрагмент пуст или выходит за границы файла" }
+
+        val buffer = ByteArray(STREAM_BUFFER_SIZE)
+        RandomAccessFile(sourceFile, "r").use { raf ->
+            copyRangeFromRaf(raf, startPos, copyLen, output, buffer)
+        }
+        return copyLen
+    }
+
+    fun extractDeepScanHitToFile(
+        sourceFile: File,
+        baseOffset: Long,
+        hit: DeepScanHit,
+        outFile: File
+    ): Long {
+        outFile.parentFile?.mkdirs()
+        return outFile.outputStream().use { out ->
+            extractDeepScanHitToStream(sourceFile, baseOffset, hit, out)
+        }
+    }
+
     fun exportDeepScanHitToUri(
         context: Context,
         part: ManifestPart,
@@ -1967,17 +2086,9 @@ object FirmwareEngine {
             baseOffset = part.offset,
             sectionSize = part.size
         )
-        val startPos = baseOff + hit.relativeOffset
-        val copyLen = minOf(hit.estimatedSize, (sourceFile.length() - startPos).coerceAtLeast(0L))
-        require(copyLen > 0L) { "Фрагмент пуст или выходит за границы файла" }
-
-        val buffer = ByteArray(STREAM_BUFFER_SIZE)
-        RandomAccessFile(sourceFile, "r").use { raf ->
-            context.contentResolver.openOutputStream(outputUri)?.use { out ->
-                copyRangeFromRaf(raf, startPos, copyLen, out, buffer)
-            } ?: error("Не удалось открыть выходной файл для экспорта")
-        }
-        return copyLen
+        return context.contentResolver.openOutputStream(outputUri)?.use { out ->
+            extractDeepScanHitToStream(sourceFile, baseOff, hit, out)
+        } ?: error("Не удалось открыть выходной файл для экспорта")
     }
 
     fun clearDeepScanCache(context: Context) {
@@ -2164,7 +2275,7 @@ object FirmwareEngine {
         if (!isLe && !isBe) return null
         val blkSize = if (isLe) readUInt32LE(sb, 0x30) else readUInt32BE(sb, 0x30)
         val numBlocks = if (isLe) readUInt32LE(sb, 0x38) else readUInt32BE(sb, 0x38)
-        if (blkSize in setOf(512L, 1024L, 2048L, 4096L) && numBlocks > 0L) {
+        if (blkSize in setOf(512L, 1024L, 2048L, 4096L) && numBlocks > 0L && numBlocks <= availLen / blkSize) {
             val total = blkSize * numBlocks
             if (total in blkSize..availLen) return total
         }
@@ -2183,7 +2294,7 @@ object FirmwareEngine {
                 val sample = ByteArray(32 * 1024)
                 var total = 0
                 while (total < sample.size) {
-                    val r = gz.read(sample, total, sample.size - total)
+                    val r = runCatching { gz.read(sample, total, sample.size - total) }.getOrDefault(-1)
                     if (r <= 0) break
                     total += r
                 }
@@ -2208,13 +2319,6 @@ object FirmwareEngine {
     }
 
     private fun b(v: Byte): Int = v.toInt() and 0xFF
-
-    private fun readUInt32BE(buf: ByteArray, offset: Int): Long {
-        return ((buf[offset].toLong() and 0xFFL) shl 24) or
-            ((buf[offset + 1].toLong() and 0xFFL) shl 16) or
-            ((buf[offset + 2].toLong() and 0xFFL) shl 8) or
-            (buf[offset + 3].toLong() and 0xFFL)
-    }
 
     fun clearWorkspace(context: Context) {
         clearNestedArchiveCache(context)
@@ -2267,6 +2371,7 @@ object FirmwareEngine {
                     } else {
                         ""
                     }
+                    val partEncrypted = detectSectionEncrypted(raf, entry.offset, safeSize, fileName, entry.isZip)
                     partsArray.put(JSONObject().apply {
                         put("name", fileName)
                         put("offset", entry.offset)
@@ -2275,6 +2380,7 @@ object FirmwareEngine {
                         put("desa_id", entry.id)
                         put("desa_flags", entry.flags)
                         put("is_zip", entry.isZip)
+                        put("is_encrypted", partEncrypted)
                         put("orig_sha256", origSha)
                         put("isModified", false)
                         put("category", cls.category.name)
@@ -2291,6 +2397,7 @@ object FirmwareEngine {
                         put("size", p.sizeBytes)
                         put("pad_byte", 0)
                         put("is_zip", false)
+                        put("is_encrypted", false)
                         put("orig_sha256", p.expectedSha256Hex.orEmpty())
                         put("isModified", false)
                         put("category", p.category.name)
@@ -2304,12 +2411,14 @@ object FirmwareEngine {
                 val isZip = hasZipMagicAtOffset(raf, 0L, fileLen)
                 val cls = PartClassifier.classifyFromFile(raf, 0L, partSize, "header.bin", isZip)
                 val origSha = if (partSize > 0L) computeRangeSha256(raf, 0L, partSize, shaBuf) else ""
+                val partEncrypted = detectSectionEncrypted(raf, 0L, partSize, "header.bin", isZip)
                 partsArray.put(JSONObject().apply {
                     put("name", "header.bin")
                     put("offset", 0L)
                     put("size", partSize)
                     put("pad_byte", 0)
                     put("is_zip", isZip)
+                    put("is_encrypted", partEncrypted)
                     put("orig_sha256", origSha)
                     put("isModified", false)
                     put("category", cls.category.name)
@@ -2343,17 +2452,20 @@ object FirmwareEngine {
                         "%02d_%s_0x%x.bin".format(Locale.US, i, label, start)
                     }
                     val cls = PartClassifier.classifyFromFile(raf, start, partSize, baseName, isZip)
-                    val origSha = if (start in 0L until fileLen && partSize > 0L) {
-                        computeRangeSha256(raf, start, minOf(partSize, fileLen - start), shaBuf)
+                    val safeLen = minOf(partSize, (fileLen - start).coerceAtLeast(0L))
+                    val origSha = if (start in 0L until fileLen && safeLen > 0L) {
+                        computeRangeSha256(raf, start, safeLen, shaBuf)
                     } else {
                         ""
                     }
+                    val partEncrypted = detectSectionEncrypted(raf, start, safeLen, baseName, isZip)
                     partsArray.put(JSONObject().apply {
                         put("name", baseName)
                         put("offset", start)
                         put("size", partSize)
                         put("pad_byte", 0)
                         put("is_zip", isZip)
+                        put("is_encrypted", partEncrypted)
                         put("orig_sha256", origSha)
                         put("isModified", false)
                         put("category", cls.category.name)
@@ -2692,6 +2804,162 @@ object FirmwareEngine {
             return i
         }
         return -1
+    }
+
+    fun classifyUnopenableAsExt4OrBootReason(file: File): String? {
+        if (!file.exists() || !file.isFile) {
+            return "Файл не найден: ${file.name}"
+        }
+        val len = file.length()
+        if (len < 16L) {
+            return "Файл ${file.name} слишком мал ($len Б) и не является образом EXT4 или Android Boot."
+        }
+        if (!Ext4Engine.isSparseImage(file) && runCatching { Ext4Engine.isExt4Image(file) }.getOrDefault(false)) {
+            return null
+        }
+        if (runCatching { BootImgEngine.isBootImage(file) }.getOrDefault(false)) {
+            return null
+        }
+        if (Ext4Engine.isSparseImage(file)) {
+            return "Файл ${file.name} имеет формат Android Sparse (0xED26FF3A) и не распакован в raw EXT4. Используйте simg2img или извлеките разделы из CrAU payload.bin."
+        }
+
+        val headLen = minOf(len, 4096L).toInt()
+        val head = ByteArray(headLen)
+        val read = runCatching {
+            RandomAccessFile(file, "r").use { raf ->
+                raf.seek(0L)
+                readFullyUpTo(raf, head, headLen)
+            }
+        }.getOrDefault(0)
+        if (read < 4) {
+            return "Не удалось прочитать заголовок ${file.name} — прямое открытие как EXT4/Boot заблокировано."
+        }
+
+        val b0 = head[0].toInt() and 0xFF
+        val b1 = head[1].toInt() and 0xFF
+        val b2 = head[2].toInt() and 0xFF
+        val b3 = head[3].toInt() and 0xFF
+
+        return when {
+            b0 == 'D'.code && b1 == 'E'.code && b2 == 'S'.code && b3 == 'A'.code ->
+                "Файл ${file.name} — нераспакованный контейнер DESA. Сначала разберите или распакуйте его, а не открывайте напрямую как EXT4/Boot."
+            PayloadEngine.isCrAuMagic(head, read) ->
+                "Файл ${file.name} — нераспакованный OTA-контейнер CrAU (payload.bin). Сначала извлеките нужные .img-разделы."
+            b0 == 0x50 && b1 == 0x4B && b2 == 0x03 && b3 == 0x04 ->
+                "Файл ${file.name} — ZIP/APK-архив, а не образ ФС EXT4 или Android Boot."
+            b0 == 0x1F && b1 == 0x8B && b2 == 0x08 ->
+                "Файл ${file.name} — сжатый поток GZIP (не распакован). Прямое открытие как EXT4/Boot невозможно."
+            b0 == 0x04 && b1 == 0x22 && b2 == 0x4D && b3 == 0x18 ->
+                "Файл ${file.name} — сжатый блок LZ4 (не распакован). Прямое открытие как EXT4/Boot невозможно."
+            (b0 == 'h'.code && b1 == 's'.code && b2 == 'q'.code && b3 == 's'.code) ||
+                (b0 == 's'.code && b1 == 'q'.code && b2 == 's'.code && b3 == 'h'.code) ->
+                "Файл ${file.name} — образ SquashFS (только чтение), не является EXT4 или Android Boot."
+            b0 == 'U'.code && b1 == 'B'.code && b2 == 'I'.code && b3 == '#'.code ->
+                "Файл ${file.name} — образ UBIFS/UBI, не является EXT4 или Android Boot."
+            (b0 == 0xEB && b1 == 0x7E && b2 == 0xFF && b3 == 0x00) ||
+                (b0 == 0x00 && b1 == 0xFF && b2 == 0x7E && b3 == 0xEB) ||
+                (b0 == 0x22 && b1 == 0x11 && b2 == 0x19 && b3 == 0x68) ||
+                (b0 == 0x68 && b1 == 0x19 && b2 == 0x11 && b3 == 0x22) ||
+                (read >= 6 && head[0] == 'Q'.code.toByte() && head[1] == 'N'.code.toByte() && head[2] == 'X'.code.toByte()) ->
+                "Файл ${file.name} — раздел QNX IFS / QFS, не является EXT4 или Android Boot."
+            b0 == 0x7F && b1 == 'E'.code && b2 == 'L'.code && b3 == 'F'.code ->
+                "Файл ${file.name} — бинарный ELF-модуль, не является образом EXT4 или Android Boot."
+            b0 == 'K'.code && b1 == 'Z'.code && b2 == 'B'.code && (b3 in 0x00..0x0F || b3 == 'F'.code) ->
+                "Файл ${file.name} — скомпилированный ресурс Kanzi Studio (.kzb), не является EXT4 или Android Boot."
+            read >= 8 && String(head, 0, 8, Charsets.US_ASCII) == "VNDRBOOT" ->
+                "Файл ${file.name} — vendor_boot (VNDRBOOT): не содержит EXT4 и отличается от legacy Android Boot."
+            (b0 == 0xD0 && b1 == 0x0D && b2 == 0xFE && b3 == 0xED) ||
+                (b0 == 0xD7 && b1 == 0xB7 && b2 == 0xAB && b3 == 0x1E) ->
+                "Файл ${file.name} — бинарный Device Tree (DTB/DTBO), не является EXT4 или Android Boot."
+            looksEncryptedByName(file.name) || (read >= 256 && shannonEntropyBytes(head, read) >= 7.85) ->
+                "Раздел ${file.name} выглядит зашифрованным (маркер шифрования или энтропия >= 7.85 бит/Б). Прямое открытие как EXT4/Boot заблокировано."
+            else ->
+                "Раздел ${file.name} — нераспакованный/неизвестный бинарный блок (сигнатуры EXT4 0xEF53 и ANDROID! не найдены). Прямое открытие как EXT4/Boot заблокировано."
+        }
+    }
+
+    internal fun detectSectionEncrypted(
+        raf: RandomAccessFile,
+        offset: Long,
+        size: Long,
+        name: String,
+        isZipHint: Boolean
+    ): Boolean {
+        if (looksEncryptedByName(name)) return true
+        if (offset < 0L || size <= 0L || offset >= raf.length()) return false
+        val safeLen = minOf(size, raf.length() - offset)
+        if (isZipHint && safeLen >= 22L) {
+            val saved = raf.filePointer
+            val zipHasEncrypted = runCatching {
+                ZipSectionReader.listEntries(raf, offset, safeLen).any { it.isEncrypted }
+            }.getOrDefault(false)
+            runCatching { raf.seek(saved) }
+            if (zipHasEncrypted) return true
+        }
+        if (safeLen < 256L) return false
+        val saved = raf.filePointer
+        return try {
+            val probeLen = minOf(safeLen, 4096L).toInt()
+            val buf = ByteArray(probeLen)
+            raf.seek(offset)
+            val got = readFullyUpTo(raf, buf, probeLen)
+            if (got < 256) return false
+            if (hasKnownPlainHeader(buf, got)) return false
+            shannonEntropyBytes(buf, got) >= 7.85
+        } catch (_: Throwable) {
+            false
+        } finally {
+            runCatching { raf.seek(saved) }
+        }
+    }
+
+    internal fun hasKnownPlainHeader(buf: ByteArray, len: Int): Boolean {
+        if (len < 4) return false
+        val b0 = buf[0].toInt() and 0xFF
+        val b1 = buf[1].toInt() and 0xFF
+        val b2 = buf[2].toInt() and 0xFF
+        val b3 = buf[3].toInt() and 0xFF
+        if (len >= 0x43A && (buf[0x438].toInt() and 0xFF) == 0x53 && (buf[0x439].toInt() and 0xFF) == 0xEF) return true
+        if (PayloadEngine.isCrAuMagic(buf, len)) return true
+        if (len >= 8 && String(buf, 0, 8, Charsets.US_ASCII).let { it == "ANDROID!" || it == "VNDRBOOT" }) return true
+        return (b0 == 'D'.code && b1 == 'E'.code && b2 == 'S'.code && b3 == 'A'.code) ||
+            (b0 == 0x50 && b1 == 0x4B && b2 == 0x03 && b3 == 0x04) ||
+            (b0 == 0x1F && b1 == 0x8B && b2 == 0x08) ||
+            (b0 == 0x04 && b1 == 0x22 && b2 == 0x4D && b3 == 0x18) ||
+            (b0 == 0x3A && b1 == 0xFF && b2 == 0x26 && b3 == 0xED) ||
+            (b0 == 'h'.code && b1 == 's'.code && b2 == 'q'.code && b3 == 's'.code) ||
+            (b0 == 's'.code && b1 == 'q'.code && b2 == 's'.code && b3 == 'h'.code) ||
+            (b0 == 'U'.code && b1 == 'B'.code && b2 == 'I'.code && b3 == '#'.code) ||
+            (b0 == 0xEB && b1 == 0x7E && b2 == 0xFF && b3 == 0x00) ||
+            (b0 == 0x00 && b1 == 0xFF && b2 == 0x7E && b3 == 0xEB) ||
+            (b0 == 0x22 && b1 == 0x11 && b2 == 0x19 && b3 == 0x68) ||
+            (b0 == 0x68 && b1 == 0x19 && b2 == 0x11 && b3 == 0x22) ||
+            (b0 == 0x7F && b1 == 'E'.code && b2 == 'L'.code && b3 == 'F'.code) ||
+            (b0 == 'K'.code && b1 == 'Z'.code && b2 == 'B'.code && (b3 in 0x00..0x0F || b3 == 'F'.code)) ||
+            (b0 == 0xD0 && b1 == 0x0D && b2 == 0xFE && b3 == 0xED) ||
+            (b0 == 0xD7 && b1 == 0xB7 && b2 == 0xAB && b3 == 0x1E)
+    }
+
+    internal fun looksEncryptedByName(name: String): Boolean {
+        val low = name.lowercase(Locale.US)
+        return low.endsWith(".enc") || low.contains("encrypt") || low.contains("cipher")
+    }
+
+    internal fun shannonEntropyBytes(bytes: ByteArray, length: Int = bytes.size): Double {
+        val n = minOf(length, bytes.size)
+        if (n <= 0) return 0.0
+        val counts = IntArray(256)
+        for (i in 0 until n) counts[bytes[i].toInt() and 0xFF]++
+        var h = 0.0
+        val nd = n.toDouble()
+        for (c in counts) {
+            if (c > 0) {
+                val p = c / nd
+                h -= p * (kotlin.math.ln(p) / kotlin.math.ln(2.0))
+            }
+        }
+        return h
     }
 
     private fun isValidPartName(name: String): Boolean =

@@ -615,4 +615,37 @@ private fun DesaRepackIntegrityCards(
             }
         }
     }
+
+    if (!state.readyIsPayloadOnly && state.readyTempBinFile != null) {
+        val controlNote = if (sigReport != null && sigReport.hasPart0Signature && !sigReport.signUpdated) {
+            "Контроль сборки (.bin): таблица offset/size и CRC32 DESA пересчитаны; не-ZIP/QNX смещения сохранены, но RSA-подпись (sign) в desa_part_0.zip требует переподписи или testkey.pk8."
+        } else {
+            "Контроль сборки (.bin): размеры и таблица смещений секций DESA выверены, контрольная сумма контейнера пересчитана."
+        }
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            shape = MaterialTheme.shapes.small,
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("auto_repack_control_warning")
+        ) {
+            Row(
+                modifier = Modifier.padding(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.Top
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.WarningAmber,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.tertiary,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = controlNote,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
 }

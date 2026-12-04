@@ -99,12 +99,15 @@ fun FirmwareMapScreen(
     onStopMapScan: () -> Unit,
     onStartFullUnpack: () -> Unit,
     onStopFullUnpack: () -> Unit,
+    onCollectUsefulArtifacts: () -> Unit,
     onFilterQueryChange: (String) -> Unit,
     onToggleOnlyVagHmi: () -> Unit,
     onSelectTypeFilter: (FirmwareDetectedType?) -> Unit,
     onExportJsonToWorkspace: () -> Unit,
     onSaveJsonCopyToUri: () -> Unit,
     onSaveUnpackSummaryCopyToUri: () -> Unit,
+    onSaveArtifactsIndexJsonToUri: () -> Unit,
+    onSaveArtifactsIndexTxtToUri: () -> Unit,
     onCopyText: (String) -> Unit,
     onNavigateBack: () -> Unit
 ) {
@@ -112,13 +115,14 @@ fun FirmwareMapScreen(
     var previewJsonTitle by remember { mutableStateOf("firmware_full_map.json") }
     var previewJsonText by remember { mutableStateOf<String?>(null) }
     var expandUnpackDetails by remember { mutableStateOf(true) }
+    var expandArtifactsDetails by remember { mutableStateOf(true) }
     val expandedPartKeys = remember(state.mapResult?.generatedAtIso) {
         mutableStateMapOf<String, Boolean>()
     }
     val expandedNestedKeys = remember(state.mapResult?.generatedAtIso) {
         mutableStateMapOf<String, Boolean>()
     }
-    val isAnyBusy = state.isScanning || state.isUnpackingAll
+    val isAnyBusy = state.isScanning || state.isUnpackingAll || state.isCollectingArtifacts
 
     val map = state.mapResult
     val filteredParts = remember(map, state.filterQuery, state.onlyVagHmi, state.selectedTypeFilter) {
@@ -386,7 +390,89 @@ fun FirmwareMapScreen(
                         }
                     }
 
-                    // Прогресс полной распаковки .bin
+                    // Кнопка «Собрать полезные файлы (APK/XML/отчёты)»
+                    OutlinedButton(
+                        onClick = onCollectUsefulArtifacts,
+                        enabled = !isAnyBusy,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("firmware_map_collect_artifacts_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.FileDownload,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = stringResource(R.string.firmware_collect_artifacts_cta),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    AnimatedVisibility(visible = state.isCollectingArtifacts) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("firmware_map_artifacts_progress_box"),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            val pct = state.artifactsCollectProgress?.let { "${(it * 100).toInt()}%" } ?: "…"
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Сбор артефактов: $pct",
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Text(
+                                    text = state.artifactsCollectStageLabel.ifBlank { "Отбор файлов…" },
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontSize = 10.5.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(start = 8.dp)
+                                )
+                            }
+                            val p = state.artifactsCollectProgress
+                            if (p != null) {
+                                LinearProgressIndicator(
+                                    progress = { p.coerceIn(0f, 1f) },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            } else {
+                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                            }
+                        }
+                    }
+
+                    state.artifactsError?.let { err ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = err,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.padding(10.dp)
+                            )
+                        }
+                    }
+
+                    // Прогресс полной распаковковки .bin
                     AnimatedVisibility(visible = state.isUnpackingAll) {
                         Column(
                             modifier = Modifier
@@ -635,6 +721,30 @@ fun FirmwareMapScreen(
                         AnimatedVisibility(visible = unpackSummary != null && expandUnpackDetails) {
                             if (unpackSummary != null) {
                                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    if (unpackSummary.parts.any { it.isEncryptedSection || it.isUnextractedSection }) {
+                                        Text(
+                                            text = "Состояние секций контейнера:",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.error
+                                        )
+                                        unpackSummary.parts.filter { it.isEncryptedSection || it.isUnextractedSection }.forEach { partRep ->
+                                            Row(
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = partRep.name,
+                                                    fontFamily = JetBrainsMonoFontFamily,
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                                )
+                                                if (partRep.isEncryptedSection) EncryptedBadge()
+                                                if (partRep.isUnextractedSection) UnextractedBadge()
+                                            }
+                                        }
+                                    }
                                     if (unpackSummary.payloadPartitions.isNotEmpty()) {
                                         Text(
                                             text = "Разделы payload.bin (${unpackSummary.payloadPartitions.size}):",
@@ -649,11 +759,16 @@ fun FirmwareMapScreen(
                                             unpackSummary.payloadPartitions.forEach { pp ->
                                                 Surface(
                                                     shape = RoundedCornerShape(6.dp),
-                                                    color = MaterialTheme.colorScheme.surface,
+                                                    color = if (pp.isEncryptedOrUnextracted) {
+                                                        MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f)
+                                                    } else {
+                                                        MaterialTheme.colorScheme.surface
+                                                    },
                                                     border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant)
                                                 ) {
+                                                    val tag = if (pp.isEncryptedOrUnextracted) " • не распакован" else ""
                                                     Text(
-                                                        text = "${pp.name}: ${pp.fsType} (${formatByteSize(pp.sizeBytes)})",
+                                                        text = "${pp.name}: ${pp.fsType}$tag (${formatByteSize(pp.sizeBytes)})",
                                                         fontFamily = JetBrainsMonoFontFamily,
                                                         fontSize = 10.sp,
                                                         modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
@@ -734,8 +849,154 @@ fun FirmwareMapScreen(
             }
         }
 
+        // 1.75 Результат «Сбор полезных файлов» + индекс INDEX.txt / INDEX.json
+        val artifactsSummary = state.artifactsCollectionSummary
+        val indexTxtFile = state.artifactsIndexTxtFile
+        val indexJsonFile = state.artifactsIndexJsonFile
+        if (artifactsSummary != null ||
+            (indexTxtFile != null && indexTxtFile.exists()) ||
+            (indexJsonFile != null && indexJsonFile.exists())
+        ) {
+            item(key = "firmware_useful_artifacts_card") {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("firmware_map_artifacts_card"),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.55f)
+                    ),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.45f))
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { expandArtifactsDetails = !expandArtifactsDetails }
+                                .heightIn(min = 48.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.FileDownload,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.tertiary,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Полезные артефакты → useful_artifacts/",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onTertiaryContainer
+                                )
+                                val subtitle = if (artifactsSummary != null) {
+                                    "Скопировано: ${artifactsSummary.totalCopiedCount} (APK: ${artifactsSummary.apksCount}, XML: ${artifactsSummary.xmlConfigsCount}, права OEM: ${artifactsSummary.permissionsCount}, отчёты: ${artifactsSummary.reportsCount})"
+                                } else {
+                                    "Индекс готов: workspace/useful_artifacts/INDEX.txt"
+                                }
+                                Text(
+                                    text = subtitle,
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontSize = 10.5.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            if (artifactsSummary != null) {
+                                Icon(
+                                    imageVector = if (expandArtifactsDetails) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                    contentDescription = if (expandArtifactsDetails) "Свернуть" else "Развернуть",
+                                    tint = MaterialTheme.colorScheme.tertiary
+                                )
+                            }
+                        }
+
+                        AnimatedVisibility(visible = artifactsSummary != null && expandArtifactsDetails) {
+                            if (artifactsSummary != null) {
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(
+                                        text = "Отфильтровано стокового шума: ${artifactsSummary.skippedStockNoiseCount} • Пропущено зашифр./нераспак.: ${artifactsSummary.skippedEncryptedOrUnextractedCount} • ${artifactsSummary.durationMs} мс",
+                                        fontFamily = JetBrainsMonoFontFamily,
+                                        fontSize = 10.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    artifactsSummary.items.take(4).forEach { rec ->
+                                        Text(
+                                            text = "• [${rec.category}] ${rec.copiedRelativePath} — ${rec.selectionReason}",
+                                            fontFamily = JetBrainsMonoFontFamily,
+                                            fontSize = 10.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            color = MaterialTheme.colorScheme.onTertiaryContainer
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            val shareTarget = indexTxtFile?.takeIf { it.exists() }
+                                ?: indexJsonFile?.takeIf { it.exists() }
+                            if (shareTarget != null) {
+                                FilledTonalButton(
+                                    onClick = { shareMapReport(context, shareTarget) },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                    modifier = Modifier
+                                        .weight(1.4f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("firmware_map_share_artifacts_index_button")
+                                ) {
+                                    Icon(Icons.Rounded.Share, null, Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("INDEX.txt", fontSize = 11.5.sp, maxLines = 1)
+                                }
+                            }
+                            if (indexTxtFile != null && indexTxtFile.exists()) {
+                                OutlinedButton(
+                                    onClick = {
+                                        previewJsonTitle = "useful_artifacts/INDEX.txt"
+                                        previewJsonText = runCatching {
+                                            val raw = indexTxtFile.readText(Charsets.UTF_8)
+                                            if (raw.length > 80_000) raw.substring(0, 80_000) + "\n…" else raw
+                                        }.getOrElse { "Ошибка: ${it.message}" }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                    modifier = Modifier.heightIn(min = 48.dp)
+                                ) {
+                                    Icon(Icons.Rounded.Visibility, "Открыть INDEX.txt", Modifier.size(16.dp))
+                                }
+                                OutlinedButton(
+                                    onClick = onSaveArtifactsIndexTxtToUri,
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                    modifier = Modifier.heightIn(min = 48.dp)
+                                ) {
+                                    Icon(Icons.Rounded.FileDownload, "Сохранить INDEX.txt", Modifier.size(16.dp))
+                                }
+                            }
+                            if (indexJsonFile != null && indexJsonFile.exists()) {
+                                OutlinedButton(
+                                    onClick = onSaveArtifactsIndexJsonToUri,
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                    modifier = Modifier.heightIn(min = 48.dp)
+                                ) {
+                                    Text("JSON", fontFamily = JetBrainsMonoFontFamily, fontSize = 11.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // 2. Пустое состояние до запуска
-        if (map == null && !state.isScanning && unpackSummary == null && !state.isUnpackingAll) {
+        if (map == null && !state.isScanning && unpackSummary == null && !state.isUnpackingAll &&
+            artifactsSummary == null && !state.isCollectingArtifacts
+        ) {
             item(key = "firmware_map_empty_state") {
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceContainer,
@@ -1048,6 +1309,16 @@ private fun FirmwareMapPartTreeCard(
                         FormatTypeBadge(part.primaryType)
                     }
 
+                    if (part.isEncrypted || part.isUnextracted) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            if (part.isEncrypted) EncryptedBadge()
+                            if (part.isUnextracted) UnextractedBadge()
+                        }
+                    }
+
                     Text(
                         text = "${part.offsetHex} • ${formatByteSize(part.sizeBytes)} (${part.sizeBytes} Б) • ${part.summary}",
                         fontFamily = JetBrainsMonoFontFamily,
@@ -1209,6 +1480,17 @@ private fun NestedNodeTreeItem(
             }
         }
 
+        if (node.isEncrypted || node.isUnextracted) {
+            FlowRow(
+                modifier = Modifier.padding(start = 18.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                if (node.isEncrypted) EncryptedBadge()
+                if (node.isUnextracted) UnextractedBadge()
+            }
+        }
+
         val sizeText = formatByteSize(node.sizeBytes)
         val offText = node.offsetHex?.let { " • $it" } ?: ""
         val detText = node.details.takeIf { it.isNotBlank() }?.let { " • $it" } ?: ""
@@ -1337,6 +1619,40 @@ private fun FormatTypeBadge(type: FirmwareDetectedType) {
 }
 
 @Composable
+private fun EncryptedBadge() {
+    Surface(
+        shape = RoundedCornerShape(5.dp),
+        color = MaterialTheme.colorScheme.errorContainer
+    ) {
+        Text(
+            text = "ЗАШИФРОВАНО",
+            fontFamily = JetBrainsMonoFontFamily,
+            fontSize = 9.sp,
+            fontWeight = FontWeight.Bold,
+            color = MaterialTheme.colorScheme.onErrorContainer,
+            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+        )
+    }
+}
+
+@Composable
+private fun UnextractedBadge() {
+    Surface(
+        shape = RoundedCornerShape(5.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh
+    ) {
+        Text(
+            text = "НЕ РАСПАКОВАНО",
+            fontFamily = JetBrainsMonoFontFamily,
+            fontSize = 9.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+        )
+    }
+}
+
+@Composable
 private fun VagMarkerChip(marker: String) {
     Surface(
         shape = RoundedCornerShape(5.dp),
@@ -1403,12 +1719,17 @@ private fun shareMapReport(context: Context, file: File) {
             "${context.packageName}.fileprovider",
             file
         )
+        val mimeType = if (file.extension.equals("txt", ignoreCase = true)) {
+            "text/plain"
+        } else {
+            "application/json"
+        }
         val intent = Intent(Intent.ACTION_SEND).apply {
-            type = "application/json"
+            type = mimeType
             putExtra(Intent.EXTRA_STREAM, uri)
-            putExtra(Intent.EXTRA_SUBJECT, "Firmware Map (${file.name})")
+            putExtra(Intent.EXTRA_SUBJECT, "Отчёт анализа прошивки (${file.name})")
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        context.startActivity(Intent.createChooser(intent, "Поделиться картой JSON"))
+        context.startActivity(Intent.createChooser(intent, "Поделиться отчётом"))
     }
 }

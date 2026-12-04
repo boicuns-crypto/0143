@@ -628,18 +628,38 @@ private fun PartItemCard(
                     }
                 }
 
-                Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = badgeBg,
-                    modifier = Modifier.testTag("part_status_badge_$index")
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = statusLabel,
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = if (part.isModified) FontWeight.Bold else FontWeight.Medium,
-                        color = badgeFg,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                    )
+                    if (part.isEncrypted) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            modifier = Modifier.testTag("part_encrypted_badge_$index")
+                        ) {
+                            Text(
+                                text = "ЗАШИФРОВАНО",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = badgeBg,
+                        modifier = Modifier.testTag("part_status_badge_$index")
+                    ) {
+                        Text(
+                            text = if (part.isEncrypted && !part.isExtracted) "НЕ РАСПАКОВАНО" else statusLabel,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = if (part.isModified || part.isEncrypted) FontWeight.Bold else FontWeight.Medium,
+                            color = badgeFg,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
                 }
             }
 
