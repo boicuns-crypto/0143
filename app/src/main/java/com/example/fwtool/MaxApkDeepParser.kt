@@ -13,13 +13,34 @@ import java.util.Locale
 import java.util.TimeZone
 import java.util.zip.ZipFile
 
+data class ApkIntentFilter(
+    val actions: List<String> = emptyList(),
+    val categories: List<String> = emptyList(),
+    val dataSpecs: List<String> = emptyList()
+)
+
+data class ApkUsesLibraryDecl(
+    val name: String,
+    val required: Boolean = true
+)
+
+data class ApkUiResourceSummary(
+    val layoutFiles: List<String> = emptyList(),
+    val dialogAndOverlayLayouts: List<String> = emptyList(),
+    val carSettingsUiStrings: List<String> = emptyList()
+)
+
 data class ApkComponentDecl(
     val kind: String, // "activity" | "service" | "receiver" | "provider"
     val name: String,
     val permission: String? = null,
     val exported: Boolean? = null,
-    val authorities: String? = null
-)
+    val authorities: String? = null,
+    val intentFilters: List<ApkIntentFilter> = emptyList()
+) {
+    val effectiveExported: Boolean
+        get() = exported ?: intentFilters.isNotEmpty()
+}
 
 data class ApkMetaDataEntry(
     val name: String,
@@ -31,9 +52,12 @@ data class ApkDeepManifestInfo(
     val appLabel: String? = null,
     val versionName: String? = null,
     val versionCode: Long? = null,
+    val minSdk: Int? = null,
+    val targetSdk: Int? = null,
     val sharedUserId: String? = null,
     val usesPermissions: List<String> = emptyList(),
     val declaredPermissions: List<String> = emptyList(),
+    val usesLibraries: List<ApkUsesLibraryDecl> = emptyList(),
     val activities: List<ApkComponentDecl> = emptyList(),
     val services: List<ApkComponentDecl> = emptyList(),
     val receivers: List<ApkComponentDecl> = emptyList(),
@@ -64,7 +88,10 @@ data class DexDeepSignals(
     val contentUris: List<String> = emptyList(),
     val intentActions: List<String> = emptyList(),
     val cameraAndMcuSignals: List<String> = emptyList(),
-    val matchedPackageDescriptors: List<String> = emptyList()
+    val matchedPackageDescriptors: List<String> = emptyList(),
+    val carSettingAndCanSignals: List<String> = emptyList(),
+    val dexWriteOps: List<String> = emptyList(),
+    val dexReadOps: List<String> = emptyList()
 )
 
 object MaxApkDeepParser {
@@ -112,10 +139,13 @@ object MaxApkDeepParser {
         var appLabel: String? = null
         var versionName: String? = null
         var versionCode: Long? = null
+        var minSdk: Int? = null
+        var targetSdk: Int? = null
         var sharedUserId: String? = null
 
         val usesPermissions = LinkedHashSet<String>()
         val declaredPermissions = LinkedHashSet<String>()
+        val usesLibraries = ArrayList<ApkUsesLibraryDecl>()
         val activities = ArrayList<ApkComponentDecl>()
         val services = ArrayList<ApkComponentDecl>()
         val receivers = ArrayList<ApkComponentDecl>()
@@ -123,6 +153,27 @@ object MaxApkDeepParser {
         val metaData = ArrayList<ApkMetaDataEntry>()
         val intentActions = LinkedHashSet<String>()
         val tagStack = ArrayList<String>()
+
+        var activeComponentKind: String? = null
+        var activeComponentIdx: Int = -1
+        var curFilterActions: LinkedHashSet<String>? = null
+        var curFilterCategories: LinkedHashSet<String>? = null
+        var curFilterData: LinkedHashSet<String>? = null
+
+        fun attachFilterToComponent(kind: String?, idx: Int, filter: ApkIntentFilter) {
+            if (filter.actions.isEmpty() && filter.categories.isEmpty() && filter.dataSpecs.isEmpty()) return
+            val targetList = when (kind) {
+                "activity" -> activities
+                "service" -> services
+                "receiver" -> receivers
+                "provider" -> providers
+                else -> return
+            }
+            if (idx in targetList.indices) {
+                val cur = targetList[idx]
+                targetList[idx] = cur.copy(intentFilters = cur.intentFilters + filter)
+            }
+        }
 
         while (pos + 8 <= bytes.size) {
             val chunkType = readU16LE(bytes, pos)
@@ -181,8 +232,27 @@ object MaxApkDeepParser {
                                     }
                                 }
                             }
+                            "uses-sdk" -> {
+                                if (minSdk == null) {
+                                    minSdk = attrs["minSdkVersion"]?.let { (t, v) ->
+                                        if (t == TYPE_INT_DEC || t == TYPE_INT_HEX) v else strAttrs["minSdkVersion"]?.toIntOrNull()
+                                    }
+                                }
+                                if (targetSdk == null) {
+                                    targetSdk = attrs["targetSdkVersion"]?.let { (t, v) ->
+                                        if (t == TYPE_INT_DEC || t == TYPE_INT_HEX) v else strAttrs["targetSdkVersion"]?.toIntOrNull()
+                                    }
+                                }
+                            }
                             "application" -> {
                                 if (appLabel == null) appLabel = strAttrs["label"]
+                            }
+                            "uses-library" -> {
+                                val libName = strAttrs["name"]
+                                if (!libName.isNullOrBlank()) {
+                                    val req = attrs["required"]?.let { (_, v) -> v != 0 } ?: true
+                                    usesLibraries.add(ApkUsesLibraryDecl(libName, req))
+                                }
                             }
                             "uses-permission", "uses-permission-sdk-23" -> {
                                 strAttrs["name"]?.let { usesPermissions.add(it) }
@@ -206,6 +276,8 @@ object MaxApkDeepParser {
                                             exported = attrs["exported"]?.let { (_, v) -> v != 0 }
                                         )
                                     )
+                                    activeComponentKind = "activity"
+                                    activeComponentIdx = activities.lastIndex
                                 }
                             }
                             "service" -> {
@@ -219,6 +291,8 @@ object MaxApkDeepParser {
                                             exported = attrs["exported"]?.let { (_, v) -> v != 0 }
                                         )
                                     )
+                                    activeComponentKind = "service"
+                                    activeComponentIdx = services.lastIndex
                                 }
                             }
                             "receiver" -> {
@@ -232,6 +306,8 @@ object MaxApkDeepParser {
                                             exported = attrs["exported"]?.let { (_, v) -> v != 0 }
                                         )
                                     )
+                                    activeComponentKind = "receiver"
+                                    activeComponentIdx = receivers.lastIndex
                                 }
                             }
                             "provider" -> {
@@ -246,7 +322,14 @@ object MaxApkDeepParser {
                                             authorities = strAttrs["authorities"]
                                         )
                                     )
+                                    activeComponentKind = "provider"
+                                    activeComponentIdx = providers.lastIndex
                                 }
+                            }
+                            "intent-filter" -> {
+                                curFilterActions = LinkedHashSet()
+                                curFilterCategories = LinkedHashSet()
+                                curFilterData = LinkedHashSet()
                             }
                             "meta-data" -> {
                                 val mName = strAttrs["name"]
@@ -259,14 +342,55 @@ object MaxApkDeepParser {
                             }
                             "action" -> {
                                 if ("intent-filter" in tagStack) {
-                                    strAttrs["name"]?.let { intentActions.add(it) }
+                                    strAttrs["name"]?.let { act ->
+                                        intentActions.add(act)
+                                        curFilterActions?.add(act)
+                                    }
+                                }
+                            }
+                            "category" -> {
+                                if ("intent-filter" in tagStack) {
+                                    strAttrs["name"]?.let { cat -> curFilterCategories?.add(cat) }
+                                }
+                            }
+                            "data" -> {
+                                if ("intent-filter" in tagStack) {
+                                    val parts = buildList {
+                                        strAttrs["scheme"]?.let { add("scheme=$it") }
+                                        strAttrs["host"]?.let { add("host=$it") }
+                                        strAttrs["path"]?.let { add("path=$it") }
+                                        strAttrs["pathPrefix"]?.let { add("pathPrefix=$it") }
+                                        strAttrs["mimeType"]?.let { add("mime=$it") }
+                                    }
+                                    if (parts.isNotEmpty()) {
+                                        curFilterData?.add(parts.joinToString(" "))
+                                    }
                                 }
                             }
                         }
                     }
                 }
                 RES_XML_END_ELEMENT_TYPE -> {
-                    if (tagStack.isNotEmpty()) tagStack.removeAt(tagStack.lastIndex)
+                    val closedTag = if (tagStack.isNotEmpty()) tagStack.removeAt(tagStack.lastIndex) else null
+                    when (closedTag) {
+                        "intent-filter" -> {
+                            val actList = curFilterActions?.toList().orEmpty()
+                            val catList = curFilterCategories?.toList().orEmpty()
+                            val dataList = curFilterData?.toList().orEmpty()
+                            attachFilterToComponent(
+                                activeComponentKind,
+                                activeComponentIdx,
+                                ApkIntentFilter(actList, catList, dataList)
+                            )
+                            curFilterActions = null
+                            curFilterCategories = null
+                            curFilterData = null
+                        }
+                        "activity", "activity-alias", "service", "receiver", "provider" -> {
+                            activeComponentKind = null
+                            activeComponentIdx = -1
+                        }
+                    }
                 }
             }
             pos += chunkSize
@@ -281,9 +405,12 @@ object MaxApkDeepParser {
             appLabel = appLabel,
             versionName = versionName,
             versionCode = versionCode,
+            minSdk = minSdk,
+            targetSdk = targetSdk,
             sharedUserId = sharedUserId,
             usesPermissions = usesPermissions.toList(),
             declaredPermissions = declaredPermissions.toList(),
+            usesLibraries = usesLibraries,
             activities = activities,
             services = services,
             receivers = receivers,
@@ -350,6 +477,18 @@ object MaxApkDeepParser {
         val sharedUid = attrValue(manifestTag, "android:sharedUserId") ?: attrValue(manifestTag, "sharedUserId")
         val appLabel = attrValue(text, "android:label")
 
+        val usesSdkMatch = Regex("""<uses-sdk\b([^>]*)/?>""").find(text)?.groupValues?.getOrNull(1).orEmpty()
+        val minSdk = (attrValue(usesSdkMatch, "android:minSdkVersion") ?: attrValue(usesSdkMatch, "minSdkVersion"))?.toIntOrNull()
+        val targetSdk = (attrValue(usesSdkMatch, "android:targetSdkVersion") ?: attrValue(usesSdkMatch, "targetSdkVersion"))?.toIntOrNull()
+
+        val usesLibs = mutableListOf<ApkUsesLibraryDecl>()
+        Regex("""<uses-library\b([^>]*)/?>""").findAll(text).forEach { m ->
+            val attrs = m.groupValues[1]
+            val libName = attrValue(attrs, "android:name") ?: attrValue(attrs, "name") ?: return@forEach
+            val req = (attrValue(attrs, "android:required") ?: attrValue(attrs, "required"))?.toBooleanStrictOrNull() ?: true
+            usesLibs.add(ApkUsesLibraryDecl(libName, req))
+        }
+
         val usesPerms = LinkedHashSet<String>()
         Regex("""<uses-permission(?:-sdk-23)?\b([^>]*)/?>""").findAll(text).forEach { m ->
             attrValue(m.groupValues[1], "android:name")?.let { usesPerms.add(it) }
@@ -363,10 +502,38 @@ object MaxApkDeepParser {
             }
         }
 
+        fun extractFiltersFromBody(body: String): List<ApkIntentFilter> {
+            val filters = mutableListOf<ApkIntentFilter>()
+            Regex("""<intent-filter\b[^>]*>(.*?)</intent-filter>""", RegexOption.DOT_MATCHES_ALL)
+                .findAll(body)
+                .forEach { fm ->
+                    val inner = fm.groupValues[1]
+                    val fActs = Regex("""<action\b([^>]*)/?>""").findAll(inner)
+                        .mapNotNull { attrValue(it.groupValues[1], "android:name") }.toList()
+                    val fCats = Regex("""<category\b([^>]*)/?>""").findAll(inner)
+                        .mapNotNull { attrValue(it.groupValues[1], "android:name") }.toList()
+                    val fData = Regex("""<data\b([^>]*)/?>""").findAll(inner)
+                        .mapNotNull { dm ->
+                            val da = dm.groupValues[1]
+                            buildList {
+                                attrValue(da, "android:scheme")?.let { add("scheme=$it") }
+                                attrValue(da, "android:host")?.let { add("host=$it") }
+                                attrValue(da, "android:mimeType")?.let { add("mime=$it") }
+                            }.takeIf { it.isNotEmpty() }?.joinToString(" ")
+                        }.toList()
+                    if (fActs.isNotEmpty() || fCats.isNotEmpty() || fData.isNotEmpty()) {
+                        filters.add(ApkIntentFilter(fActs, fCats, fData))
+                    }
+                }
+            return filters
+        }
+
         fun extractComponents(tag: String): List<ApkComponentDecl> {
             val out = mutableListOf<ApkComponentDecl>()
-            Regex("""<$tag\b([^>]*)>""").findAll(text).forEach { m ->
+            val blockRegex = Regex("""<$tag\b([^>/]*)(?:>(.*?)</$tag>|/>)""", RegexOption.DOT_MATCHES_ALL)
+            blockRegex.findAll(text).forEach { m ->
                 val attrsStr = m.groupValues[1]
+                val body = m.groupValues.getOrElse(2) { "" }
                 val name = attrValue(attrsStr, "android:name") ?: return@forEach
                 out.add(
                     ApkComponentDecl(
@@ -374,7 +541,8 @@ object MaxApkDeepParser {
                         name = qualifyComponentName(pkg, name),
                         permission = attrValue(attrsStr, "android:permission"),
                         exported = attrValue(attrsStr, "android:exported")?.toBooleanStrictOrNull(),
-                        authorities = if (tag == "provider") attrValue(attrsStr, "android:authorities") else null
+                        authorities = if (tag == "provider") attrValue(attrsStr, "android:authorities") else null,
+                        intentFilters = extractFiltersFromBody(body)
                     )
                 )
             }
@@ -404,9 +572,12 @@ object MaxApkDeepParser {
             appLabel = appLabel,
             versionName = verName,
             versionCode = verCode,
+            minSdk = minSdk,
+            targetSdk = targetSdk,
             sharedUserId = sharedUid,
             usesPermissions = usesPerms.toList(),
             declaredPermissions = declPerms.toList(),
+            usesLibraries = usesLibs,
             activities = activities,
             services = services,
             receivers = receivers,
@@ -725,6 +896,9 @@ object MaxApkDeepParser {
         val intentActions = LinkedHashSet<String>()
         val cameraMcu = LinkedHashSet<String>()
         val pkgDescriptors = LinkedHashSet<String>()
+        val carSettingCan = LinkedHashSet<String>()
+        val dexWriteOps = LinkedHashSet<String>()
+        val dexReadOps = LinkedHashSet<String>()
 
         runCatching {
             ZipFile(archiveFile).use { zip ->
@@ -766,7 +940,10 @@ object MaxApkDeepParser {
                                 contentUris = contentUris,
                                 intentActions = intentActions,
                                 cameraMcu = cameraMcu,
-                                pkgDescriptors = pkgDescriptors
+                                pkgDescriptors = pkgDescriptors,
+                                carSettingCan = carSettingCan,
+                                dexWriteOps = dexWriteOps,
+                                dexReadOps = dexReadOps
                             )
                         }
                     } finally {
@@ -787,7 +964,10 @@ object MaxApkDeepParser {
             contentUris = contentUris.take(MAX_COLLECT_PER_CATEGORY),
             intentActions = intentActions.take(MAX_COLLECT_PER_CATEGORY),
             cameraAndMcuSignals = cameraMcu.take(MAX_COLLECT_PER_CATEGORY),
-            matchedPackageDescriptors = pkgDescriptors.take(32)
+            matchedPackageDescriptors = pkgDescriptors.take(32),
+            carSettingAndCanSignals = carSettingCan.take(MAX_COLLECT_PER_CATEGORY),
+            dexWriteOps = dexWriteOps.take(32),
+            dexReadOps = dexReadOps.take(32)
         )
     }
 
@@ -803,7 +983,10 @@ object MaxApkDeepParser {
         contentUris: MutableSet<String>,
         intentActions: MutableSet<String>,
         cameraMcu: MutableSet<String>,
-        pkgDescriptors: MutableSet<String>
+        pkgDescriptors: MutableSet<String>,
+        carSettingCan: MutableSet<String>,
+        dexWriteOps: MutableSet<String>,
+        dexReadOps: MutableSet<String>
     ) {
         val fileLen = dexFile.length()
         if (fileLen < 0x70L) return
@@ -861,7 +1044,8 @@ object MaxApkDeepParser {
                             contentUris = contentUris,
                             intentActions = intentActions,
                             cameraMcu = cameraMcu,
-                            pkgDescriptors = pkgDescriptors
+                            pkgDescriptors = pkgDescriptors,
+                            carSettingCan = carSettingCan
                         )
                     }
                 }
@@ -915,6 +1099,28 @@ object MaxApkDeepParser {
                             cName.contains("SerialPort", ignoreCase = true)
                         ) {
                             serialOrIoctlMethodIndices.add(absMethodIdx)
+                        }
+                        val cLow = cName.lowercase(Locale.US)
+                        if (cLow.contains("car") || cLow.contains("hvac") || cLow.contains("vehicle") ||
+                            cLow.contains("can") || cLow.contains("mcu") || cLow.contains("desay") ||
+                            cLow.contains("ebo") || cLow.contains("adas") || cLow.contains("rvc")
+                        ) {
+                            val mLow = mName.lowercase(Locale.US)
+                            val shortClass = descriptorToJavaName(cName).substringAfterLast('.')
+                            when {
+                                mLow.startsWith("set") || mLow.startsWith("send") || mLow.startsWith("write") ||
+                                    mLow.startsWith("request") || mLow.startsWith("control") || mLow.startsWith("enable") -> {
+                                    if (dexWriteOps.size < 32 && !shortClass.startsWith("R\$")) {
+                                        dexWriteOps.add("$shortClass.$mName()")
+                                    }
+                                }
+                                mLow.startsWith("get") || mLow.startsWith("is") || mLow.startsWith("register") ||
+                                    mLow.startsWith("query") || mLow.startsWith("read") -> {
+                                    if (dexReadOps.size < 32 && !shortClass.startsWith("R\$")) {
+                                        dexReadOps.add("$shortClass.$mName()")
+                                    }
+                                }
+                            }
                         }
                     }
                     mIdx += batch
@@ -1182,7 +1388,8 @@ object MaxApkDeepParser {
         contentUris: MutableSet<String>,
         intentActions: MutableSet<String>,
         cameraMcu: MutableSet<String>,
-        pkgDescriptors: MutableSet<String>
+        pkgDescriptors: MutableSet<String>,
+        carSettingCan: MutableSet<String>
     ) {
         val trimmed = s.trim()
         if (trimmed.length < 3) return
@@ -1222,7 +1429,9 @@ object MaxApkDeepParser {
         }
 
         // 3. VHAL
-        if (low.contains("automotive.vehicle") || low.contains("carproperty") || low.contains("ivehicle")) {
+        if (low.contains("automotive.vehicle") || low.contains("carproperty") || low.contains("ivehicle") ||
+            low.contains("carhvacmanager") || low.contains("carinfomanager") || low.contains("carsensormanager")
+        ) {
             val clean = descriptorToJavaName(trimmed)
             if (vhalRefs.size < MAX_COLLECT_PER_CATEGORY) vhalRefs.add(clean)
         }
@@ -1255,7 +1464,8 @@ object MaxApkDeepParser {
         if (!trimmed.contains(' ') && !trimmed.startsWith("L") &&
             (low.contains(".intent.action.") ||
                 low.startsWith("android.car.intent.") ||
-                ((low.startsWith("com.desaysv.") || low.startsWith("com.ebo.") || low.startsWith("com.vw.") || low.startsWith("com.vag.")) &&
+                ((low.startsWith("com.desaysv.") || low.startsWith("com.desay_svautomotive.") ||
+                    low.startsWith("com.ebo.") || low.startsWith("com.vw.") || low.startsWith("com.vag.")) &&
                     (low.contains(".action.") || low.endsWith("action") || low.contains("broadcast"))))
         ) {
             if (intentActions.size < MAX_COLLECT_PER_CATEGORY) intentActions.add(trimmed)
@@ -1273,7 +1483,94 @@ object MaxApkDeepParser {
                 cameraMcu.add(clean)
             }
         }
+
+        // 9. Настройки авто и константы CAN/HVAC/ADAS
+        if (!trimmed.startsWith("androidx.") && !trimmed.startsWith("kotlin") &&
+            (low.contains("carsetting") || low.contains("car_setting") || low.contains("vehiclesetting") ||
+                low.contains("carcontrol") || low.contains("drivemode") || low.contains("ambient") ||
+                low.contains("mirror") || low.contains("wiper") || low.contains("central_lock") ||
+                low.contains("door_lock") || low.contains("hvac_") || low.contains("clima") ||
+                low.contains("seat_heat") || low.contains("defrost") || low.contains("adas") ||
+                low.contains("caninfoservice") || low.contains("generalcarservice") ||
+                low.contains("mycar") || low.contains("engmode") || low.contains("svadapter") ||
+                (trimmed.all { it.isUpperCase() || it.isDigit() || it == '_' } && trimmed.length >= 6 &&
+                    (low.startsWith("hvac_") || low.startsWith("car_") || low.startsWith("can_") ||
+                        low.startsWith("mcu_") || low.startsWith("vehicle_") || low.startsWith("adas_"))))
+        ) {
+            val clean = descriptorToJavaName(trimmed)
+            if (clean.length in 4..110 && carSettingCan.size < MAX_COLLECT_PER_CATEGORY) {
+                carSettingCan.add(clean)
+            }
+        }
     }
+
+    // ==================== 4. UI Resource & Layout Summary (for Car Settings / Reverse Report) ====================
+
+    fun extractUiResourceSummary(archiveFile: File): ApkUiResourceSummary {
+        if (!archiveFile.exists() || !archiveFile.isFile || archiveFile.length() < 22L) {
+            return ApkUiResourceSummary()
+        }
+        val layouts = LinkedHashSet<String>()
+        val dialogOverlays = LinkedHashSet<String>()
+        val uiStrings = LinkedHashSet<String>()
+
+        runCatching {
+            ZipFile(archiveFile).use { zip ->
+                val entries = zip.entries()
+                var arscEntry: java.util.zip.ZipEntry? = null
+                while (entries.hasMoreElements()) {
+                    val ze = entries.nextElement()
+                    if (ze.isDirectory) continue
+                    val name = ze.name
+                    val low = name.lowercase(Locale.US)
+                    if (low.startsWith("res/layout") && low.endsWith(".xml")) {
+                        val fileOnly = name.substringAfterLast('/')
+                        if (layouts.size < 48) layouts.add(fileOnly)
+                        if (low.contains("dialog") || low.contains("popup") || low.contains("overlay") ||
+                            low.contains("float") || low.contains("window") || low.contains("hvac") ||
+                            low.contains("setting") || low.contains("car") || low.contains("adas") ||
+                            low.contains("rvc") || low.contains("park") || low.contains("clima")
+                        ) {
+                            if (dialogOverlays.size < 32) dialogOverlays.add(fileOnly)
+                        }
+                    } else if (low == "resources.arsc" && ze.size in 16L..(8L * 1024L * 1024L)) {
+                        arscEntry = ze
+                    }
+                }
+                arscEntry?.let { ae ->
+                    val bytes = zip.getInputStream(ae).use { it.readBytes() }
+                    val parsed = runCatching { ArscTranslatorEngine.parseResourcesArsc(bytes) }.getOrNull()
+                    if (parsed != null) {
+                        for (s in parsed.entries) {
+                            val str = s.original.trim()
+                            if (str.length !in 2..72 || str.startsWith("res/")) continue
+                            val low = str.lowercase(Locale.US)
+                            val isAutoSettingText =
+                                UI_SETTING_TEXT_KEYWORDS.any { low.contains(it) }
+                            if (isAutoSettingText) {
+                                uiStrings.add(str)
+                                if (uiStrings.size >= 40) break
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        return ApkUiResourceSummary(
+            layoutFiles = layouts.toList(),
+            dialogAndOverlayLayouts = dialogOverlays.toList(),
+            carSettingsUiStrings = uiStrings.toList()
+        )
+    }
+
+    private val UI_SETTING_TEXT_KEYWORDS = listOf(
+        "hvac", "climate", "clima", "defrost", "seat", "mirror", "wiper", "door", "lock",
+        "light", "ambient", "adas", "lane", "park", "rvc", "tpms", "tire", "drive mode",
+        "comfort", "cluster", "vehicle", "car setting", "engmode", "canbus",
+        "климат", "обогрев", "зеркал", "двер", "свет", "подсвет", "ассист", "шин", "прибор", "авто",
+        "空调", "车门", "灯光", "后视镜", "驾驶辅助", "胎压", "座椅", "氛围灯", "雨刮", "设置"
+    )
 
     private fun descriptorToJavaName(desc: String): String {
         return if (desc.startsWith("L") && desc.endsWith(";") && desc.length > 2) {

@@ -25,6 +25,7 @@ import com.example.fwtool.BinarySearchEngine
 import com.example.fwtool.BinarySearchMode
 import com.example.fwtool.BinarySearchTargetDescriptor
 import com.example.fwtool.BootImgEngine
+import com.example.fwtool.CarAppLaunchEngine
 import com.example.fwtool.ClimateAppFinderEngine
 import com.example.fwtool.DebloatAnalyzer
 import com.example.fwtool.DebloatAppItem
@@ -44,6 +45,7 @@ import com.example.fwtool.FullFirmwareUnpacker
 import com.example.fwtool.HexRow
 import com.example.fwtool.ImgContainerKind
 import com.example.fwtool.ManifestPart
+import com.example.fwtool.MaxAppFinding
 import com.example.fwtool.MaxCategoryTab
 import com.example.fwtool.MaxVagAnalysisEngine
 import com.example.fwtool.McuCanFinderEngine
@@ -6479,6 +6481,171 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
     fun updateMaxSearchQuery(query: String) {
         _uiState.update { state ->
             state.copy(maxAnalysis = state.maxAnalysis.copy(searchQuery = query))
+        }
+    }
+
+    fun toggleMaxCarSettingsFilter() {
+        _uiState.update { state ->
+            val nextOnly = !state.maxAnalysis.onlyCarSettingsFilter
+            val nextTab = if (nextOnly &&
+                state.maxAnalysis.selectedTab != MaxCategoryTab.APPS &&
+                state.maxAnalysis.selectedTab != MaxCategoryTab.ALL_AND_RELATIONS &&
+                state.maxAnalysis.selectedTab != MaxCategoryTab.LOGIC_DEX
+            ) {
+                MaxCategoryTab.APPS
+            } else {
+                state.maxAnalysis.selectedTab
+            }
+            state.copy(
+                maxAnalysis = state.maxAnalysis.copy(
+                    onlyCarSettingsFilter = nextOnly,
+                    selectedTab = nextTab
+                )
+            )
+        }
+    }
+
+    fun openMaxAppPassport(appFinding: MaxAppFinding) {
+        val text = CarAppLaunchEngine.buildFiveSectionTechnicalReport(appFinding)
+        _uiState.update { state ->
+            state.copy(
+                maxAnalysis = state.maxAnalysis.copy(
+                    activePassportApp = appFinding,
+                    activePassportText = text
+                )
+            )
+        }
+    }
+
+    fun dismissMaxAppPassport() {
+        _uiState.update { state ->
+            state.copy(
+                maxAnalysis = state.maxAnalysis.copy(
+                    activePassportApp = null,
+                    activePassportText = null
+                )
+            )
+        }
+    }
+
+    fun prepareMaxSandboxApk(appFinding: MaxAppFinding) {
+        if (appFinding.artifactKind.equals("JAR", ignoreCase = true)) {
+            showMessage("JAR не является устанавливаемым APK — выберите APK из списка.")
+            return
+        }
+        if (_uiState.value.maxAnalysis.isPreparingSandbox) return
+        val app = getApplication<Application>()
+        val extraImgs = buildList {
+            addAll(_uiState.value.availableExt4Images)
+            _uiState.value.imgViewer?.imgFile?.let { add(it) }
+            workspaceImgDir(app).listFiles()?.filter { it.isFile && it.length() > 0L }?.let { addAll(it) }
+        }.distinctBy { it.absolutePath }
+
+        _uiState.update { state ->
+            state.copy(
+                maxAnalysis = state.maxAnalysis.copy(
+                    isPreparingSandbox = true,
+                    sandboxTargetPackage = appFinding.packageName,
+                    sandboxResult = null,
+                    sandboxError = null
+                )
+            )
+        }
+
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val workDir = FirmwareEngine.workDir(app)
+                    val sandboxDir = File(MaxVagAnalysisEngine.maxAnalysisDir(app), "sandbox_apks").apply { mkdirs() }
+                    val safePkg = appFinding.packageName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                        .ifBlank { "car_app" }
+                    val extractedRaw = File(sandboxDir, "${safePkg}_raw_tmp.apk")
+                    val outSandboxApk = File(sandboxDir, "${safePkg}_sandbox.apk")
+                    val keyDir = File(app.filesDir, "apk_signing_keys").apply { mkdirs() }
+                    try {
+                        val extracted = MaxVagAnalysisEngine.extractAppArchiveToFile(
+                            workDir = workDir,
+                            additionalImages = extraImgs,
+                            app = appFinding,
+                            destFile = extractedRaw
+                        )
+                        require(extracted && extractedRaw.exists() && extractedRaw.length() > 22L) {
+                            "Не удалось извлечь исходный APK (${appFinding.partition}:${appFinding.fullPath})"
+                        }
+                        CarAppLaunchEngine.prepareSandboxApk(
+                            sourceApkFile = extractedRaw,
+                            outApkFile = outSandboxApk,
+                            keyDir = keyDir,
+                            app = appFinding
+                        )
+                    } finally {
+                        if (extractedRaw.exists()) runCatching { extractedRaw.delete() }
+                    }
+                }
+            }
+
+            res.onSuccess { sandbox ->
+                _uiState.update { state ->
+                    state.copy(
+                        maxAnalysis = state.maxAnalysis.copy(
+                            isPreparingSandbox = false,
+                            sandboxTargetPackage = null,
+                            sandboxResult = sandbox,
+                            sandboxError = null
+                        ),
+                        logText = buildString {
+                            appendLine("[SANDBOX APK ГОТОВ] ${sandbox.packageName} -> ${sandbox.outputApkFile.name}")
+                            sandbox.appliedPatches.forEach { appendLine("  • $it") }
+                            appendLine("  Команда установки: ${sandbox.adbInstallCommand}")
+                            sandbox.adbLaunchCommands.drop(1).forEach { appendLine("  Запуск: $it") }
+                        }.trim(),
+                        snackbarMessage = "Sandbox APK собран и подписан: ${sandbox.outputApkFile.name}"
+                    )
+                }
+            }.onFailure { err ->
+                val msg = "Ошибка сборки Sandbox APK: ${err.message}"
+                _uiState.update { state ->
+                    state.copy(
+                        maxAnalysis = state.maxAnalysis.copy(
+                            isPreparingSandbox = false,
+                            sandboxTargetPackage = null,
+                            sandboxError = msg
+                        ),
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun dismissMaxSandboxDialog() {
+        _uiState.update { state ->
+            state.copy(
+                maxAnalysis = state.maxAnalysis.copy(
+                    sandboxResult = null,
+                    sandboxError = null
+                )
+            )
+        }
+    }
+
+    fun exportMaxSandboxApkToUri(uri: Uri) {
+        val sandbox = _uiState.value.maxAnalysis.sandboxResult ?: return
+        val app = getApplication<Application>()
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    require(sandbox.outputApkFile.exists()) { "Файл ${sandbox.outputApkFile.name} не найден" }
+                    app.contentResolver.openOutputStream(uri)?.use { out ->
+                        sandbox.outputApkFile.inputStream().use { inp -> inp.copyTo(out) }
+                    } ?: error("Не удалось открыть URI для записи APK")
+                }
+            }
+            res.onSuccess {
+                showMessage("Sandbox APK сохранён: ${sandbox.outputApkFile.name}")
+            }.onFailure { err ->
+                showMessage("Ошибка сохранения Sandbox APK: ${err.message}")
+            }
         }
     }
 

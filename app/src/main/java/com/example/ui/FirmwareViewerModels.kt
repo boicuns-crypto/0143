@@ -19,11 +19,13 @@ import com.example.fwtool.FirmwareDetectedType
 import com.example.fwtool.FirmwareFullMapResult
 import com.example.fwtool.FullUnpackSummary
 import com.example.fwtool.ManifestPart
+import com.example.fwtool.MaxAppFinding
 import com.example.fwtool.MaxCategoryTab
 import com.example.fwtool.MaxVagAnalysisReport
 import com.example.fwtool.McuCanScanSummary
 import com.example.fwtool.PayloadProps
 import com.example.fwtool.RamdiskCpioEntry
+import com.example.fwtool.SandboxApkResult
 import com.example.fwtool.TargetPackagesCollectionSummary
 import com.example.fwtool.UsefulArtifactsCollectionSummary
 import com.example.fwtool.ZipSectionEntry
@@ -239,6 +241,7 @@ data class FirmwareMapState(
 data class MaxAnalysisState(
     val selectedTab: MaxCategoryTab = MaxCategoryTab.ALL_AND_RELATIONS,
     val searchQuery: String = "",
+    val onlyCarSettingsFilter: Boolean = false,
     val isScanning: Boolean = false,
     val progress: Float? = null,
     val stageLabel: String = "",
@@ -246,6 +249,12 @@ data class MaxAnalysisState(
     val indexTxtFile: File? = null,
     val indexJsonFile: File? = null,
     val collectedDir: File? = null,
+    val activePassportApp: MaxAppFinding? = null,
+    val activePassportText: String? = null,
+    val isPreparingSandbox: Boolean = false,
+    val sandboxTargetPackage: String? = null,
+    val sandboxResult: SandboxApkResult? = null,
+    val sandboxError: String? = null,
     val error: String? = null
 )
 

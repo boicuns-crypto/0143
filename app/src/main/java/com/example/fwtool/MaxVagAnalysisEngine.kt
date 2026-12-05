@@ -42,7 +42,17 @@ data class MaxAppFinding(
     val declaredPermissions: List<String>,
     val manifestIntentActions: List<String>,
     val certificates: List<ApkCertificateInfo>,
-    val dexSignals: DexDeepSignals
+    val dexSignals: DexDeepSignals,
+    val minSdk: Int? = null,
+    val targetSdk: Int? = null,
+    val usesLibraries: List<ApkUsesLibraryDecl> = emptyList(),
+    val isCarSettingsApp: Boolean = false,
+    val carSettingsScore: Int = 0,
+    val carSettingsCategories: List<String> = emptyList(),
+    val carSettingsReasons: List<String> = emptyList(),
+    val uiLayouts: List<String> = emptyList(),
+    val uiDialogsAndOverlays: List<String> = emptyList(),
+    val uiCarStrings: List<String> = emptyList()
 )
 
 data class MaxCertGroup(
@@ -550,13 +560,31 @@ object MaxVagAnalysisEngine {
                     manifest?.packageName?.let { pathPkgKeywords.addAll(matchVagAutoKeywords(it)) }
                     manifest?.sharedUserId?.let { pathPkgKeywords.addAll(matchVagAutoKeywords(it)) }
                     manifest?.appLabel?.let { pathPkgKeywords.addAll(matchVagAutoKeywords(it)) }
+                    manifest?.activities?.forEach { pathPkgKeywords.addAll(matchVagAutoKeywords(it.name)) }
                     manifest?.services?.forEach { pathPkgKeywords.addAll(matchVagAutoKeywords(it.name)) }
                     manifest?.receivers?.forEach { pathPkgKeywords.addAll(matchVagAutoKeywords(it.name)) }
                     manifest?.providers?.forEach { pathPkgKeywords.addAll(matchVagAutoKeywords(it.name)) }
                     manifest?.intentActions?.forEach { pathPkgKeywords.addAll(matchVagAutoKeywords(it)) }
+                    manifest?.usesLibraries?.forEach { pathPkgKeywords.addAll(matchVagAutoKeywords(it.name)) }
+                    manifest?.usesPermissions?.forEach {
+                        if (it.startsWith("android.car.permission.")) pathPkgKeywords.add("car")
+                    }
+
+                    val hasCarOrSettingsHint = hasCarSettingsManifestOrPathHint(ref.path, manifest)
+                    val uiResources = if (!isJar && (pathPkgKeywords.isNotEmpty() || hasCarOrSettingsHint || isLikelyAutoPartitionOrPath(ref.path))) {
+                        MaxApkDeepParser.extractUiResourceSummary(localArchive)
+                    } else {
+                        ApkUiResourceSummary()
+                    }
+                    val hasUiCarHint = uiResources.carSettingsUiStrings.isNotEmpty() ||
+                        uiResources.dialogAndOverlayLayouts.any { l ->
+                            val low = l.lowercase(Locale.US)
+                            low.contains("hvac") || low.contains("car") || low.contains("adas") ||
+                                low.contains("clima") || low.contains("rvc") || low.contains("park")
+                        }
 
                     val needDexBeforeDecision = pathPkgKeywords.isEmpty() &&
-                        (isJar || isLikelyAutoPartitionOrPath(ref.path))
+                        (isJar || hasUiCarHint || hasCarOrSettingsHint || isLikelyAutoPartitionOrPath(ref.path))
                     val dexSignals = if (pathPkgKeywords.isNotEmpty() || needDexBeforeDecision) {
                         MaxApkDeepParser.analyzeDexArchive(
                             archiveFile = localArchive,
@@ -565,12 +593,6 @@ object MaxVagAnalysisEngine {
                         )
                     } else {
                         DexDeepSignals()
-                    }
-
-                    if (pathPkgKeywords.isEmpty() && dexSignals.matchedPackageDescriptors.isEmpty() &&
-                        dexSignals.cameraAndMcuSignals.isEmpty() && dexSignals.vhalReferences.isEmpty()
-                    ) {
-                        return@forEachIndexed
                     }
 
                     dexSignals.matchedPackageDescriptors.forEach { d ->
@@ -583,12 +605,36 @@ object MaxVagAnalysisEngine {
                     if (dexSignals.cameraAndMcuSignals.any { it.contains("mcu", ignoreCase = true) }) {
                         pathPkgKeywords.add("mcu")
                     }
-                    if (pathPkgKeywords.isEmpty()) return@forEachIndexed
+                    if (dexSignals.carSettingAndCanSignals.isNotEmpty()) {
+                        pathPkgKeywords.add("carsetting")
+                    }
 
-                    val certs = MaxApkDeepParser.extractCertificates(localArchive)
-                    val pkgName = manifest?.packageName?.takeIf { it.isNotBlank() }
+                    val prelimPkgName = manifest?.packageName?.takeIf { it.isNotBlank() }
                         ?: dexSignals.matchedPackageDescriptors.firstOrNull()
                         ?: fileName.removeSuffix(".apk").removeSuffix(".jar").removeSuffix(".bak")
+
+                    val carSettingsClass = if (!isJar) {
+                        CarAppLaunchEngine.classifyCarSettings(
+                            packageName = prelimPkgName,
+                            fullPath = ref.path,
+                            manifest = manifest,
+                            dexSignals = dexSignals,
+                            uiResources = uiResources
+                        )
+                    } else {
+                        CarSettingsClassification(false, 0, emptyList(), emptyList())
+                    }
+
+                    if (carSettingsClass.isCarSettingsApp) {
+                        pathPkgKeywords.add("carsetting")
+                    }
+
+                    if (pathPkgKeywords.isEmpty() && !carSettingsClass.isCarSettingsApp) {
+                        return@forEachIndexed
+                    }
+
+                    val certs = MaxApkDeepParser.extractCertificates(localArchive)
+                    val pkgName = prelimPkgName
 
                     val finding = MaxAppFinding(
                         artifactKind = if (isJar) "JAR" else "APK",
@@ -610,13 +656,28 @@ object MaxVagAnalysisEngine {
                         declaredPermissions = manifest?.declaredPermissions.orEmpty(),
                         manifestIntentActions = manifest?.intentActions.orEmpty(),
                         certificates = certs,
-                        dexSignals = dexSignals
+                        dexSignals = dexSignals,
+                        minSdk = manifest?.minSdk,
+                        targetSdk = manifest?.targetSdk,
+                        usesLibraries = manifest?.usesLibraries.orEmpty(),
+                        isCarSettingsApp = carSettingsClass.isCarSettingsApp,
+                        carSettingsScore = carSettingsClass.score,
+                        carSettingsCategories = carSettingsClass.categories,
+                        carSettingsReasons = carSettingsClass.reasons,
+                        uiLayouts = uiResources.layoutFiles,
+                        uiDialogsAndOverlays = uiResources.dialogAndOverlayLayouts,
+                        uiCarStrings = uiResources.carSettingsUiStrings
                     )
                     appFindings.add(finding)
+                    val copyReason = if (finding.isCarSettingsApp) {
+                        "Настройки авто [${finding.carSettingsCategories.joinToString(", ")}] (${finding.matchedKeywords.joinToString(", ")})"
+                    } else {
+                        "Совпадение VAG/авто (${finding.matchedKeywords.joinToString(", ")})"
+                    }
                     addCopyCandidate(
                         ref = ref,
                         category = finding.artifactKind,
-                        reason = "Совпадение VAG/авто (${finding.matchedKeywords.joinToString(", ")})"
+                        reason = copyReason
                     )
                 } finally {
                     if (localArchive.exists()) runCatching { localArchive.delete() }
@@ -1587,13 +1648,15 @@ object MaxVagAnalysisEngine {
         appendLine("2. БЛОК А — VAG И АВТО-ПРИЛОЖЕНИЯ (APK / JAR):")
         appendLine("------------------------------------------------")
         report.appFindings.forEach { app ->
-            appendLine("• [${app.artifactKind}] ${app.packageName} (${app.partition}:${app.fullPath})")
-            appendLine("   ver=${app.versionName} (${app.versionCode ?: "-"}) | sharedUserId=${app.sharedUserId ?: "—"} | keyWords=${app.matchedKeywords.joinToString(",")}")
+            val carBadge = if (app.isCarSettingsApp) " [НАСТРОЙКИ АВТО: ${app.carSettingsScore} — ${app.carSettingsCategories.joinToString(", ")}]" else ""
+            appendLine("• [${app.artifactKind}] ${app.packageName} (${app.partition}:${app.fullPath})$carBadge")
+            appendLine("   ver=${app.versionName} (${app.versionCode ?: "-"}) | minSdk=${app.minSdk ?: "-"} | targetSdk=${app.targetSdk ?: "-"} | sharedUserId=${app.sharedUserId ?: "—"} | keyWords=${app.matchedKeywords.joinToString(",")}")
             appendLine("   Компоненты: Activity=${app.activities.size}, Service=${app.services.size}, Receiver=${app.receivers.size}, Provider=${app.providers.size}, meta-data=${app.metaData.size}")
             if (app.services.isNotEmpty()) appendLine("   Services: ${app.services.joinToString(", ") { it.name }}")
             if (app.receivers.isNotEmpty()) appendLine("   Receivers: ${app.receivers.joinToString(", ") { it.name }}")
             if (app.providers.isNotEmpty()) appendLine("   Providers: ${app.providers.joinToString(", ") { "${it.name}${it.authorities?.let { a -> "[$a]" }.orEmpty()}" }}")
             if (app.metaData.isNotEmpty()) appendLine("   Meta-data: ${app.metaData.joinToString(", ") { "${it.name}=${it.value}" }}")
+            if (app.uiDialogsAndOverlays.isNotEmpty()) appendLine("   UI Layouts/Dialogs: ${app.uiDialogsAndOverlays.joinToString(", ")}")
             if (app.dexSignals.dexFilesCount > 0) {
                 appendLine("   DEX(${app.dexSignals.dexFilesCount}): libs=${app.dexSignals.loadedNativeLibs}, jni=${app.dexSignals.jniNativeMethods.size}, aidl=${app.dexSignals.aidlInterfaces}, vhal=${app.dexSignals.vhalReferences}, ipc=${app.dexSignals.socketsAndSerial}, uris=${app.dexSignals.contentUris}, intents=${app.dexSignals.intentActions}")
             }
@@ -1699,6 +1762,11 @@ object MaxVagAnalysisEngine {
             sb.append("      \"versionName\": ").append(jsonStr(app.versionName)).append(",\n")
             sb.append("      \"versionCode\": ").append(app.versionCode?.toString() ?: "null").append(",\n")
             sb.append("      \"sharedUserId\": ").append(app.sharedUserId?.let { jsonStr(it) } ?: "null").append(",\n")
+            sb.append("      \"minSdk\": ").append(app.minSdk?.toString() ?: "null").append(",\n")
+            sb.append("      \"targetSdk\": ").append(app.targetSdk?.toString() ?: "null").append(",\n")
+            sb.append("      \"isCarSettingsApp\": ").append(app.isCarSettingsApp).append(",\n")
+            sb.append("      \"carSettingsScore\": ").append(app.carSettingsScore).append(",\n")
+            sb.append("      \"carSettingsCategories\": ").append(jsonStrArray(app.carSettingsCategories)).append(",\n")
             sb.append("      \"matchedKeywords\": ").append(jsonStrArray(app.matchedKeywords)).append(",\n")
             sb.append("      \"services\": ").append(jsonStrArray(app.services.map { it.name })).append(",\n")
             sb.append("      \"receivers\": ").append(jsonStrArray(app.receivers.map { it.name })).append(",\n")
@@ -1987,6 +2055,154 @@ object MaxVagAnalysisEngine {
         val sdf = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
         sdf.timeZone = TimeZone.getTimeZone("UTC")
         return sdf.format(Date())
+    }
+
+    private fun hasCarSettingsManifestOrPathHint(path: String, manifest: ApkDeepManifestInfo?): Boolean {
+        val blob = buildString {
+            append(path).append(' ')
+            manifest?.packageName?.let { append(it).append(' ') }
+            manifest?.appLabel?.let { append(it).append(' ') }
+            manifest?.activities?.forEach { append(it.name).append(' ') }
+            manifest?.services?.forEach { append(it.name).append(' ') }
+        }.lowercase(Locale.US)
+        val hints = listOf(
+            "carsetting", "car_setting", "vehiclesetting", "carcontrol", "carinfo",
+            "hvac", "clima", "climate", "defrost", "adas", "rvc", "avm", "tpms",
+            "engmode", "ambient", "drivemode", "comfort", "cluster", "svadapter"
+        )
+        if (hints.any { blob.contains(it) }) return true
+        // Также проверяем Activity с "setting" внутри OEM-пакетов или если есть car/hvac/can признаки
+        if (manifest?.activities.orEmpty().any {
+                val n = it.name.lowercase(Locale.US)
+                n.contains("setting") || n.contains("car") || n.contains("vehicle")
+            } && !blob.contains("com.android.settings")
+        ) {
+            return true
+        }
+        return false
+    }
+
+    /**
+     * Извлекает один конкретный APK/JAR из скопированных артефактов max_analysis/collected_files,
+     * распакованных каталогов или напрямую из образов EXT4 / EROFS / Sparse / Super.
+     */
+    fun extractAppArchiveToFile(
+        workDir: File,
+        additionalImages: List<File>,
+        app: MaxAppFinding,
+        destFile: File
+    ): Boolean {
+        destFile.parentFile?.mkdirs()
+        if (destFile.exists()) destFile.delete()
+
+        val relNormalized = app.fullPath.trimStart('/')
+        // 1. Уже скопированный файл в collected_files
+        val collectedCandidate = File(
+            File(File(workDir, MAX_DIR_NAME), COLLECTED_DIR_NAME),
+            "${sanitizeSeg(app.partition)}/$relNormalized"
+        )
+        if (collectedCandidate.exists() && collectedCandidate.isFile && collectedCandidate.length() > 0L) {
+            collectedCandidate.copyTo(destFile, overwrite = true)
+            return destFile.exists() && destFile.length() > 0L
+        }
+
+        // 2. Прямой файл в unpacked_all
+        val unpackedDir = File(workDir, FullFirmwareUnpacker.UNPACKED_ALL_DIR_NAME)
+        val diskCandidates = listOf(
+            File(unpackedDir, relNormalized),
+            File(File(unpackedDir, app.partition), relNormalized)
+        )
+        diskCandidates.firstOrNull { it.exists() && it.isFile && it.length() > 0L }?.let { f ->
+            f.copyTo(destFile, overwrite = true)
+            return destFile.exists() && destFile.length() > 0L
+        }
+
+        // 3. Поиск внутри EXT4 / EROFS / Sparse / Super образов
+        val probeDir = File(workDir, ".max_extract_single_tmp_${System.nanoTime()}").apply { mkdirs() }
+        try {
+            val candidateImages = linkedMapOf<String, File>()
+            listOf(
+                unpackedDir,
+                File(workDir, "parts"),
+                File(workDir, "img_viewer"),
+                File(workDir, "payload_extract"),
+                File(workDir, "firmware_map_inputs")
+            ).forEach { dir ->
+                if (dir.exists() && dir.isDirectory) {
+                    dir.walkTopDown()
+                        .filter { it.isFile && it.length() > 0L }
+                        .forEach { f ->
+                            val low = f.name.lowercase(Locale.US)
+                            if (low.endsWith(".img") || low.endsWith(".bin")) {
+                                candidateImages.putIfAbsent(f.absolutePath, f)
+                            }
+                        }
+                }
+            }
+            additionalImages
+                .filter { it.exists() && it.isFile && it.length() > 0L }
+                .forEach { candidateImages.putIfAbsent(it.absolutePath, it) }
+
+            val resolvedFsTargets = mutableListOf<Pair<String, File>>()
+            val dummyStatuses = mutableListOf<MaxPartitionStatus>()
+            val dummyDaemons = mutableListOf<MaxInitDaemonFinding>()
+            val dummyDevs = mutableListOf<MaxDevNodeFinding>()
+            val dummyProps = mutableListOf<MaxPropFinding>()
+            val dummySelinux = mutableListOf<MaxXmlPrivilegeFinding>()
+
+            candidateImages.values.forEach { imgFile ->
+                inspectCandidateContainer(
+                    file = imgFile,
+                    displayPartName = normalizePartitionName(imgFile.name),
+                    probeDir = probeDir,
+                    resolvedFsTargets = resolvedFsTargets,
+                    partitionStatuses = dummyStatuses,
+                    initDaemonList = dummyDaemons,
+                    devNodeList = dummyDevs,
+                    propList = dummyProps,
+                    selinuxList = dummySelinux
+                )
+            }
+
+            // Приоритет — целевой раздел app.partition
+            val orderedTargets = resolvedFsTargets.sortedByDescending { (p, _) ->
+                if (p.equals(app.partition, ignoreCase = true)) 1 else 0
+            }
+
+            for ((_, fsFile) in orderedTargets) {
+                when {
+                    runCatching { Ext4Engine.isExt4Image(fsFile) }.getOrDefault(false) -> {
+                        val sb = runCatching { Ext4Engine.parseSuperblock(fsFile) }.getOrNull() ?: continue
+                        val entries = runCatching { Ext4Engine.walkAllFiles(fsFile, sb) }.getOrNull().orEmpty()
+                        val match = entries.firstOrNull { e ->
+                            !e.isDir && (e.fullPath.equals(app.fullPath, ignoreCase = true) ||
+                                e.fullPath.trimStart('/').equals(relNormalized, ignoreCase = true))
+                        }
+                        if (match != null) {
+                            Ext4Engine.extractEntryToTempFile(fsFile, sb, match, destFile)
+                            if (destFile.exists() && destFile.length() > 0L) return true
+                        }
+                    }
+                    MaxPartitionScanner.isErofsImage(fsFile) -> {
+                        val sb = MaxPartitionScanner.parseErofsSuperblock(fsFile) ?: continue
+                        val entries = runCatching { MaxPartitionScanner.walkErofsAllFiles(fsFile, sb) }
+                            .getOrNull().orEmpty()
+                        val match = entries.firstOrNull { e ->
+                            !e.isDir && (e.fullPath.equals(app.fullPath, ignoreCase = true) ||
+                                e.fullPath.trimStart('/').equals(relNormalized, ignoreCase = true))
+                        }
+                        if (match != null) {
+                            if (MaxPartitionScanner.extractErofsEntryToFile(fsFile, sb, match, destFile)) {
+                                return true
+                            }
+                        }
+                    }
+                }
+            }
+            return false
+        } finally {
+            runCatching { probeDir.deleteRecursively() }
+        }
     }
 
     private fun cleanDir(dir: File) {

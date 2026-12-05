@@ -28,8 +28,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccountTree
 import androidx.compose.material.icons.rounded.Apps
+import androidx.compose.material.icons.rounded.Build
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.DeveloperBoard
 import androidx.compose.material.icons.rounded.DirectionsCar
 import androidx.compose.material.icons.rounded.FileDownload
@@ -42,6 +45,7 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.AlertDialog
@@ -49,6 +53,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -77,6 +82,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import com.example.R
+import com.example.fwtool.CarAppLaunchEngine
 import com.example.fwtool.MaxAppFinding
 import com.example.fwtool.MaxCategoryTab
 import com.example.fwtool.MaxCertGroup
@@ -87,6 +93,7 @@ import com.example.fwtool.MaxPartitionStatus
 import com.example.fwtool.MaxPropFinding
 import com.example.fwtool.MaxRelationChain
 import com.example.fwtool.MaxXmlPrivilegeFinding
+import com.example.fwtool.SandboxApkResult
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import java.io.File
 import java.util.Locale
@@ -98,6 +105,7 @@ fun MaxAnalysisScreen(
     availableImagesCount: Int,
     onSelectCategory: (MaxCategoryTab) -> Unit,
     onSearchQueryChange: (String) -> Unit,
+    onToggleCarSettingsFilter: () -> Unit,
     onStartAnalysis: () -> Unit,
     onStopAnalysis: () -> Unit,
     onExportReportsToWorkspace: () -> Unit,
@@ -105,6 +113,11 @@ fun MaxAnalysisScreen(
     onSaveIndexTxtToUri: () -> Unit,
     onSaveIndexJsonToUri: () -> Unit,
     onSaveCollectedZipToUri: () -> Unit,
+    onOpenAppPassport: (MaxAppFinding) -> Unit,
+    onDismissPassport: () -> Unit,
+    onPrepareSandboxApk: (MaxAppFinding) -> Unit,
+    onDismissSandboxDialog: () -> Unit,
+    onSaveSandboxApkToUri: (String) -> Unit,
     onCopyText: (String) -> Unit
 ) {
     val context = LocalContext.current
@@ -113,28 +126,50 @@ fun MaxAnalysisScreen(
 
     val report = state.report
     val q = state.searchQuery.trim().lowercase(Locale.US)
+    val carSettingsCount = remember(report) {
+        report?.appFindings.orEmpty().count { it.isCarSettingsApp }
+    }
+    val carSettingsPkgKeys = remember(report) {
+        report?.appFindings.orEmpty()
+            .filter { it.isCarSettingsApp }
+            .map { "${it.partition}:${it.fullPath}" }
+            .toSet()
+    }
 
-    val filteredRelations = remember(report, q) {
+    val filteredRelations = remember(report, q, state.onlyCarSettingsFilter, carSettingsPkgKeys) {
         report?.relationChains.orEmpty().filter { ch ->
-            q.isEmpty() ||
-                ch.packageName.lowercase(Locale.US).contains(q) ||
-                ch.appPath.lowercase(Locale.US).contains(q) ||
-                ch.certSha256.orEmpty().lowercase(Locale.US).contains(q) ||
-                ch.nativeLibs.any { it.lowercase(Locale.US).contains(q) } ||
-                ch.deviceNodes.any { it.lowercase(Locale.US).contains(q) } ||
-                ch.canMcuAndIpc.any { it.lowercase(Locale.US).contains(q) }
+            (!state.onlyCarSettingsFilter || ch.appPath in carSettingsPkgKeys) && (
+                q.isEmpty() ||
+                    ch.packageName.lowercase(Locale.US).contains(q) ||
+                    ch.appPath.lowercase(Locale.US).contains(q) ||
+                    ch.certSha256.orEmpty().lowercase(Locale.US).contains(q) ||
+                    ch.nativeLibs.any { it.lowercase(Locale.US).contains(q) } ||
+                    ch.deviceNodes.any { it.lowercase(Locale.US).contains(q) } ||
+                    ch.canMcuAndIpc.any { it.lowercase(Locale.US).contains(q) }
+                )
         }
     }
 
-    val filteredApps = remember(report, q) {
-        report?.appFindings.orEmpty().filter { app ->
-            q.isEmpty() ||
-                app.packageName.lowercase(Locale.US).contains(q) ||
-                app.fullPath.lowercase(Locale.US).contains(q) ||
-                app.partition.lowercase(Locale.US).contains(q) ||
-                app.sharedUserId.orEmpty().lowercase(Locale.US).contains(q) ||
-                app.matchedKeywords.any { it.lowercase(Locale.US).contains(q) }
-        }
+    val filteredApps = remember(report, q, state.onlyCarSettingsFilter) {
+        report?.appFindings.orEmpty()
+            .filter { app ->
+                (!state.onlyCarSettingsFilter || app.isCarSettingsApp) && (
+                    q.isEmpty() ||
+                        app.packageName.lowercase(Locale.US).contains(q) ||
+                        app.fullPath.lowercase(Locale.US).contains(q) ||
+                        app.partition.lowercase(Locale.US).contains(q) ||
+                        app.sharedUserId.orEmpty().lowercase(Locale.US).contains(q) ||
+                        app.carSettingsCategories.any { it.lowercase(Locale.US).contains(q) } ||
+                        app.matchedKeywords.any { it.lowercase(Locale.US).contains(q) }
+                    )
+            }
+            .let { list ->
+                if (state.onlyCarSettingsFilter) {
+                    list.sortedByDescending { it.carSettingsScore }
+                } else {
+                    list
+                }
+            }
     }
 
     val filteredCertGroups = remember(report, q) {
@@ -505,6 +540,20 @@ fun MaxAnalysisScreen(
                             .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
+                        FilterChip(
+                            selected = state.onlyCarSettingsFilter,
+                            onClick = onToggleCarSettingsFilter,
+                            leadingIcon = {
+                                Icon(Icons.Rounded.Tune, contentDescription = null, modifier = Modifier.size(16.dp))
+                            },
+                            label = {
+                                Text("Настройки авто ($carSettingsCount)", fontSize = 11.5.sp, maxLines = 1)
+                            },
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("max_car_settings_chip")
+                        )
+
                         MaxCategoryTab.entries.forEach { tab ->
                             val count = when (tab) {
                                 MaxCategoryTab.ALL_AND_RELATIONS -> filteredRelations.size
@@ -545,11 +594,24 @@ fun MaxAnalysisScreen(
                 MaxCategoryTab.APPS -> {
                     if (filteredApps.isEmpty()) {
                         item(key = "empty_apps") {
-                            MaxEmptyFilterCard("VAG и авто-пакеты (APK/JAR) по текущему фильтру не найдены.")
+                            MaxEmptyFilterCard(
+                                if (state.onlyCarSettingsFilter) {
+                                    "Приложения настроек авто / климата / ADAS по текущему фильтру не найдены."
+                                } else {
+                                    "VAG и авто-пакеты (APK/JAR) по текущему фильтру не найдены."
+                                }
+                            )
                         }
                     } else {
                         itemsIndexed(filteredApps, key = { i, a -> "app_${i}_${a.partition}_${a.fullPath}" }) { _, app ->
-                            MaxAppFindingCard(app = app, onCopyText = onCopyText)
+                            val isPreparingThis = state.isPreparingSandbox && state.sandboxTargetPackage == app.packageName
+                            MaxAppFindingCard(
+                                app = app,
+                                isPreparingSandbox = isPreparingThis,
+                                onOpenPassport = { onOpenAppPassport(app) },
+                                onPrepareSandbox = { onPrepareSandboxApk(app) },
+                                onCopyText = onCopyText
+                            )
                         }
                     }
                 }
@@ -661,6 +723,76 @@ fun MaxAnalysisScreen(
             },
             dismissButton = {
                 TextButton(onClick = { previewText = null }) {
+                    Text(stringResource(R.string.action_close))
+                }
+            }
+        )
+    }
+
+    val passportApp = state.activePassportApp
+    val passportText = state.activePassportText
+    if (passportApp != null && passportText != null) {
+        val adbBlock = remember(passportApp) {
+            CarAppLaunchEngine.buildAdbLaunchCommands(passportApp).joinToString("\n")
+        }
+        AlertDialog(
+            onDismissRequest = onDismissPassport,
+            title = {
+                Text(
+                    text = "Паспорт APK: ${passportApp.packageName}",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 440.dp)
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    Text(
+                        text = passportText,
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontSize = 10.5.sp
+                    )
+                }
+            },
+            confirmButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    TextButton(onClick = { onCopyText(adbBlock) }) {
+                        Text("Копировать ADB")
+                    }
+                    TextButton(onClick = { onCopyText(passportText) }) {
+                        Text(stringResource(R.string.zip_text_copy))
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = onDismissPassport) {
+                    Text(stringResource(R.string.action_close))
+                }
+            }
+        )
+    }
+
+    state.sandboxResult?.let { sandbox ->
+        MaxSandboxResultDialog(
+            sandbox = sandbox,
+            onCopyText = onCopyText,
+            onSaveApk = { onSaveSandboxApkToUri(sandbox.outputApkFile.name) },
+            onShareApk = { shareMaxApkFile(context, sandbox.outputApkFile) },
+            onDismiss = onDismissSandboxDialog
+        )
+    }
+
+    state.sandboxError?.let { errText ->
+        AlertDialog(
+            onDismissRequest = onDismissSandboxDialog,
+            title = { Text("Ошибка Sandbox APK", style = MaterialTheme.typography.titleSmall) },
+            text = { Text(errText, style = MaterialTheme.typography.bodySmall) },
+            confirmButton = {
+                TextButton(onClick = onDismissSandboxDialog) {
                     Text(stringResource(R.string.action_close))
                 }
             }
@@ -813,13 +945,30 @@ private fun MaxRelationChainCard(chain: MaxRelationChain, onCopyText: (String) -
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun MaxAppFindingCard(app: MaxAppFinding, onCopyText: (String) -> Unit) {
+private fun MaxAppFindingCard(
+    app: MaxAppFinding,
+    isPreparingSandbox: Boolean,
+    onOpenPassport: () -> Unit,
+    onPrepareSandbox: () -> Unit,
+    onCopyText: (String) -> Unit
+) {
     var expanded by remember { mutableStateOf(false) }
     Card(
         modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+        colors = CardDefaults.cardColors(
+            containerColor = if (app.isCarSettingsApp) {
+                MaterialTheme.colorScheme.surfaceContainerLow
+            } else {
+                MaterialTheme.colorScheme.surface
+            }
+        ),
+        border = BorderStroke(
+            width = if (app.isCarSettingsApp) 1.5.dp else 1.dp,
+            color = if (app.isCarSettingsApp) MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
+            else MaterialTheme.colorScheme.outlineVariant
+        )
     ) {
         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
             Row(
@@ -829,7 +978,12 @@ private fun MaxAppFindingCard(app: MaxAppFinding, onCopyText: (String) -> Unit) 
                     .heightIn(min = 48.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(Icons.Rounded.Apps, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
+                Icon(
+                    imageVector = if (app.isCarSettingsApp) Icons.Rounded.Tune else Icons.Rounded.Apps,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(20.dp)
+                )
                 Spacer(Modifier.width(8.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
@@ -838,7 +992,7 @@ private fun MaxAppFindingCard(app: MaxAppFinding, onCopyText: (String) -> Unit) 
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "${app.partition}:${app.fullPath} • v${app.versionName} (${app.versionCode ?: "—"})",
+                        text = "${app.partition}:${app.fullPath} • v${app.versionName} (${app.versionCode ?: "—"}) • SDK ${app.minSdk ?: "—"}/${app.targetSdk ?: "—"}",
                         fontFamily = JetBrainsMonoFontFamily,
                         fontSize = 10.5.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -848,6 +1002,22 @@ private fun MaxAppFindingCard(app: MaxAppFinding, onCopyText: (String) -> Unit) 
                     Icon(Icons.Rounded.ContentCopy, stringResource(R.string.cd_copy), Modifier.size(18.dp))
                 }
             }
+            if (app.isCarSettingsApp) {
+                Surface(
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "НАСТРОЙКИ АВТО (${app.carSettingsScore}): ${app.carSettingsCategories.joinToString(" • ")}",
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                    )
+                }
+            }
             Text(
                 text = "Ключи: ${app.matchedKeywords.joinToString(", ")}${app.sharedUserId?.let { " | sharedUserId=$it" }.orEmpty()}",
                 fontFamily = JetBrainsMonoFontFamily,
@@ -855,7 +1025,7 @@ private fun MaxAppFindingCard(app: MaxAppFinding, onCopyText: (String) -> Unit) 
                 color = MaterialTheme.colorScheme.primary
             )
             Text(
-                text = "Activity=${app.activities.size} • Service=${app.services.size} • Receiver=${app.receivers.size} • Provider=${app.providers.size} • meta-data=${app.metaData.size}",
+                text = "Activity=${app.activities.size} • Service=${app.services.size} • Receiver=${app.receivers.size} • Provider=${app.providers.size} • libs=${app.usesLibraries.size}",
                 fontFamily = JetBrainsMonoFontFamily,
                 fontSize = 10.5.sp
             )
@@ -873,8 +1043,48 @@ private fun MaxAppFindingCard(app: MaxAppFinding, onCopyText: (String) -> Unit) 
                     if (app.activities.isNotEmpty()) {
                         Text("Activities: ${app.activities.take(12).joinToString { it.name }}", fontFamily = JetBrainsMonoFontFamily, fontSize = 10.sp)
                     }
+                    if (app.uiDialogsAndOverlays.isNotEmpty()) {
+                        Text("Layouts/Dialogs: ${app.uiDialogsAndOverlays.take(10).joinToString()}", fontFamily = JetBrainsMonoFontFamily, fontSize = 10.sp)
+                    }
                     if (app.metaData.isNotEmpty()) {
                         Text("meta-data: ${app.metaData.take(12).joinToString { "${it.name}=${it.value}" }}", fontFamily = JetBrainsMonoFontFamily, fontSize = 10.sp)
+                    }
+                }
+            }
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp)
+            ) {
+                FilledTonalButton(
+                    onClick = onOpenPassport,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("max_app_passport_${app.packageName}")
+                ) {
+                    Icon(Icons.Rounded.Description, null, Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Отчёт / Запуск (5 п.)", fontSize = 11.5.sp)
+                }
+                if (!app.artifactKind.equals("JAR", ignoreCase = true)) {
+                    OutlinedButton(
+                        onClick = onPrepareSandbox,
+                        enabled = !isPreparingSandbox,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("max_app_sandbox_${app.packageName}")
+                    ) {
+                        if (isPreparingSandbox) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        } else {
+                            Icon(Icons.Rounded.Build, null, Modifier.size(16.dp))
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (isPreparingSandbox) "Сборка…" else "Sandbox APK", fontSize = 11.5.sp)
                     }
                 }
             }
@@ -1089,12 +1299,152 @@ private fun MaxEmptyFilterCard(text: String) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun MaxSandboxResultDialog(
+    sandbox: SandboxApkResult,
+    onCopyText: (String) -> Unit,
+    onSaveApk: () -> Unit,
+    onShareApk: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val allAdbCommands = remember(sandbox) {
+        (listOf(sandbox.adbInstallCommand) + sandbox.adbLaunchCommands.drop(1)).joinToString("\n")
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(Icons.Rounded.CheckCircle, null, tint = MaterialTheme.colorScheme.primary)
+                Column {
+                    Text(
+                        text = "Sandbox APK готов: ${sandbox.packageName}",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "${sandbox.outputApkFile.name} • ${sandbox.versionLabel}",
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontSize = 10.5.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 420.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "Применённые патчи для запуска без OEM-подписи:",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold
+                )
+                sandbox.appliedPatches.forEach { p ->
+                    Text("• $p", fontFamily = JetBrainsMonoFontFamily, fontSize = 10.5.sp)
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Text(
+                    text = "Что может потребовать эмуляции (Mock) при старте:",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold
+                )
+                sandbox.remainingBlockers.forEach { b ->
+                    Text("• $b", fontFamily = JetBrainsMonoFontFamily, fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Text(
+                    text = "Команды установки и запуска (ADB / эмулятор):",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold
+                )
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = allAdbCommands,
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontSize = 10.sp,
+                        modifier = Modifier.padding(8.dp)
+                    )
+                }
+
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    FilledTonalButton(
+                        onClick = onSaveApk,
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("max_sandbox_save_apk_button")
+                    ) {
+                        Icon(Icons.Rounded.FileDownload, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Сохранить APK", fontSize = 11.5.sp)
+                    }
+                    OutlinedButton(
+                        onClick = onShareApk,
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("max_sandbox_share_apk_button")
+                    ) {
+                        Icon(Icons.Rounded.Share, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Поделиться", fontSize = 11.5.sp)
+                    }
+                    OutlinedButton(
+                        onClick = { onCopyText(allAdbCommands) },
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("max_sandbox_copy_adb_button")
+                    ) {
+                        Icon(Icons.Rounded.ContentCopy, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Копировать ADB", fontSize = 11.5.sp)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.action_close))
+            }
+        }
+    )
+}
+
 private fun shareMaxReportFile(context: Context, file: File) {
     runCatching {
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
         val mime = if (file.name.endsWith(".json", ignoreCase = true)) "application/json" else "text/plain"
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = mime
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, file.name)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(intent, file.name))
+    }
+}
+
+private fun shareMaxApkFile(context: Context, file: File) {
+    runCatching {
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "application/vnd.android.package-archive"
             putExtra(Intent.EXTRA_STREAM, uri)
             putExtra(Intent.EXTRA_SUBJECT, file.name)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)

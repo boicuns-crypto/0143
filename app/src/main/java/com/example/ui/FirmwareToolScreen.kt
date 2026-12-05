@@ -480,6 +480,12 @@ fun FirmwareToolScreen(
         if (uri != null) viewModel.exportMaxCollectedZipToUri(uri)
     }
 
+    val saveMaxSandboxApkLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/vnd.android.package-archive")
+    ) { uri ->
+        if (uri != null) viewModel.exportMaxSandboxApkToUri(uri)
+    }
+
     val copyToClipboard: (String) -> Unit = { text ->
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboard.setPrimaryClip(ClipData.newPlainText("Firmware Bin Tool", text))
@@ -775,6 +781,7 @@ fun FirmwareToolScreen(
                                 availableImagesCount = state.availableExt4Images.size,
                                 onSelectCategory = viewModel::selectMaxCategory,
                                 onSearchQueryChange = viewModel::updateMaxSearchQuery,
+                                onToggleCarSettingsFilter = viewModel::toggleMaxCarSettingsFilter,
                                 onStartAnalysis = { viewModel.startMaxAnalysis(copyCollectedArtifacts = true) },
                                 onStopAnalysis = viewModel::stopMaxAnalysis,
                                 onExportReportsToWorkspace = viewModel::exportMaxReportsToWorkspace,
@@ -782,6 +789,11 @@ fun FirmwareToolScreen(
                                 onSaveIndexTxtToUri = { saveMaxIndexTxtLauncher.launch("max_vag_analysis_INDEX.txt") },
                                 onSaveIndexJsonToUri = { saveMaxIndexJsonLauncher.launch("max_vag_analysis_INDEX.json") },
                                 onSaveCollectedZipToUri = { saveMaxZipLauncher.launch("max_vag_collected_files.zip") },
+                                onOpenAppPassport = viewModel::openMaxAppPassport,
+                                onDismissPassport = viewModel::dismissMaxAppPassport,
+                                onPrepareSandboxApk = viewModel::prepareMaxSandboxApk,
+                                onDismissSandboxDialog = viewModel::dismissMaxSandboxDialog,
+                                onSaveSandboxApkToUri = { suggestedName -> saveMaxSandboxApkLauncher.launch(suggestedName) },
                                 onCopyText = copyToClipboard
                             )
                             ToolTab.BINARY_SEARCH -> BinarySearchScreen(

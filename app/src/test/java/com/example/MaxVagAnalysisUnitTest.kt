@@ -1,13 +1,17 @@
 package com.example
 
 import com.example.fwtool.ApkSigner
+import com.example.fwtool.CarAppLaunchEngine
+import com.example.fwtool.DexDeepSignals
 import com.example.fwtool.MaxApkDeepParser
+import com.example.fwtool.MaxAppFinding
 import com.example.fwtool.MaxPartitionScanner
 import com.example.fwtool.MaxVagAnalysisEngine
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -324,9 +328,223 @@ class MaxVagAnalysisUnitTest {
         assertEquals(0, dex.dexFilesCount)
     }
 
+    @Test
+    fun carAppLaunchEngine_detectsCarSettingsApp_excludesMedia_andBuildsFiveSectionReport() = runBlocking {
+        val workDir = tmpDir.newFolder("ws_car_settings")
+        val partsDir = File(workDir, "parts").apply { mkdirs() }
+        val signingKeyDir = tmpDir.newFolder("car_setting_key")
+
+        val carSettingsApk = tmpDir.newFile("OemCarSetting.apk")
+        carSettingsApk.writeBytes(
+            buildSyntheticApkWithExtras(
+                manifestXml = """
+                    <?xml version="1.0" encoding="utf-8"?>
+                    <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                        package="com.oem.carsetting"
+                        android:versionCode="81"
+                        android:versionName="8.1"
+                        android:sharedUserId="android.uid.system">
+                        <uses-sdk android:minSdkVersion="27" android:targetSdkVersion="27" />
+                        <uses-permission android:name="android.car.permission.CAR_CONTROL" />
+                        <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
+                        <application android:label="Настройки авто">
+                            <uses-library android:name="android.car" android:required="true" />
+                            <activity android:name=".CarSettingActivity" android:exported="false">
+                                <intent-filter>
+                                    <action android:name="com.oem.action.OPEN_HVAC" />
+                                    <category android:name="android.intent.category.DEFAULT" />
+                                </intent-filter>
+                            </activity>
+                            <receiver android:name=".ClimateBroadcastReceiver" android:exported="true">
+                                <intent-filter>
+                                    <action android:name="com.oem.action.HVAC_SYNC" />
+                                </intent-filter>
+                            </receiver>
+                        </application>
+                    </manifest>
+                """.trimIndent(),
+                dexBytes = buildSyntheticDexWithJniLoadLibraryAndSignals(
+                    classDescriptor = "Lcom/oem/carsetting/HvacController;",
+                    loadedLibName = "oem_can_ctrl",
+                    extraStrings = listOf(
+                        "Landroid/car/hardware/property/CarPropertyManager;",
+                        "Lcom/desay_svautomotive/caninfoservice/ICanService\$Stub;",
+                        "HVAC_FAN_SPEED",
+                        "carsetting_hvac_panel",
+                        "setHvacTemperature",
+                        "getHvacTemperature",
+                        "/dev/ttyS4"
+                    )
+                ),
+                extraEntries = mapOf(
+                    "res/layout/dialog_hvac_panel.xml" to "<LinearLayout />".toByteArray(StandardCharsets.UTF_8),
+                    "res/layout/fragment_car_comfort.xml" to "<FrameLayout />".toByteArray(StandardCharsets.UTF_8)
+                )
+            )
+        )
+        ApkSigner.signApkFile(keyDir = signingKeyDir, apkFile = carSettingsApk)
+
+        val kuwoApk = tmpDir.newFile("KuwoMusic.apk")
+        kuwoApk.writeBytes(
+            buildSyntheticApk(
+                manifestXml = """
+                    <?xml version="1.0" encoding="utf-8"?>
+                    <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                        package="com.kuwo.player"
+                        android:versionCode="10"
+                        android:versionName="1.0">
+                        <application android:label="Kuwo Player">
+                            <activity android:name=".PlayerMainActivity" android:exported="true" />
+                        </application>
+                    </manifest>
+                """.trimIndent(),
+                dexBytes = null
+            )
+        )
+        ApkSigner.signApkFile(keyDir = signingKeyDir, apkFile = kuwoApk)
+
+        val systemRaw = buildExt4ImageWithContents(
+            volumeName = "system",
+            files = linkedMapOf(
+                "/system/priv-app/OemCarSetting/OemCarSetting.apk" to carSettingsApk.readBytes(),
+                "/system/app/KuwoMusic/KuwoMusic.apk" to kuwoApk.readBytes()
+            )
+        )
+        File(partsDir, "system.img").writeBytes(systemRaw)
+
+        val report = MaxVagAnalysisEngine.runFullAnalysisInWorkspace(workDir = workDir)
+        val carApp = report.appFindings.firstOrNull { it.packageName == "com.oem.carsetting" }
+        assertNotNull("Expected Car Settings APK com.oem.carsetting to be found", carApp)
+        assertFalse("Music player must be excluded", report.appFindings.any { it.packageName == "com.kuwo.player" })
+
+        assertTrue(carApp!!.isCarSettingsApp)
+        assertTrue(carApp.carSettingsScore >= 40)
+        assertEquals(27, carApp.minSdk)
+        assertEquals(27, carApp.targetSdk)
+        assertTrue(carApp.usesLibraries.any { it.name == "android.car" && it.required })
+        assertTrue(carApp.uiDialogsAndOverlays.contains("dialog_hvac_panel.xml"))
+        assertTrue(carApp.activities.first().intentFilters.any { it.actions.contains("com.oem.action.OPEN_HVAC") })
+
+        val passport = CarAppLaunchEngine.buildFiveSectionTechnicalReport(carApp)
+        assertTrue(passport.contains("1. ПАСПОРТ ПАКЕТА:"))
+        assertTrue(passport.contains("2. ТОЧКИ ВХОДА (AndroidManifest.xml):"))
+        assertTrue(passport.contains("3. СВЯЗЬ С АВТОМОБИЛЬНОЙ ШИНОЙ И СЕРВИСАМИ:"))
+        assertTrue(passport.contains("4. РЕСУРСЫ И UI-СТРУКТУРА:"))
+        assertTrue(passport.contains("5. ИТОГ И КОМАНДЫ ПРОВЕРКИ / ЗАПУСКА:"))
+        assertTrue(passport.contains("minSdk / targetSdk: 27 / 27"))
+        assertTrue(passport.contains("exported=false"))
+        assertTrue(passport.contains("com.oem.action.OPEN_HVAC"))
+        assertTrue(passport.contains("dialog_hvac_panel.xml"))
+        assertTrue(passport.contains("adb install -r -g"))
+        assertTrue(passport.contains("adb shell am start"))
+        assertTrue(passport.contains("adb shell am broadcast"))
+
+        // Извлечение одного APK через extractAppArchiveToFile и сборка Sandbox APK
+        val extracted = tmpDir.newFile("extracted_car.apk")
+        assertTrue(MaxVagAnalysisEngine.extractAppArchiveToFile(workDir, emptyList(), carApp, extracted))
+        val sandboxOut = tmpDir.newFile("carsetting_sandbox.apk")
+        val sandboxRes = CarAppLaunchEngine.prepareSandboxApk(
+            sourceApkFile = extracted,
+            outApkFile = sandboxOut,
+            keyDir = signingKeyDir,
+            app = carApp
+        )
+        assertTrue(sandboxOut.exists() && sandboxOut.length() > 100L)
+        assertTrue(sandboxRes.appliedPatches.any { it.contains("sharedUserId") })
+        assertTrue(sandboxRes.appliedPatches.any { it.contains("uses-library") })
+        assertTrue(sandboxRes.appliedPatches.any { it.contains("Activity") })
+    }
+
+    @Test
+    fun carAppLaunchEngine_patchesBinaryAxmlSandboxManifestAndResignsV1V2() {
+        val signingKeyDir = tmpDir.newFolder("bin_axml_keys")
+        val binaryAxml = buildSyntheticBinaryAxmlManifest(
+            packageName = "com.ebo.hvac",
+            sharedUserId = "android.uid.system",
+            usesLibName = "android.car",
+            usesLibRequired = true,
+            activityName = ".HvacDialogActivity",
+            activityExported = false
+        )
+
+        val beforeParsed = MaxApkDeepParser.parseFullManifest(binaryAxml)
+        assertNotNull(beforeParsed)
+        assertEquals("com.ebo.hvac", beforeParsed!!.packageName)
+        assertEquals("android.uid.system", beforeParsed.sharedUserId)
+        assertTrue(beforeParsed.usesLibraries.any { it.name == "android.car" && it.required })
+        assertTrue(beforeParsed.activities.any { it.name == "com.ebo.hvac.HvacDialogActivity" && it.exported == false })
+
+        val srcApk = tmpDir.newFile("ebo_hvac_bin.apk")
+        srcApk.writeBytes(
+            ByteArrayOutputStream().use { baos ->
+                ZipOutputStream(baos).use { zos ->
+                    zos.putNextEntry(ZipEntry("AndroidManifest.xml"))
+                    zos.write(binaryAxml)
+                    zos.closeEntry()
+                }
+                baos.toByteArray()
+            }
+        )
+
+        val stubFinding = MaxAppFinding(
+            artifactKind = "APK",
+            partition = "system",
+            fullPath = "/system/priv-app/EboHvac/EboHvac.apk",
+            sizeBytes = srcApk.length(),
+            packageName = "com.ebo.hvac",
+            versionName = "1.0",
+            versionCode = 1L,
+            sharedUserId = "android.uid.system",
+            appLabel = "EBO HVAC",
+            matchedKeywords = listOf("ebo", "hvac"),
+            activities = beforeParsed.activities,
+            services = emptyList(),
+            receivers = emptyList(),
+            providers = emptyList(),
+            metaData = emptyList(),
+            usesPermissions = emptyList(),
+            declaredPermissions = emptyList(),
+            manifestIntentActions = emptyList(),
+            certificates = emptyList(),
+            dexSignals = com.example.fwtool.DexDeepSignals(),
+            minSdk = 27,
+            targetSdk = 27,
+            usesLibraries = beforeParsed.usesLibraries,
+            isCarSettingsApp = true,
+            carSettingsScore = 80
+        )
+
+        val outApk = tmpDir.newFile("ebo_hvac_sandbox.apk")
+        val res = CarAppLaunchEngine.prepareSandboxApk(
+            sourceApkFile = srcApk,
+            outApkFile = outApk,
+            keyDir = signingKeyDir,
+            app = stubFinding
+        )
+
+        val patchedManifestBytes = java.util.zip.ZipFile(outApk).use { z ->
+            z.getInputStream(z.getEntry("AndroidManifest.xml")).readBytes()
+        }
+        val afterParsed = MaxApkDeepParser.parseFullManifest(patchedManifestBytes)
+        assertNotNull(afterParsed)
+        assertEquals("com.ebo.hvac", afterParsed!!.packageName)
+        assertNull("sharedUserId must be stripped from binary AXML", afterParsed.sharedUserId)
+        assertTrue(afterParsed.usesLibraries.any { it.name == "android.car" && !it.required })
+        assertTrue(afterParsed.activities.any { it.name == "com.ebo.hvac.HvacDialogActivity" && it.exported == true })
+        assertTrue(res.sha256.isNotBlank())
+        assertTrue(MaxApkDeepParser.extractCertificates(outApk).isNotEmpty())
+    }
+
     // ==================== Test Builders ====================
 
-    private fun buildSyntheticApk(manifestXml: String, dexBytes: ByteArray?): ByteArray {
+    private fun buildSyntheticApk(manifestXml: String, dexBytes: ByteArray?): ByteArray =
+        buildSyntheticApkWithExtras(manifestXml, dexBytes, emptyMap())
+
+    private fun buildSyntheticApkWithExtras(
+        manifestXml: String,
+        dexBytes: ByteArray?,
+        extraEntries: Map<String, ByteArray>
+    ): ByteArray {
         return ByteArrayOutputStream().use { baos ->
             ZipOutputStream(baos).use { zos ->
                 zos.putNextEntry(ZipEntry("AndroidManifest.xml"))
@@ -337,9 +555,131 @@ class MaxVagAnalysisUnitTest {
                     zos.write(dexBytes)
                     zos.closeEntry()
                 }
+                extraEntries.forEach { (name, payload) ->
+                    zos.putNextEntry(ZipEntry(name))
+                    zos.write(payload)
+                    zos.closeEntry()
+                }
             }
             baos.toByteArray()
         }
+    }
+
+    private fun buildSyntheticBinaryAxmlManifest(
+        packageName: String,
+        sharedUserId: String,
+        usesLibName: String,
+        usesLibRequired: Boolean,
+        activityName: String,
+        activityExported: Boolean
+    ): ByteArray {
+        // String pool entries:
+        val strs = listOf(
+            "manifest",        // 0
+            "package",         // 1
+            "sharedUserId",    // 2
+            "uses-library",    // 3
+            "name",            // 4
+            "required",        // 5
+            "activity",        // 6
+            "exported",        // 7
+            packageName,       // 8
+            sharedUserId,      // 9
+            usesLibName,       // 10
+            activityName       // 11
+        )
+        // Build UTF-8 string pool chunk
+        val strDataOut = ByteArrayOutputStream()
+        val offsets = IntArray(strs.size)
+        strs.forEachIndexed { idx, s ->
+            offsets[idx] = strDataOut.size()
+            val utf = s.toByteArray(StandardCharsets.UTF_8)
+            strDataOut.write(s.length and 0x7F)
+            strDataOut.write(utf.size and 0x7F)
+            strDataOut.write(utf)
+            strDataOut.write(0)
+        }
+        while (strDataOut.size() % 4 != 0) strDataOut.write(0)
+
+        val poolHdrSize = 28
+        val stringsStart = poolHdrSize + strs.size * 4
+        val poolChunkSize = stringsStart + strDataOut.size()
+        val poolChunk = ByteArray(poolChunkSize)
+        putU16LE(poolChunk, 0, 0x0001) // RES_STRING_POOL_TYPE
+        putU16LE(poolChunk, 2, poolHdrSize)
+        putU32LE(poolChunk, 4, poolChunkSize.toLong())
+        putU32LE(poolChunk, 8, strs.size.toLong())
+        putU32LE(poolChunk, 12, 0L)
+        putU32LE(poolChunk, 16, 0x0100L) // UTF8_FLAG
+        putU32LE(poolChunk, 20, stringsStart.toLong())
+        putU32LE(poolChunk, 24, 0L)
+        offsets.forEachIndexed { idx, off ->
+            putU32LE(poolChunk, poolHdrSize + idx * 4, off.toLong())
+        }
+        strDataOut.toByteArray().copyInto(poolChunk, stringsStart)
+
+        fun makeStartElement(tagIdx: Int, attrs: List<Triple<Int, Int, Int>>): ByteArray {
+            // Triple(attrNameIdx, dataType, dataValOrStrIdx)
+            val chunkSize = 36 + attrs.size * 20
+            val buf = ByteArray(chunkSize)
+            putU16LE(buf, 0, 0x0102) // RES_XML_START_ELEMENT_TYPE
+            putU16LE(buf, 2, 16)
+            putU32LE(buf, 4, chunkSize.toLong())
+            putU32LE(buf, 8, 1L) // lineNumber
+            putU32LE(buf, 12, 0xFFFFFFFFL) // comment
+            putU32LE(buf, 16, 0xFFFFFFFFL) // ns
+            putU32LE(buf, 20, tagIdx.toLong())
+            putU16LE(buf, 24, 20) // attributeStart (from +16)
+            putU16LE(buf, 26, 20) // attributeSize
+            putU16LE(buf, 28, attrs.size)
+            attrs.forEachIndexed { idx, (nameIdx, type, valOrIdx) ->
+                val aOff = 36 + idx * 20
+                putU32LE(buf, aOff + 0, 0xFFFFFFFFL)
+                putU32LE(buf, aOff + 4, nameIdx.toLong())
+                val rawStr = if (type == 0x03) valOrIdx.toLong() else 0xFFFFFFFFL
+                putU32LE(buf, aOff + 8, rawStr)
+                putU16LE(buf, aOff + 12, 8)
+                buf[aOff + 14] = 0
+                buf[aOff + 15] = type.toByte()
+                putU32LE(buf, aOff + 16, valOrIdx.toLong() and 0xFFFFFFFFL)
+            }
+            return buf
+        }
+
+        val manifestEl = makeStartElement(
+            tagIdx = 0,
+            attrs = listOf(
+                Triple(1, 0x03, 8),
+                Triple(2, 0x03, 9)
+            )
+        )
+        val usesLibEl = makeStartElement(
+            tagIdx = 3,
+            attrs = listOf(
+                Triple(4, 0x03, 10),
+                Triple(5, 0x12, if (usesLibRequired) -1 else 0)
+            )
+        )
+        val activityEl = makeStartElement(
+            tagIdx = 6,
+            attrs = listOf(
+                Triple(4, 0x03, 11),
+                Triple(7, 0x12, if (activityExported) -1 else 0)
+            )
+        )
+
+        val totalSize = 8 + poolChunk.size + manifestEl.size + usesLibEl.size + activityEl.size
+        val root = ByteArrayOutputStream(totalSize)
+        val rootHdr = ByteArray(8)
+        putU16LE(rootHdr, 0, 0x0003) // RES_XML_TYPE
+        putU16LE(rootHdr, 2, 8)
+        putU32LE(rootHdr, 4, totalSize.toLong())
+        root.write(rootHdr)
+        root.write(poolChunk)
+        root.write(manifestEl)
+        root.write(usesLibEl)
+        root.write(activityEl)
+        return root.toByteArray()
     }
 
     private fun buildSyntheticJar(dexBytes: ByteArray): ByteArray {
