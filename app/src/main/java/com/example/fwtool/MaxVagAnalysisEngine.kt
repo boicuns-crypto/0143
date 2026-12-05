@@ -6,14 +6,12 @@ import kotlinx.coroutines.ensureActive
 import java.io.File
 import java.io.FileInputStream
 import java.io.OutputStream
-import java.io.RandomAccessFile
 import java.nio.charset.StandardCharsets
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import java.util.zip.ZipEntry
-import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
 enum class MaxCategoryTab(val id: String, val label: String) {
@@ -257,12 +255,6 @@ object MaxVagAnalysisEngine {
         val reason: String
     )
 
-    private data class FsTarget(
-        val partitionLabel: String,
-        val file: File,
-        val baseOffset: Long = 0L
-    )
-
     // ==================== Main Analysis Entrypoint ====================
 
     suspend fun runFullAnalysisFromContext(
@@ -405,69 +397,42 @@ object MaxVagAnalysisEngine {
                 candidateImages.putIfAbsent(origBin.absolutePath, origBin)
             }
 
-            // 2. Раскрываем Sparse / Super / EXT4 / EROFS / Boot / DTB / GZIP / TAR / CPIO / ZIP / GPT / DESA / CrAU
-            // + глубокое карвинговое сканирование неразрезанных композитных .bin (например, VW_REGIO original.bin)
-            val resolvedFsTargets = mutableListOf<FsTarget>()
+            // 2. Раскрываем Sparse / Super / EXT4 / EROFS / Boot / DTB (и явно фиксируем зашифрованные/нераспакованные)
+            val resolvedFsTargets = mutableListOf<Pair<String, File>>() // (partitionLabel, rawFile)
             val imageCandidates = candidateImages.values.toList()
-            val existingGzipOffsetsFromParts = extractOffsetsFromSplitNames(imageCandidates)
-            val hasAlreadySplitDesaParts = imageCandidates.any {
-                it.name.lowercase(Locale.US).startsWith("desa_part_")
-            }
-            val hasAlreadyExtractedPayload = File(workDir, "payload_extract").let { d ->
-                d.exists() && d.listFiles()?.any { it.isFile && it.name.endsWith(".img", true) } == true
-            } || (unpackedDir.exists() && unpackedDir.walkTopDown().any {
-                it.isFile && it.name.endsWith(".img", true) && it.parentFile?.name?.contains("payload") == true
-            })
-            val seenFsKeys = HashSet<String>()
-            val corCtx = currentCoroutineContext()
-
             for ((idx, imgFile) in imageCandidates.withIndex()) {
-                corCtx.ensureActive()
-                val baseStageFrac = 0.08f + 0.14f * ((idx + 1).toFloat() / imageCandidates.size.coerceAtLeast(1).toFloat())
-                onProgress(baseStageFrac, "Проверка контейнера ${imgFile.name}…")
+                currentCoroutineContext().ensureActive()
+                onProgress(
+                    0.08f + 0.14f * ((idx + 1).toFloat() / imageCandidates.size.coerceAtLeast(1).toFloat()),
+                    "Проверка контейнера ${imgFile.name}…"
+                )
                 inspectCandidateContainer(
                     file = imgFile,
                     displayPartName = normalizePartitionName(imgFile.name),
                     probeDir = probeDir,
                     resolvedFsTargets = resolvedFsTargets,
-                    seenFsKeys = seenFsKeys,
                     partitionStatuses = partitionStatuses,
                     initDaemonList = initDaemonList,
                     devNodeList = devNodeList,
                     propList = propList,
-                    selinuxList = selinuxBootLines,
-                    apkJarRefs = allApkJarRefs,
-                    xmlPermRefs = allXmlPermRefs,
-                    nativeLibRefs = allNativeLibRefs,
-                    initPropRefs = allInitPropRefs,
-                    existingGzipOffsets = if (imgFile.absolutePath == origBin.absolutePath) existingGzipOffsetsFromParts else emptySet(),
-                    skipTopLevelDesaIfSplit = hasAlreadySplitDesaParts && imgFile.absolutePath == origBin.absolutePath,
-                    skipTopLevelPayloadIfExtracted = hasAlreadyExtractedPayload && imgFile.absolutePath == origBin.absolutePath,
-                    checkCancel = { corCtx.ensureActive() },
-                    onDeepScanProgress = { subFrac, msg ->
-                        onProgress((0.08f + 0.14f * subFrac).coerceIn(0.08f, 0.22f), msg)
-                    }
+                    selinuxList = selinuxBootLines
                 )
             }
 
             // 3. Сканируем все файловые системы EXT4 / EROFS (system, vendor, product, odm, system_ext, oem и др.)
-            resolvedFsTargets.forEachIndexed { idx, fsTarget ->
-                corCtx.ensureActive()
-                val partLabel = fsTarget.partitionLabel
-                val fsFile = fsTarget.file
-                val baseOff = fsTarget.baseOffset
+            resolvedFsTargets.forEachIndexed { idx, (partLabel, fsFile) ->
+                currentCoroutineContext().ensureActive()
                 val frac = 0.22f + 0.23f * (idx.toFloat() / resolvedFsTargets.size.coerceAtLeast(1).toFloat())
-                val offTag = if (baseOff > 0L) " @ 0x${baseOff.toString(16)}" else ""
-                onProgress(frac, "Индексация ФС $partLabel (${fsFile.name}$offTag)…")
+                onProgress(frac, "Индексация ФС $partLabel (${fsFile.name})…")
 
                 when {
-                    runCatching { Ext4Engine.isExt4Image(fsFile, baseOff) }.getOrDefault(false) -> {
-                        val sb = runCatching { Ext4Engine.parseSuperblock(fsFile, baseOff) }.getOrNull()
+                    runCatching { Ext4Engine.isExt4Image(fsFile) }.getOrDefault(false) -> {
+                        val sb = runCatching { Ext4Engine.parseSuperblock(fsFile) }.getOrNull()
                         if (sb == null) {
                             partitionStatuses.add(
                                 MaxPartitionStatus(
                                     partitionName = partLabel,
-                                    sourcePath = "${fsFile.name}$offTag",
+                                    sourcePath = fsFile.name,
                                     fsType = "EXT4",
                                     status = "UNREADABLE",
                                     sizeBytes = fsFile.length(),
@@ -476,15 +441,14 @@ object MaxVagAnalysisEngine {
                             )
                         } else {
                             val entries = runCatching { Ext4Engine.walkAllFiles(fsFile, sb) }.getOrNull().orEmpty()
-                            val partFsBytes = minOf(sb.totalBlocks * sb.blockSize, (fsFile.length() - baseOff).coerceAtLeast(0L))
                             partitionStatuses.add(
                                 MaxPartitionStatus(
                                     partitionName = partLabel,
-                                    sourcePath = "${fsFile.name}$offTag",
+                                    sourcePath = fsFile.name,
                                     fsType = "EXT4",
                                     status = "SCANNED",
-                                    sizeBytes = if (partFsBytes > 0L) partFsBytes else fsFile.length(),
-                                    note = "Файлов и каталогов проиндексировано: ${entries.size}$offTag"
+                                    sizeBytes = fsFile.length(),
+                                    note = "Файлов и каталогов проиндексировано: ${entries.size}"
                                 )
                             )
                             for (e in entries) {
@@ -499,13 +463,13 @@ object MaxVagAnalysisEngine {
                             }
                         }
                     }
-                    MaxPartitionScanner.isErofsImage(fsFile, baseOff) -> {
-                        val sb = MaxPartitionScanner.parseErofsSuperblock(fsFile, baseOff)
+                    MaxPartitionScanner.isErofsImage(fsFile) -> {
+                        val sb = MaxPartitionScanner.parseErofsSuperblock(fsFile)
                         if (sb == null) {
                             partitionStatuses.add(
                                 MaxPartitionStatus(
                                     partitionName = partLabel,
-                                    sourcePath = "${fsFile.name}$offTag",
+                                    sourcePath = fsFile.name,
                                     fsType = "EROFS",
                                     status = "UNREADABLE",
                                     sizeBytes = fsFile.length(),
@@ -526,15 +490,14 @@ object MaxVagAnalysisEngine {
                             } else {
                                 ""
                             }
-                            val erofsBytes = minOf(sb.blocksCount * sb.blockSize.toLong(), (fsFile.length() - baseOff).coerceAtLeast(0L))
                             partitionStatuses.add(
                                 MaxPartitionStatus(
                                     partitionName = partLabel,
-                                    sourcePath = "${fsFile.name}$offTag",
+                                    sourcePath = fsFile.name,
                                     fsType = "EROFS",
                                     status = statusTag,
-                                    sizeBytes = if (erofsBytes > 0L) erofsBytes else fsFile.length(),
-                                    note = "Записей EROFS: ${entries.size}$compNote$offTag"
+                                    sizeBytes = fsFile.length(),
+                                    note = "Записей EROFS: ${entries.size}$compNote"
                                 )
                             )
                             for (e in entries) {
@@ -556,7 +519,7 @@ object MaxVagAnalysisEngine {
                         partitionStatuses.add(
                             MaxPartitionStatus(
                                 partitionName = partLabel,
-                                sourcePath = "${fsFile.name}$offTag",
+                                sourcePath = fsFile.name,
                                 fsType = "UNKNOWN",
                                 status = st,
                                 sizeBytes = fsFile.length(),
@@ -891,410 +854,37 @@ object MaxVagAnalysisEngine {
         file: File,
         displayPartName: String,
         probeDir: File,
-        resolvedFsTargets: MutableList<FsTarget>,
-        seenFsKeys: MutableSet<String>,
+        resolvedFsTargets: MutableList<Pair<String, File>>,
         partitionStatuses: MutableList<MaxPartitionStatus>,
         initDaemonList: MutableList<MaxInitDaemonFinding>,
         devNodeList: MutableList<MaxDevNodeFinding>,
         propList: MutableList<MaxPropFinding>,
-        selinuxList: MutableList<MaxXmlPrivilegeFinding>,
-        apkJarRefs: MutableList<VirtualItemRef>,
-        xmlPermRefs: MutableList<VirtualItemRef>,
-        nativeLibRefs: MutableList<VirtualItemRef>,
-        initPropRefs: MutableList<VirtualItemRef>,
-        baseOffset: Long = 0L,
-        regionSize: Long = (file.length() - baseOffset).coerceAtLeast(0L),
-        depth: Int = 0,
-        existingGzipOffsets: Set<Long> = emptySet(),
-        skipTopLevelDesaIfSplit: Boolean = false,
-        skipTopLevelPayloadIfExtracted: Boolean = false,
-        checkCancel: () -> Unit = {},
-        onDeepScanProgress: (Float, String) -> Unit = { _, _ -> }
+        selinuxList: MutableList<MaxXmlPrivilegeFinding>
     ) {
-        checkCancel()
-        if (depth > 4 || !file.exists() || !file.isFile || baseOffset < 0L || baseOffset >= file.length()) return
-        val clampedSize = minOf(regionSize, file.length() - baseOffset)
-        if (clampedSize <= 0L) return
-
-        fun addFsTarget(label: String, targetFile: File, targetOff: Long = 0L) {
-            val k = "${targetFile.absolutePath}@$targetOff"
-            if (seenFsKeys.add(k)) {
-                resolvedFsTargets.add(FsTarget(label, targetFile, targetOff))
-            }
-        }
-
         val low = file.name.lowercase(Locale.US)
-        val isZipHeader = !low.endsWith(".apk") && !low.endsWith(".jar") &&
-            (low.endsWith(".zip") || MaxPartitionScanner.isZipAt(file, baseOffset))
-
-        // 0. ZIP-контейнеры: распаковываем все незашифрованные записи и фиксируем зашифрованные
-        if (isZipHeader && (baseOffset == 0L || depth > 0 || low.endsWith(".zip"))) {
-            val zipEntries = runCatching {
-                RandomAccessFile(file, "r").use { raf ->
-                    ZipSectionReader.listEntries(raf, baseOffset, clampedSize)
-                }
-            }.getOrDefault(emptyList())
-            val encCount = zipEntries.count { it.isEncrypted }
-            val readableEntries = zipEntries.filter { !it.isEncrypted && it.uncompressedSize in 1L..512L * 1024L * 1024L }
-
-            if (zipEntries.isEmpty() || (encCount > 0 && readableEntries.isEmpty())) {
-                val isEnc = encCount > 0 || FirmwareEngine.looksEncryptedByName(file.name)
-                partitionStatuses.add(
-                    MaxPartitionStatus(
-                        partitionName = displayPartName,
-                        sourcePath = file.name,
-                        fsType = "ZIP",
-                        status = if (isEnc) "ENCRYPTED" else "UNREADABLE",
-                        sizeBytes = clampedSize,
-                        note = if (isEnc) {
-                            "Зашифрованный ZIP-раздел (шифрованных записей: ${encCount.coerceAtLeast(1)})"
-                        } else {
-                            "ZIP-оглавление недоступно или пусто"
-                        }
-                    )
-                )
-                return
-            }
-
-            val unzipDir = File(probeDir, "unzip_${sanitizeSeg(displayPartName)}_${System.nanoTime()}").apply { mkdirs() }
-            val buf = ByteArray(64 * 1024)
-            var extractedCount = 0
-            RandomAccessFile(file, "r").use { raf ->
-                for (ze in readableEntries) {
-                    checkCancel()
-                    val safeRel = ze.fileName.replace('\\', '/').trimStart('/')
-                        .split('/').filter { it.isNotBlank() && it != "." && it != ".." }.joinToString("/")
-                    if (safeRel.isBlank()) continue
-                    val outF = File(unzipDir, safeRel)
-                    outF.parentFile?.mkdirs()
-                    val ok = runCatching {
-                        ZipSectionReader.openEntryInputStreamFromRaf(raf, baseOffset, clampedSize, ze) { inp ->
-                            outF.outputStream().use { out ->
-                                while (true) {
-                                    val r = inp.read(buf)
-                                    if (r <= 0) break
-                                    out.write(buf, 0, r)
-                                }
-                            }
-                        }
-                        outF.exists() && outF.length() > 0L
-                    }.getOrDefault(false)
-                    if (!ok) continue
-                    extractedCount++
-                    val eLow = outF.name.lowercase(Locale.US)
-                    if (eLow == "payload.bin" || eLow.endsWith(".img") || eLow.endsWith(".bin") ||
-                        eLow.endsWith(".zip") || eLow.endsWith(".gz") || eLow.endsWith(".tgz") ||
-                        eLow.endsWith(".tar") || eLow.endsWith(".cpio")
-                    ) {
-                        inspectCandidateContainer(
-                            file = outF,
-                            displayPartName = normalizePartitionName(outF.name),
-                            probeDir = probeDir,
-                            resolvedFsTargets = resolvedFsTargets,
-                            seenFsKeys = seenFsKeys,
-                            partitionStatuses = partitionStatuses,
-                            initDaemonList = initDaemonList,
-                            devNodeList = devNodeList,
-                            propList = propList,
-                            selinuxList = selinuxList,
-                            apkJarRefs = apkJarRefs,
-                            xmlPermRefs = xmlPermRefs,
-                            nativeLibRefs = nativeLibRefs,
-                            initPropRefs = initPropRefs,
-                            depth = depth + 1,
-                            checkCancel = checkCancel,
-                            onDeepScanProgress = onDeepScanProgress
-                        )
-                    } else {
-                        classifyVirtualFile(
-                            ref = VirtualItemRef.DiskFile(displayPartName, "/$safeRel", outF),
-                            apkJarRefs = apkJarRefs,
-                            xmlPermRefs = xmlPermRefs,
-                            nativeLibRefs = nativeLibRefs,
-                            initPropRefs = initPropRefs
-                        )
-                    }
-                }
-            }
+        if (low.endsWith(".zip")) {
+            val encCount = countEncryptedZipEntries(file)
             partitionStatuses.add(
                 MaxPartitionStatus(
                     partitionName = displayPartName,
                     sourcePath = file.name,
                     fsType = "ZIP",
-                    status = if (encCount > 0) "PARTIAL" else "SCANNED",
-                    sizeBytes = clampedSize,
-                    note = "Распаковано записей ZIP: $extractedCount" +
-                        if (encCount > 0) " (зашифрованных пропущено: $encCount)" else ""
-                )
-            )
-            return
-        }
-
-        // 1. GZIP (1F 8B 08) — устойчивая распаковка даже при нарезке с хвостом нулей/мусора
-        if (MaxPartitionScanner.isGzipStreamAt(file, baseOffset)) {
-            val gunzipOut = File(probeDir, "gunzip_${sanitizeSeg(displayPartName)}_${System.nanoTime()}.bin")
-            val decompBytes = MaxPartitionScanner.decompressGzipResilient(
-                gzipFile = file,
-                outFile = gunzipOut,
-                baseOffset = baseOffset,
-                maxSourceBytes = clampedSize
-            )
-            if (decompBytes > 0L && gunzipOut.exists()) {
-                val innerTag = detectShortContainerTag(gunzipOut)
-                partitionStatuses.add(
-                    MaxPartitionStatus(
-                        partitionName = displayPartName,
-                        sourcePath = if (baseOffset > 0L) "${file.name}@0x${baseOffset.toString(16)}" else file.name,
-                        fsType = "GZIP->$innerTag",
-                        status = "SCANNED",
-                        sizeBytes = clampedSize,
-                        note = "GZIP распакован ($decompBytes Б) → $innerTag"
-                    )
-                )
-                inspectCandidateContainer(
-                    file = gunzipOut,
-                    displayPartName = "${displayPartName}_ungz",
-                    probeDir = probeDir,
-                    resolvedFsTargets = resolvedFsTargets,
-                    seenFsKeys = seenFsKeys,
-                    partitionStatuses = partitionStatuses,
-                    initDaemonList = initDaemonList,
-                    devNodeList = devNodeList,
-                    propList = propList,
-                    selinuxList = selinuxList,
-                    apkJarRefs = apkJarRefs,
-                    xmlPermRefs = xmlPermRefs,
-                    nativeLibRefs = nativeLibRefs,
-                    initPropRefs = initPropRefs,
-                    depth = depth + 1,
-                    checkCancel = checkCancel,
-                    onDeepScanProgress = onDeepScanProgress
-                )
-            } else {
-                partitionStatuses.add(
-                    MaxPartitionStatus(
-                        partitionName = displayPartName,
-                        sourcePath = file.name,
-                        fsType = "GZIP",
-                        status = "UNREADABLE",
-                        sizeBytes = clampedSize,
-                        note = "Поток GZIP (0x1F8B08) повреждён или зашифрован — распаковка дала 0 Б"
-                    )
-                )
-            }
-            return
-        }
-
-        // 2. TAR ("ustar")
-        if (MaxPartitionScanner.isTarFile(file, baseOffset)) {
-            val tarDir = File(probeDir, "tar_${sanitizeSeg(displayPartName)}_${System.nanoTime()}").apply { mkdirs() }
-            val entries = MaxPartitionScanner.extractTarArchiveToDir(
-                tarFile = file,
-                outDir = tarDir,
-                baseOffset = baseOffset,
-                maxSourceBytes = clampedSize
-            )
-            var extractedFiles = 0
-            for ((rel, f) in entries) {
-                checkCancel()
-                if (f == null || !f.exists() || f.length() <= 0L) continue
-                extractedFiles++
-                val fLow = f.name.lowercase(Locale.US)
-                if (fLow.endsWith(".img") || fLow.endsWith(".bin") || fLow.endsWith(".zip") ||
-                    fLow.endsWith(".gz") || fLow.endsWith(".tar") || fLow == "payload.bin"
-                ) {
-                    inspectCandidateContainer(
-                        file = f,
-                        displayPartName = normalizePartitionName(f.name),
-                        probeDir = probeDir,
-                        resolvedFsTargets = resolvedFsTargets,
-                        seenFsKeys = seenFsKeys,
-                        partitionStatuses = partitionStatuses,
-                        initDaemonList = initDaemonList,
-                        devNodeList = devNodeList,
-                        propList = propList,
-                        selinuxList = selinuxList,
-                        apkJarRefs = apkJarRefs,
-                        xmlPermRefs = xmlPermRefs,
-                        nativeLibRefs = nativeLibRefs,
-                        initPropRefs = initPropRefs,
-                        depth = depth + 1,
-                        checkCancel = checkCancel,
-                        onDeepScanProgress = onDeepScanProgress
-                    )
-                } else {
-                    classifyVirtualFile(
-                        ref = VirtualItemRef.DiskFile(displayPartName, rel, f),
-                        apkJarRefs = apkJarRefs,
-                        xmlPermRefs = xmlPermRefs,
-                        nativeLibRefs = nativeLibRefs,
-                        initPropRefs = initPropRefs
-                    )
-                }
-            }
-            partitionStatuses.add(
-                MaxPartitionStatus(
-                    partitionName = displayPartName,
-                    sourcePath = file.name,
-                    fsType = "TAR",
-                    status = if (extractedFiles > 0) "SCANNED" else "UNREADABLE",
-                    sizeBytes = clampedSize,
-                    note = "TAR-архив: извлечено файлов $extractedFiles из ${entries.size}"
-                )
-            )
-            return
-        }
-
-        // 3. CPIO newc ("070701" / "070702")
-        if (BootImgEngine.isCpioStreamFile(file, baseOffset)) {
-            val cpioDir = File(probeDir, "cpio_${sanitizeSeg(displayPartName)}_${System.nanoTime()}").apply { mkdirs() }
-            val entries = BootImgEngine.extractCpioArchiveToDir(file, cpioDir, baseOffset)
-            var txtCount = 0
-            for ((entry, f) in entries) {
-                checkCancel()
-                if (f == null || !f.exists() || f.length() <= 0L) continue
-                val normRel = "/${entry.path.trimStart('/')}"
-                if ((entry.isTextCandidate || entry.path.contains("contexts", ignoreCase = true)) && f.length() <= MAX_TEXT_CONFIG_BYTES) {
-                    val txt = runCatching { f.readText(StandardCharsets.UTF_8) }.getOrDefault("")
-                    if (txt.isNotBlank()) {
-                        txtCount++
-                        if (entry.path.contains("contexts", ignoreCase = true)) {
-                            analyzePermissionOrSelinuxConfig(displayPartName, normRel, txt, emptySet(), emptySet())
-                                ?.let { selinuxList.add(it) }
-                        } else {
-                            parseInitPropUeventText(displayPartName, normRel, txt, initDaemonList, devNodeList, propList)
-                        }
+                    status = if (encCount > 0) "ENCRYPTED" else "UNEXTRACTED",
+                    sizeBytes = file.length(),
+                    note = if (encCount > 0) {
+                        "Зашифрованный ZIP-раздел (шифрованных записей: $encCount)"
+                    } else {
+                        "ZIP-секция контейнера (распакуйте через «Полная распаковка .bin»)"
                     }
-                }
-                classifyVirtualFile(
-                    ref = VirtualItemRef.DiskFile(displayPartName, normRel, f),
-                    apkJarRefs = apkJarRefs,
-                    xmlPermRefs = xmlPermRefs,
-                    nativeLibRefs = nativeLibRefs,
-                    initPropRefs = initPropRefs
-                )
-            }
-            partitionStatuses.add(
-                MaxPartitionStatus(
-                    partitionName = displayPartName,
-                    sourcePath = file.name,
-                    fsType = "CPIO",
-                    status = "SCANNED",
-                    sizeBytes = clampedSize,
-                    note = "CPIO ramdisk/архив: записей ${entries.size}, текстовых конфигов $txtCount"
                 )
             )
             return
         }
 
-        // 4. DESA контейнер (на offset 0 или вырезанном блоке)
-        if (baseOffset == 0L && !skipTopLevelDesaIfSplit) {
-            val desa = runCatching { FirmwareEngine.parseDesaInfoIfPresent(file) }.getOrNull()
-            if (desa != null) {
-                partitionStatuses.add(
-                    MaxPartitionStatus(
-                        partitionName = displayPartName,
-                        sourcePath = file.name,
-                        fsType = "DESA",
-                        status = "SCANNED",
-                        sizeBytes = clampedSize,
-                        note = "Контейнер DESA v${desa.version}: секций ${desa.partCount}"
-                    )
-                )
-                desa.entries.forEach { entry ->
-                    checkCancel()
-                    if (entry.offset < 0L || entry.size <= 0L || entry.offset >= file.length()) return@forEach
-                    inspectCandidateContainer(
-                        file = file,
-                        displayPartName = entry.fileName.substringBeforeLast('.'),
-                        probeDir = probeDir,
-                        resolvedFsTargets = resolvedFsTargets,
-                        seenFsKeys = seenFsKeys,
-                        partitionStatuses = partitionStatuses,
-                        initDaemonList = initDaemonList,
-                        devNodeList = devNodeList,
-                        propList = propList,
-                        selinuxList = selinuxList,
-                        apkJarRefs = apkJarRefs,
-                        xmlPermRefs = xmlPermRefs,
-                        nativeLibRefs = nativeLibRefs,
-                        initPropRefs = initPropRefs,
-                        baseOffset = entry.offset,
-                        regionSize = minOf(entry.size, file.length() - entry.offset),
-                        depth = depth + 1,
-                        checkCancel = checkCancel,
-                        onDeepScanProgress = onDeepScanProgress
-                    )
-                }
-                return
-            }
-        }
-
-        // 5. Android OTA CrAU payload.bin
-        if (baseOffset == 0L && !skipTopLevelPayloadIfExtracted && PayloadEngine.isCrAuFile(file)) {
-            val info = runCatching { PayloadEngine.parseManifestIfPresent(file) }.getOrNull()
-            if (info != null && info.partitions.isNotEmpty()) {
-                val pDir = File(probeDir, "payload_${System.nanoTime()}").apply { mkdirs() }
-                partitionStatuses.add(
-                    MaxPartitionStatus(
-                        partitionName = displayPartName,
-                        sourcePath = file.name,
-                        fsType = "CRAU",
-                        status = "SCANNED",
-                        sizeBytes = clampedSize,
-                        note = "Android OTA CrAU v${info.fileFormatVersion}: разделов ${info.partitions.size}"
-                    )
-                )
-                info.partitions.forEach { p ->
-                    checkCancel()
-                    val outImg = File(pDir, p.imgFileName)
-                    val ok = runCatching {
-                        PayloadEngine.extractPartitionToFile(file, info.dataOffset, p, info.blockSize, outImg)
-                        outImg.exists() && outImg.length() > 0L
-                    }.getOrDefault(false)
-                    if (ok) {
-                        inspectCandidateContainer(
-                            file = outImg,
-                            displayPartName = p.name,
-                            probeDir = probeDir,
-                            resolvedFsTargets = resolvedFsTargets,
-                            seenFsKeys = seenFsKeys,
-                            partitionStatuses = partitionStatuses,
-                            initDaemonList = initDaemonList,
-                            devNodeList = devNodeList,
-                            propList = propList,
-                            selinuxList = selinuxList,
-                            apkJarRefs = apkJarRefs,
-                            xmlPermRefs = xmlPermRefs,
-                            nativeLibRefs = nativeLibRefs,
-                            initPropRefs = initPropRefs,
-                            depth = depth + 1,
-                            checkCancel = checkCancel,
-                            onDeepScanProgress = onDeepScanProgress
-                        )
-                    }
-                }
-                return
-            }
-        }
-
-        // 6. Android Sparse -> raw
-        val isSparseAtOffset = if (baseOffset == 0L) {
-            Ext4Engine.isSparseImage(file)
-        } else {
-            clampedSize >= 28L && hasSparseMagicAt(file, baseOffset)
-        }
-        if (isSparseAtOffset) {
-            val sparseSource = if (baseOffset == 0L) {
-                file
-            } else {
-                File(probeDir, "sparse_slice_${sanitizeSeg(displayPartName)}_${System.nanoTime()}.img").also { sl ->
-                    copyFileSlice(file, baseOffset, minOf(clampedSize, 1024L * 1024L * 1024L), sl)
-                }
-            }
-            val rawOut = File(probeDir, "unsparse_${sanitizeSeg(displayPartName)}_${System.nanoTime()}.img")
-            val written = MaxPartitionScanner.unsparseToTempFile(sparseSource, rawOut)
-            if (sparseSource != file && sparseSource.exists()) runCatching { sparseSource.delete() }
+        // 1. Android Sparse -> raw
+        if (Ext4Engine.isSparseImage(file)) {
+            val rawOut = File(probeDir, "unsparse_${displayPartName}_${System.nanoTime()}.img")
+            val written = MaxPartitionScanner.unsparseToTempFile(file, rawOut)
             if (written == null || written <= 0L || !rawOut.exists()) {
                 partitionStatuses.add(
                     MaxPartitionStatus(
@@ -1302,37 +892,37 @@ object MaxVagAnalysisEngine {
                         sourcePath = file.name,
                         fsType = "SPARSE",
                         status = "UNEXTRACTED",
-                        sizeBytes = clampedSize,
+                        sizeBytes = file.length(),
                         note = "Не удалось преобразовать Android Sparse-образ в raw"
                     )
                 )
                 return
             }
             if (MaxPartitionScanner.isSuperImage(rawOut)) {
-                inspectSuperContainer(rawOut, displayPartName, 0L, probeDir, ::addFsTarget, partitionStatuses)
+                inspectSuperContainer(rawOut, displayPartName, probeDir, resolvedFsTargets, partitionStatuses)
             } else {
-                addFsTarget(displayPartName, rawOut, 0L)
+                resolvedFsTargets.add(displayPartName to rawOut)
             }
             return
         }
 
-        // 7. Android Dynamic Partitions super.img
-        if (MaxPartitionScanner.isSuperImage(file, baseOffset)) {
-            inspectSuperContainer(file, displayPartName, baseOffset, probeDir, ::addFsTarget, partitionStatuses)
+        // 2. Android Dynamic Partitions super.img
+        if (MaxPartitionScanner.isSuperImage(file)) {
+            inspectSuperContainer(file, displayPartName, probeDir, resolvedFsTargets, partitionStatuses)
             return
         }
 
-        // 8. Raw EXT4 or EROFS (без копирования на диск — напрямую через baseOffset!)
-        if (runCatching { Ext4Engine.isExt4Image(file, baseOffset) }.getOrDefault(false) ||
-            MaxPartitionScanner.isErofsImage(file, baseOffset)
+        // 3. Raw EXT4 or EROFS
+        if (runCatching { Ext4Engine.isExt4Image(file) }.getOrDefault(false) ||
+            MaxPartitionScanner.isErofsImage(file)
         ) {
-            addFsTarget(displayPartName, file, baseOffset)
+            resolvedFsTargets.add(displayPartName to file)
             return
         }
 
-        // 9. Android Boot Image (ANDROID!)
-        if (runCatching { BootImgEngine.isBootImage(file, baseOffset) }.getOrDefault(false)) {
-            val hdr = runCatching { BootImgEngine.parseHeader(file, baseOffset) }.getOrNull()
+        // 4. Android Boot Image (ANDROID!)
+        if (runCatching { BootImgEngine.isBootImage(file) }.getOrDefault(false)) {
+            val hdr = runCatching { BootImgEngine.parseHeader(file) }.getOrNull()
             if (hdr == null) {
                 partitionStatuses.add(
                     MaxPartitionStatus(
@@ -1340,7 +930,7 @@ object MaxVagAnalysisEngine {
                         sourcePath = file.name,
                         fsType = "BOOT",
                         status = "UNREADABLE",
-                        sizeBytes = clampedSize,
+                        sizeBytes = file.length(),
                         note = "Повреждённый заголовок ANDROID! boot.img"
                     )
                 )
@@ -1354,7 +944,7 @@ object MaxVagAnalysisEngine {
                         sourcePath = file.name,
                         fsType = "BOOT",
                         status = "PARTIAL",
-                        sizeBytes = clampedSize,
+                        sizeBytes = file.length(),
                         note = "Boot v${hdr.headerVersion} (cmdline: ${hdr.cmdline}); ramdisk отсутствует или не GZIP/CPIO"
                     )
                 )
@@ -1392,23 +982,16 @@ object MaxVagAnalysisEngine {
                     sourcePath = file.name,
                     fsType = "BOOT",
                     status = "SCANNED",
-                    sizeBytes = clampedSize,
+                    sizeBytes = file.length(),
                     note = "Ramdisk CPIO записей: ${entries.size}, текстовых конфигов init/sepolicy: $inspectedCount"
                 )
             )
             return
         }
 
-        // 10. DTB / DTBO
-        if (MaxPartitionScanner.isDtbOrDtboAt(file, baseOffset)) {
-            val dtbSource = if (baseOffset == 0L) {
-                file
-            } else {
-                File(probeDir, "dtb_slice_${sanitizeSeg(displayPartName)}_${System.nanoTime()}.dtb").also { sl ->
-                    copyFileSlice(file, baseOffset, minOf(clampedSize, 16L * 1024L * 1024L), sl)
-                }
-            }
-            val dtbStrings = MaxPartitionScanner.scanDtbAutomotiveStrings(dtbSource, NATIVE_DRIVER_KEYWORDS)
+        // 5. DTB / DTBO
+        if (MaxPartitionScanner.isDtbOrDtbo(file)) {
+            val dtbStrings = MaxPartitionScanner.scanDtbAutomotiveStrings(file, NATIVE_DRIVER_KEYWORDS)
             dtbStrings.forEach { s ->
                 DEV_NODE_REGEX.findAll(s).forEach { m ->
                     val node = m.groupValues[1]
@@ -1423,311 +1006,20 @@ object MaxVagAnalysisEngine {
                     )
                 }
             }
-            if (dtbSource != file && dtbSource.exists()) runCatching { dtbSource.delete() }
             partitionStatuses.add(
                 MaxPartitionStatus(
                     partitionName = displayPartName,
                     sourcePath = file.name,
                     fsType = "DTB/DTBO",
                     status = "SCANNED",
-                    sizeBytes = clampedSize,
+                    sizeBytes = file.length(),
                     note = "Извлечено аппаратных/DeviceTree-строк: ${dtbStrings.size}"
                 )
             )
             return
         }
 
-        // 11. GPT-таблица разделов (EFI PART) внутри неразрезанного образа
-        val gptParts = if (clampedSize >= 4096L) MaxPartitionScanner.parseGptPartitions(file, baseOffset) else emptyList()
-        if (gptParts.isNotEmpty()) {
-            partitionStatuses.add(
-                MaxPartitionStatus(
-                    partitionName = displayPartName,
-                    sourcePath = file.name,
-                    fsType = "GPT",
-                    status = "SCANNED",
-                    sizeBytes = clampedSize,
-                    note = "Таблица GPT: ${gptParts.size} разделов (${gptParts.take(10).joinToString(", ") { it.name }})"
-                )
-            )
-            gptParts.forEach { gp ->
-                checkCancel()
-                inspectCandidateContainer(
-                    file = file,
-                    displayPartName = gp.name,
-                    probeDir = probeDir,
-                    resolvedFsTargets = resolvedFsTargets,
-                    seenFsKeys = seenFsKeys,
-                    partitionStatuses = partitionStatuses,
-                    initDaemonList = initDaemonList,
-                    devNodeList = devNodeList,
-                    propList = propList,
-                    selinuxList = selinuxList,
-                    apkJarRefs = apkJarRefs,
-                    xmlPermRefs = xmlPermRefs,
-                    nativeLibRefs = nativeLibRefs,
-                    initPropRefs = initPropRefs,
-                    baseOffset = gp.offsetBytes,
-                    regionSize = gp.sizeBytes,
-                    depth = depth + 1,
-                    checkCancel = checkCancel,
-                    onDeepScanProgress = onDeepScanProgress
-                )
-            }
-            return
-        }
-
-        // 12. Прямое сканирование ELF / QNX / SquashFS / VNDRBOOT (например, после распаковки GZIP)
-        val shortTag = detectShortContainerTagAt(file, baseOffset)
-        var binaryScannedAtStep12 = false
-        if (shortTag in setOf("ELF", "QNX", "SQUASHFS", "VNDRBOOT")) {
-            val sigSummary = MaxPartitionScanner.scanBinaryAutomotiveSignals(
-                file = file,
-                baseOffset = baseOffset,
-                maxScanBytes = minOf(clampedSize, 48L * 1024L * 1024L),
-                keywords = LONG_AUTO_KEYWORDS + NATIVE_DRIVER_KEYWORDS
-            )
-            appendBinaryAutoSignals(
-                partName = displayPartName,
-                sourceName = file.name,
-                summary = sigSummary,
-                initDaemonList = initDaemonList,
-                devNodeList = devNodeList,
-                propList = propList
-            )
-            partitionStatuses.add(
-                MaxPartitionStatus(
-                    partitionName = displayPartName,
-                    sourcePath = file.name,
-                    fsType = shortTag,
-                    status = "SCANNED",
-                    sizeBytes = clampedSize,
-                    note = "Бинарный блок $shortTag: /dev=${sigSummary.devNodes.size}, свойств=${sigSummary.props.size}, авто-строк=${sigSummary.matchedKeywords.size}"
-                )
-            )
-            binaryScannedAtStep12 = true
-            if (clampedSize < 65536L || baseOffset != 0L || depth > 1) return
-        }
-
-        // 13. Глубокий карвинг по всему композитному файлу (> 64 КБ) для original.bin, header.bin и распакованных _ungz
-        if (depth <= 1 && clampedSize >= 65536L && baseOffset == 0L) {
-            val carvedRegions = MaxPartitionScanner.carveCompositeContainerRegions(
-                file = file,
-                existingGzipOffsets = existingGzipOffsets,
-                onProgress = onDeepScanProgress
-            ).let { list ->
-                if (binaryScannedAtStep12) {
-                    // Сам внешний ELF/QNX/SquashFS уже учтён в шаге 12 — не дублируем offset 0
-                    list.filter { it.offsetBytes > 0L }
-                } else {
-                    list
-                }
-            }
-            if (carvedRegions.isNotEmpty()) {
-                var fsCount = 0
-                var subContainerCount = 0
-                var rawBinCount = 0
-                carvedRegions.forEach { reg ->
-                    checkCancel()
-                    when (reg.kind) {
-                        MaxPartitionScanner.CarvedKind.EXT4,
-                        MaxPartitionScanner.CarvedKind.EROFS -> {
-                            addFsTarget(reg.label, file, reg.offsetBytes)
-                            fsCount++
-                        }
-                        MaxPartitionScanner.CarvedKind.SPARSE,
-                        MaxPartitionScanner.CarvedKind.SUPER,
-                        MaxPartitionScanner.CarvedKind.ANDROID_BOOT,
-                        MaxPartitionScanner.CarvedKind.DTB,
-                        MaxPartitionScanner.CarvedKind.DTBO,
-                        MaxPartitionScanner.CarvedKind.GZIP,
-                        MaxPartitionScanner.CarvedKind.TAR,
-                        MaxPartitionScanner.CarvedKind.CPIO -> {
-                            subContainerCount++
-                            inspectCandidateContainer(
-                                file = file,
-                                displayPartName = reg.label,
-                                probeDir = probeDir,
-                                resolvedFsTargets = resolvedFsTargets,
-                                seenFsKeys = seenFsKeys,
-                                partitionStatuses = partitionStatuses,
-                                initDaemonList = initDaemonList,
-                                devNodeList = devNodeList,
-                                propList = propList,
-                                selinuxList = selinuxList,
-                                apkJarRefs = apkJarRefs,
-                                xmlPermRefs = xmlPermRefs,
-                                nativeLibRefs = nativeLibRefs,
-                                initPropRefs = initPropRefs,
-                                baseOffset = reg.offsetBytes,
-                                regionSize = minOf(reg.estimatedSizeBytes, file.length() - reg.offsetBytes),
-                                depth = depth + 1,
-                                checkCancel = checkCancel,
-                                onDeepScanProgress = onDeepScanProgress
-                            )
-                        }
-                        MaxPartitionScanner.CarvedKind.ZIP_APK -> {
-                            val carvedZip = File(probeDir, "carved_${sanitizeSeg(reg.label)}_${System.nanoTime()}.zip")
-                            if (extractEmbeddedZipStream(file, reg.offsetBytes, carvedZip)) {
-                                subContainerCount++
-                                if (readZipEntrySmallBytes(carvedZip, "AndroidManifest.xml", 128 * 1024) != null) {
-                                    apkJarRefs.add(VirtualItemRef.DiskFile(displayPartName, "/${reg.label}.apk", carvedZip))
-                                } else {
-                                    inspectCandidateContainer(
-                                        file = carvedZip,
-                                        displayPartName = reg.label,
-                                        probeDir = probeDir,
-                                        resolvedFsTargets = resolvedFsTargets,
-                                        seenFsKeys = seenFsKeys,
-                                        partitionStatuses = partitionStatuses,
-                                        initDaemonList = initDaemonList,
-                                        devNodeList = devNodeList,
-                                        propList = propList,
-                                        selinuxList = selinuxList,
-                                        apkJarRefs = apkJarRefs,
-                                        xmlPermRefs = xmlPermRefs,
-                                        nativeLibRefs = nativeLibRefs,
-                                        initPropRefs = initPropRefs,
-                                        depth = depth + 1,
-                                        checkCancel = checkCancel,
-                                        onDeepScanProgress = onDeepScanProgress
-                                    )
-                                }
-                            } else if (carvedZip.exists()) {
-                                runCatching { carvedZip.delete() }
-                            }
-                        }
-                        MaxPartitionScanner.CarvedKind.DESA -> {
-                            // Если внутри композитного файла DESA со сдвигом (например за OEM-заголовком)
-                            val desaSlice = File(probeDir, "desa_${reg.offsetBytes.toString(16)}.bin")
-                            if (reg.offsetBytes > 0L && reg.estimatedSizeBytes <= 768L * 1024L * 1024L) {
-                                copyFileSlice(file, reg.offsetBytes, minOf(reg.estimatedSizeBytes, file.length() - reg.offsetBytes), desaSlice)
-                                if (desaSlice.exists() && FirmwareEngine.parseDesaInfoIfPresent(desaSlice) != null) {
-                                    subContainerCount++
-                                    inspectCandidateContainer(
-                                        file = desaSlice,
-                                        displayPartName = reg.label,
-                                        probeDir = probeDir,
-                                        resolvedFsTargets = resolvedFsTargets,
-                                        seenFsKeys = seenFsKeys,
-                                        partitionStatuses = partitionStatuses,
-                                        initDaemonList = initDaemonList,
-                                        devNodeList = devNodeList,
-                                        propList = propList,
-                                        selinuxList = selinuxList,
-                                        apkJarRefs = apkJarRefs,
-                                        xmlPermRefs = xmlPermRefs,
-                                        nativeLibRefs = nativeLibRefs,
-                                        initPropRefs = initPropRefs,
-                                        depth = depth + 1,
-                                        checkCancel = checkCancel,
-                                        onDeepScanProgress = onDeepScanProgress
-                                    )
-                                }
-                            }
-                        }
-                        MaxPartitionScanner.CarvedKind.CRAU -> {
-                            val paySlice = File(probeDir, "payload_${reg.offsetBytes.toString(16)}.bin")
-                            if (reg.offsetBytes > 0L) {
-                                copyFileSlice(file, reg.offsetBytes, minOf(reg.estimatedSizeBytes, file.length() - reg.offsetBytes), paySlice)
-                                if (paySlice.exists() && PayloadEngine.isCrAuFile(paySlice)) {
-                                    subContainerCount++
-                                    inspectCandidateContainer(
-                                        file = paySlice,
-                                        displayPartName = reg.label,
-                                        probeDir = probeDir,
-                                        resolvedFsTargets = resolvedFsTargets,
-                                        seenFsKeys = seenFsKeys,
-                                        partitionStatuses = partitionStatuses,
-                                        initDaemonList = initDaemonList,
-                                        devNodeList = devNodeList,
-                                        propList = propList,
-                                        selinuxList = selinuxList,
-                                        apkJarRefs = apkJarRefs,
-                                        xmlPermRefs = xmlPermRefs,
-                                        nativeLibRefs = nativeLibRefs,
-                                        initPropRefs = initPropRefs,
-                                        depth = depth + 1,
-                                        checkCancel = checkCancel,
-                                        onDeepScanProgress = onDeepScanProgress
-                                    )
-                                }
-                            }
-                        }
-                        MaxPartitionScanner.CarvedKind.ELF,
-                        MaxPartitionScanner.CarvedKind.QNX_IFS,
-                        MaxPartitionScanner.CarvedKind.SQUASHFS,
-                        MaxPartitionScanner.CarvedKind.VNDRBOOT -> {
-                            rawBinCount++
-                            val sigSummary = MaxPartitionScanner.scanBinaryAutomotiveSignals(
-                                file = file,
-                                baseOffset = reg.offsetBytes,
-                                maxScanBytes = minOf(reg.estimatedSizeBytes, 24L * 1024L * 1024L),
-                                keywords = LONG_AUTO_KEYWORDS + NATIVE_DRIVER_KEYWORDS
-                            )
-                            appendBinaryAutoSignals(
-                                partName = reg.label,
-                                sourceName = "${file.name}@0x${reg.offsetBytes.toString(16)}",
-                                summary = sigSummary,
-                                initDaemonList = initDaemonList,
-                                devNodeList = devNodeList,
-                                propList = propList
-                            )
-                        }
-                    }
-                }
-                val previewTags = carvedRegions.take(6).joinToString(", ") {
-                    "${it.kind.name}@0x${it.offsetBytes.toString(16)}"
-                }
-                partitionStatuses.add(
-                    MaxPartitionStatus(
-                        partitionName = displayPartName,
-                        sourcePath = file.name,
-                        fsType = "COMPOSITE",
-                        status = if (fsCount > 0 || subContainerCount > 0) "SCANNED" else "PARTIAL",
-                        sizeBytes = clampedSize,
-                        note = "Найдено встроенных объектов: ${carvedRegions.size} (ФС=$fsCount, контейнеров=$subContainerCount, ELF/QNX/SquashFS=$rawBinCount): $previewTags"
-                    )
-                )
-                return
-            }
-            if (binaryScannedAtStep12) return
-        }
-
-        // 14. Если даже после полного сканирования ничего не найдено — проверяем текстовые авто-строки (не зашифрован ли только заголовок)
-        if (clampedSize >= 65536L) {
-            val sigSummary = MaxPartitionScanner.scanBinaryAutomotiveSignals(
-                file = file,
-                baseOffset = baseOffset,
-                maxScanBytes = minOf(clampedSize, 16L * 1024L * 1024L),
-                keywords = LONG_AUTO_KEYWORDS + NATIVE_DRIVER_KEYWORDS
-            )
-            if (sigSummary.devNodes.isNotEmpty() || sigSummary.props.isNotEmpty() ||
-                sigSummary.initCommands.isNotEmpty() || sigSummary.matchedKeywords.size >= 3
-            ) {
-                appendBinaryAutoSignals(
-                    partName = displayPartName,
-                    sourceName = file.name,
-                    summary = sigSummary,
-                    initDaemonList = initDaemonList,
-                    devNodeList = devNodeList,
-                    propList = propList
-                )
-                partitionStatuses.add(
-                    MaxPartitionStatus(
-                        partitionName = displayPartName,
-                        sourcePath = file.name,
-                        fsType = "RAW_AUTO",
-                        status = "PARTIAL",
-                        sizeBytes = clampedSize,
-                        note = "Сырой образ (без EXT4/Boot): /dev=${sigSummary.devNodes.size}, свойств=${sigSummary.props.size}, авто-маркеров=${sigSummary.matchedKeywords.size}"
-                    )
-                )
-                return
-            }
-        }
-
-        // 15. Всё остальное — подтверждённо зашифрованный или неизвестный бинарный блок
+        // 6. Всё остальное (DESA, CrAU payload.bin, QNX, ELF, зашифрованные блоки) — явно помечаем!
         val reason = FirmwareEngine.classifyUnopenableAsExt4OrBootReason(file)
             ?: "Неизвестный бинарный образ (${file.name})"
         val status = when {
@@ -1743,19 +1035,14 @@ object MaxVagAnalysisEngine {
             reason.contains("VNDRBOOT") -> "VENDOR_BOOT"
             else -> "BIN"
         }
-        val extraCheckNote = if (clampedSize >= 65536L && status == "ENCRYPTED") {
-            "$reason (проверено глубоким карвингом: вложенные EXT4/EROFS/Boot/GZIP/ZIP/TAR/CPIO/GPT не обнаружены)"
-        } else {
-            reason
-        }
         partitionStatuses.add(
             MaxPartitionStatus(
                 partitionName = displayPartName,
                 sourcePath = file.name,
                 fsType = fsTag,
                 status = status,
-                sizeBytes = clampedSize,
-                note = extraCheckNote
+                sizeBytes = file.length(),
+                note = reason
             )
         )
     }
@@ -1763,12 +1050,11 @@ object MaxVagAnalysisEngine {
     private fun inspectSuperContainer(
         superFile: File,
         displayPartName: String,
-        baseOffset: Long = 0L,
         probeDir: File,
-        addFsTarget: (String, File, Long) -> Unit,
+        resolvedFsTargets: MutableList<Pair<String, File>>,
         partitionStatuses: MutableList<MaxPartitionStatus>
     ) {
-        val extents = MaxPartitionScanner.parseSuperPartitions(superFile, baseOffset)
+        val extents = MaxPartitionScanner.parseSuperPartitions(superFile)
         if (extents.isEmpty()) {
             partitionStatuses.add(
                 MaxPartitionStatus(
@@ -1793,210 +1079,21 @@ object MaxVagAnalysisEngine {
             )
         )
         extents.forEach { ext ->
-            if (Ext4Engine.isExt4Image(superFile, ext.offsetBytes) ||
-                MaxPartitionScanner.isErofsImage(superFile, ext.offsetBytes)
-            ) {
-                addFsTarget(ext.name, superFile, ext.offsetBytes)
+            val sliceFile = File(probeDir, "super_${ext.name}_${System.nanoTime()}.img")
+            if (MaxPartitionScanner.sliceSuperPartitionToTempFile(superFile, ext, sliceFile)) {
+                resolvedFsTargets.add(ext.name to sliceFile)
             } else {
-                val sliceFile = File(probeDir, "super_${ext.name}_${System.nanoTime()}.img")
-                if (MaxPartitionScanner.sliceSuperPartitionToTempFile(superFile, ext, sliceFile)) {
-                    addFsTarget(ext.name, sliceFile, 0L)
-                } else {
-                    partitionStatuses.add(
-                        MaxPartitionStatus(
-                            partitionName = ext.name,
-                            sourcePath = "${superFile.name}:${ext.name}",
-                            fsType = "SUPER_SLICE",
-                            status = "UNEXTRACTED",
-                            sizeBytes = ext.sizeBytes,
-                            note = "Не удалось вырезать динамический раздел ${ext.name} (размер ${ext.sizeBytes} Б)"
-                        )
-                    )
-                }
-            }
-        }
-    }
-
-    private fun appendBinaryAutoSignals(
-        partName: String,
-        sourceName: String,
-        summary: MaxPartitionScanner.BinaryAutoSignalSummary,
-        initDaemonList: MutableList<MaxInitDaemonFinding>,
-        devNodeList: MutableList<MaxDevNodeFinding>,
-        propList: MutableList<MaxPropFinding>
-    ) {
-        summary.devNodes.forEach { node ->
-            devNodeList.add(
-                MaxDevNodeFinding(
-                    deviceNode = node,
-                    partition = partName,
-                    sourceFile = sourceName,
-                    subsystem = classifyDriverSubsystem(node),
-                    contextLine = "Найден узел в $sourceName"
-                )
-            )
-        }
-        summary.props.forEach { (k, v) ->
-            propList.add(MaxPropFinding(key = k, value = v, partition = partName, sourceFile = sourceName))
-        }
-        summary.initCommands.forEach { cmd ->
-            val parts = cmd.split(Regex("\\s+"))
-            if (parts.size >= 3) {
-                initDaemonList.add(
-                    MaxInitDaemonFinding(
-                        serviceName = parts[1],
-                        binaryPath = parts[2],
-                        partition = partName,
-                        sourceFile = sourceName,
-                        userGroup = "raw",
-                        seclabel = null,
-                        argsLine = parts.drop(3).joinToString(" ")
+                partitionStatuses.add(
+                    MaxPartitionStatus(
+                        partitionName = ext.name,
+                        sourcePath = "${superFile.name}:${ext.name}",
+                        fsType = "SUPER_SLICE",
+                        status = "UNEXTRACTED",
+                        sizeBytes = ext.sizeBytes,
+                        note = "Не удалось вырезать динамический раздел ${ext.name} (размер ${ext.sizeBytes} Б)"
                     )
                 )
             }
-        }
-    }
-
-    private fun extractOffsetsFromSplitNames(files: List<File>): Set<Long> {
-        val hexRegex = Regex("_0x([0-9a-fA-F]+)(?:\\.[a-zA-Z0-9]+)?$")
-        val out = HashSet<Long>()
-        files.forEach { f ->
-            if (f.name.lowercase(Locale.US).contains("gzip")) {
-                val m = hexRegex.find(f.name)
-                m?.groupValues?.getOrNull(1)?.toLongOrNull(16)?.let { out.add(it) }
-            }
-        }
-        return out
-    }
-
-    private fun hasSparseMagicAt(file: File, baseOffset: Long): Boolean {
-        if (baseOffset < 0L || file.length() < baseOffset + 28L) return false
-        return runCatching {
-            val h = ByteArray(4)
-            RandomAccessFile(file, "r").use { raf ->
-                raf.seek(baseOffset)
-                raf.readFully(h)
-            }
-            (h[0].toInt() and 0xFF) == 0x3A &&
-                (h[1].toInt() and 0xFF) == 0xFF &&
-                (h[2].toInt() and 0xFF) == 0x26 &&
-                (h[3].toInt() and 0xFF) == 0xED
-        }.getOrDefault(false)
-    }
-
-    private fun copyFileSlice(src: File, offset: Long, length: Long, dest: File) {
-        if (offset < 0L || length <= 0L || offset >= src.length()) return
-        val clamped = minOf(length, src.length() - offset)
-        dest.parentFile?.mkdirs()
-        val buf = ByteArray(64 * 1024)
-        RandomAccessFile(src, "r").use { raf ->
-            raf.seek(offset)
-            dest.outputStream().use { out ->
-                var rem = clamped
-                while (rem > 0L) {
-                    val r = raf.read(buf, 0, minOf(buf.size.toLong(), rem).toInt())
-                    if (r <= 0) break
-                    out.write(buf, 0, r)
-                    rem -= r.toLong()
-                }
-            }
-        }
-    }
-
-    private fun extractEmbeddedZipStream(src: File, offset: Long, destZip: File): Boolean {
-        if (offset < 0L || offset >= src.length()) return false
-        destZip.parentFile?.mkdirs()
-        if (destZip.exists()) destZip.delete()
-        val maxScan = minOf(src.length() - offset, 256L * 1024L * 1024L)
-        var entriesWritten = 0
-        val buf = ByteArray(64 * 1024)
-        return runCatching {
-            RandomAccessFile(src, "r").use { raf ->
-                raf.seek(offset)
-                val bounded = object : java.io.InputStream() {
-                    var rem = maxScan
-                    override fun read(): Int {
-                        if (rem <= 0L) return -1
-                        val b = raf.read()
-                        if (b >= 0) rem--
-                        return b
-                    }
-                    override fun read(b: ByteArray, off: Int, len: Int): Int {
-                        if (rem <= 0L) return -1
-                        val r = raf.read(b, off, minOf(len.toLong(), rem).toInt())
-                        if (r > 0) rem -= r.toLong()
-                        return r
-                    }
-                }.buffered(64 * 1024)
-                ZipInputStream(bounded).use { zis ->
-                    ZipOutputStream(destZip.outputStream().buffered()).use { zos ->
-                        while (entriesWritten < 8000) {
-                            val ze = try {
-                                zis.nextEntry
-                            } catch (e: java.util.zip.ZipException) {
-                                if (entriesWritten > 0) null else throw e
-                            } catch (e: java.io.EOFException) {
-                                if (entriesWritten > 0) null else throw e
-                            } ?: break
-                            if (ze.isDirectory || ze.name.isBlank()) {
-                                runCatching { zis.closeEntry() }
-                                continue
-                            }
-                            zos.putNextEntry(ZipEntry(ze.name))
-                            while (true) {
-                                val r = try {
-                                    zis.read(buf)
-                                } catch (_: java.util.zip.ZipException) {
-                                    -1
-                                }
-                                if (r <= 0) break
-                                zos.write(buf, 0, r)
-                            }
-                            zos.closeEntry()
-                            runCatching { zis.closeEntry() }
-                            entriesWritten++
-                        }
-                    }
-                }
-            }
-            entriesWritten > 0 && destZip.exists() && destZip.length() > 22L
-        }.getOrDefault(false)
-    }
-
-    private fun detectShortContainerTag(file: File): String = detectShortContainerTagAt(file, 0L)
-
-    private fun detectShortContainerTagAt(file: File, baseOffset: Long): String {
-        if (!file.exists() || baseOffset < 0L || file.length() <= baseOffset + 4L) return "BIN"
-        return when {
-            MaxPartitionScanner.isTarFile(file, baseOffset) -> "TAR"
-            BootImgEngine.isCpioStreamFile(file, baseOffset) -> "CPIO"
-            Ext4Engine.isExt4Image(file, baseOffset) -> "EXT4"
-            MaxPartitionScanner.isErofsImage(file, baseOffset) -> "EROFS"
-            BootImgEngine.isBootImage(file, baseOffset) -> "BOOT"
-            hasSparseMagicAt(file, baseOffset) -> "SPARSE"
-            MaxPartitionScanner.isSuperImage(file, baseOffset) -> "SUPER"
-            MaxPartitionScanner.isDtbOrDtboAt(file, baseOffset) -> "DTB"
-            MaxPartitionScanner.isZipAt(file, baseOffset) -> "ZIP"
-            else -> runCatching {
-                val h = ByteArray(8)
-                RandomAccessFile(file, "r").use { raf ->
-                    raf.seek(baseOffset)
-                    raf.read(h)
-                }
-                val b0 = h[0].toInt() and 0xFF
-                val b1 = h[1].toInt() and 0xFF
-                val b2 = h[2].toInt() and 0xFF
-                val b3 = h[3].toInt() and 0xFF
-                when {
-                    b0 == 0x7F && b1 == 'E'.code && b2 == 'L'.code && b3 == 'F'.code -> "ELF"
-                    (b0 == 'h'.code && b1 == 's'.code && b2 == 'q'.code && b3 == 's'.code) ||
-                        (b0 == 's'.code && b1 == 'q'.code && b2 == 's'.code && b3 == 'h'.code) -> "SQUASHFS"
-                    (b0 == 0xEB && b1 == 0x7E && b2 == 0xFF && b3 == 0x00) ||
-                        (b0 == 0x00 && b1 == 0xFF && b2 == 0x7E && b3 == 0xEB) -> "QNX"
-                    String(h, StandardCharsets.US_ASCII) == "VNDRBOOT" -> "VNDRBOOT"
-                    else -> "BIN"
-                }
-            }.getOrDefault("BIN")
         }
     }
 
@@ -3046,17 +2143,12 @@ object MaxVagAnalysisEngine {
                 .filter { it.exists() && it.isFile && it.length() > 0L }
                 .forEach { candidateImages.putIfAbsent(it.absolutePath, it) }
 
-            val resolvedFsTargets = mutableListOf<FsTarget>()
-            val seenFsKeys = HashSet<String>()
+            val resolvedFsTargets = mutableListOf<Pair<String, File>>()
             val dummyStatuses = mutableListOf<MaxPartitionStatus>()
             val dummyDaemons = mutableListOf<MaxInitDaemonFinding>()
             val dummyDevs = mutableListOf<MaxDevNodeFinding>()
             val dummyProps = mutableListOf<MaxPropFinding>()
             val dummySelinux = mutableListOf<MaxXmlPrivilegeFinding>()
-            val extractedApkRefs = mutableListOf<VirtualItemRef>()
-            val dummyXml = mutableListOf<VirtualItemRef>()
-            val dummyNative = mutableListOf<VirtualItemRef>()
-            val dummyInit = mutableListOf<VirtualItemRef>()
 
             candidateImages.values.forEach { imgFile ->
                 inspectCandidateContainer(
@@ -3064,62 +2156,23 @@ object MaxVagAnalysisEngine {
                     displayPartName = normalizePartitionName(imgFile.name),
                     probeDir = probeDir,
                     resolvedFsTargets = resolvedFsTargets,
-                    seenFsKeys = seenFsKeys,
                     partitionStatuses = dummyStatuses,
                     initDaemonList = dummyDaemons,
                     devNodeList = dummyDevs,
                     propList = dummyProps,
-                    selinuxList = dummySelinux,
-                    apkJarRefs = extractedApkRefs,
-                    xmlPermRefs = dummyXml,
-                    nativeLibRefs = dummyNative,
-                    initPropRefs = dummyInit
+                    selinuxList = dummySelinux
                 )
-            }
-            val origFile = File(workDir, "original.bin")
-            if (origFile.exists() && origFile.isFile && origFile.length() > 0L &&
-                !candidateImages.containsKey(origFile.absolutePath)
-            ) {
-                inspectCandidateContainer(
-                    file = origFile,
-                    displayPartName = "original",
-                    probeDir = probeDir,
-                    resolvedFsTargets = resolvedFsTargets,
-                    seenFsKeys = seenFsKeys,
-                    partitionStatuses = dummyStatuses,
-                    initDaemonList = dummyDaemons,
-                    devNodeList = dummyDevs,
-                    propList = dummyProps,
-                    selinuxList = dummySelinux,
-                    apkJarRefs = extractedApkRefs,
-                    xmlPermRefs = dummyXml,
-                    nativeLibRefs = dummyNative,
-                    initPropRefs = dummyInit
-                )
-            }
-
-            // Проверяем прямые файлы из TAR/CPIO/ZIP
-            val matchedDiskApk = extractedApkRefs.filterIsInstance<VirtualItemRef.DiskFile>()
-                .firstOrNull { ref ->
-                    ref.path.equals(app.fullPath, ignoreCase = true) ||
-                        ref.path.trimStart('/').equals(relNormalized, ignoreCase = true)
-                }
-            if (matchedDiskApk != null && matchedDiskApk.file.exists()) {
-                matchedDiskApk.file.copyTo(destFile, overwrite = true)
-                if (destFile.exists() && destFile.length() > 0L) return true
             }
 
             // Приоритет — целевой раздел app.partition
-            val orderedTargets = resolvedFsTargets.sortedByDescending { fs ->
-                if (fs.partitionLabel.equals(app.partition, ignoreCase = true)) 1 else 0
+            val orderedTargets = resolvedFsTargets.sortedByDescending { (p, _) ->
+                if (p.equals(app.partition, ignoreCase = true)) 1 else 0
             }
 
-            for (fsTarget in orderedTargets) {
-                val fsFile = fsTarget.file
-                val baseOff = fsTarget.baseOffset
+            for ((_, fsFile) in orderedTargets) {
                 when {
-                    runCatching { Ext4Engine.isExt4Image(fsFile, baseOff) }.getOrDefault(false) -> {
-                        val sb = runCatching { Ext4Engine.parseSuperblock(fsFile, baseOff) }.getOrNull() ?: continue
+                    runCatching { Ext4Engine.isExt4Image(fsFile) }.getOrDefault(false) -> {
+                        val sb = runCatching { Ext4Engine.parseSuperblock(fsFile) }.getOrNull() ?: continue
                         val entries = runCatching { Ext4Engine.walkAllFiles(fsFile, sb) }.getOrNull().orEmpty()
                         val match = entries.firstOrNull { e ->
                             !e.isDir && (e.fullPath.equals(app.fullPath, ignoreCase = true) ||
@@ -3130,8 +2183,8 @@ object MaxVagAnalysisEngine {
                             if (destFile.exists() && destFile.length() > 0L) return true
                         }
                     }
-                    MaxPartitionScanner.isErofsImage(fsFile, baseOff) -> {
-                        val sb = MaxPartitionScanner.parseErofsSuperblock(fsFile, baseOff) ?: continue
+                    MaxPartitionScanner.isErofsImage(fsFile) -> {
+                        val sb = MaxPartitionScanner.parseErofsSuperblock(fsFile) ?: continue
                         val entries = runCatching { MaxPartitionScanner.walkErofsAllFiles(fsFile, sb) }
                             .getOrNull().orEmpty()
                         val match = entries.firstOrNull { e ->

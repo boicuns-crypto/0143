@@ -24,8 +24,7 @@ data class BootImgHeaderInfo(
     val osVersionLabel: String,
     val name: String,
     val cmdline: String,
-    val fileSize: Long,
-    val baseOffset: Long = 0L
+    val fileSize: Long
 )
 
 data class RamdiskCpioEntry(
@@ -58,26 +57,25 @@ object BootImgEngine {
     private val CPIO_NEWC_MAGIC = "070701".toByteArray(StandardCharsets.US_ASCII)
     private val CPIO_CRC_MAGIC = "070702".toByteArray(StandardCharsets.US_ASCII)
 
-    fun isBootImage(file: File, baseOffset: Long = 0L): Boolean {
-        if (!file.exists() || baseOffset < 0L || file.length() < baseOffset + 64L) return false
+    fun isBootImage(file: File): Boolean {
+        if (!file.exists() || file.length() < 64L) return false
         return runCatching {
             val magic = ByteArray(8)
             RandomAccessFile(file, "r").use { raf ->
-                raf.seek(baseOffset)
+                raf.seek(0L)
                 raf.readFully(magic)
             }
             magic.contentEquals(BOOT_MAGIC)
         }.getOrDefault(false)
     }
 
-    fun parseHeader(file: File, baseOffset: Long = 0L): BootImgHeaderInfo {
-        require(file.exists() && baseOffset >= 0L && file.length() >= baseOffset + 1660L) {
+    fun parseHeader(file: File): BootImgHeaderInfo {
+        require(file.exists() && file.length() >= 1660L) {
             "Файл слишком мал для заголовка Android Boot (.img)"
         }
         return RandomAccessFile(file, "r").use { raf ->
-            val available = (file.length() - baseOffset).coerceAtMost(2048L).toInt()
-            val hdr = ByteArray(available)
-            raf.seek(baseOffset)
+            val hdr = ByteArray(2048.coerceAtMost(file.length().toInt()))
+            raf.seek(0L)
             raf.readFully(hdr)
             require(hdr.sliceArray(0 until 8).contentEquals(BOOT_MAGIC)) {
                 "Сигнатура ANDROID! не найдена"
@@ -95,7 +93,7 @@ object BootImgEngine {
                 val osVersionRaw = readU32LE(hdr, 16)
                 val pageSize = 4096
                 val cmdline = readCString(hdr, 44, minOf(1536, hdr.size - 44))
-                val kernelOffset = baseOffset + pageSize.toLong()
+                val kernelOffset = pageSize.toLong()
                 val ramdiskOffset = kernelOffset + alignUp(kernelSize, pageSize.toLong())
                 BootImgHeaderInfo(
                     headerVersion = headerVersionCandidate,
@@ -109,8 +107,7 @@ object BootImgEngine {
                     osVersionLabel = decodeOsVersion(osVersionRaw),
                     name = "",
                     cmdline = cmdline,
-                    fileSize = raf.length(),
-                    baseOffset = baseOffset
+                    fileSize = raf.length()
                 )
             } else {
                 val kernelSize = readU32LE(hdr, 8)
@@ -121,7 +118,7 @@ object BootImgEngine {
                 val osVersionRaw = readU32LE(hdr, 44)
                 val name = readCString(hdr, 48, 16)
                 val cmdline = readCString(hdr, 64, minOf(512, hdr.size - 64))
-                val kernelOffset = baseOffset + pageSize.toLong()
+                val kernelOffset = pageSize.toLong()
                 val ramdiskOffset = kernelOffset + alignUp(kernelSize, pageSize.toLong())
                 val secondOffset = ramdiskOffset + alignUp(ramdiskSize, pageSize.toLong())
                 BootImgHeaderInfo(
@@ -136,8 +133,7 @@ object BootImgEngine {
                     osVersionLabel = decodeOsVersion(osVersionRaw),
                     name = name,
                     cmdline = cmdline,
-                    fileSize = raf.length(),
-                    baseOffset = baseOffset
+                    fileSize = raf.length()
                 )
             }
         }
@@ -245,60 +241,6 @@ object BootImgEngine {
         }
         if (written < 0L) error("Файл $targetPath не найден в ramdisk")
         return written
-    }
-
-    fun isCpioStreamFile(file: File, baseOffset: Long = 0L): Boolean {
-        if (!file.exists() || !file.isFile || file.length() < baseOffset + 6L) return false
-        return runCatching {
-            val magic = ByteArray(6)
-            RandomAccessFile(file, "r").use { raf ->
-                raf.seek(baseOffset)
-                raf.readFully(magic)
-            }
-            magic.contentEquals(CPIO_NEWC_MAGIC) || magic.contentEquals(CPIO_CRC_MAGIC)
-        }.getOrDefault(false)
-    }
-
-    fun extractCpioArchiveToDir(
-        cpioFile: File,
-        outDir: File,
-        baseOffset: Long = 0L,
-        maxEntryBytes: Long = 192L * 1024L * 1024L,
-        maxEntries: Int = 20_000
-    ): List<Pair<RamdiskCpioEntry, File?>> {
-        val results = mutableListOf<Pair<RamdiskCpioEntry, File?>>()
-        if (!isCpioStreamFile(cpioFile, baseOffset)) return results
-        outDir.mkdirs()
-        val buf = ByteArray(64 * 1024)
-        RandomAccessFile(cpioFile, "r").use { raf ->
-            raf.seek(baseOffset)
-            val bounded = BufferedInputStream(BoundedRafInputStream(raf, cpioFile.length() - baseOffset), 64 * 1024)
-            runCatching {
-                parseCpioNewcStream(bounded) { entry, dataSize ->
-                    if (results.size >= maxEntries) throw StopCpioTraversalException()
-                    if (entry.isDir || entry.isSymlink || dataSize <= 0L || dataSize > maxEntryBytes) {
-                        results.add(entry to null)
-                        skipFully(bounded, dataSize)
-                    } else {
-                        val rel = entry.path.replace('\\', '/').trimStart('/').ifBlank { "file_${results.size}" }
-                        val safeRel = rel.split('/').filter { it.isNotBlank() && it != "." && it != ".." }.joinToString("/")
-                        val target = File(outDir, safeRel.ifBlank { "entry_${results.size}" })
-                        target.parentFile?.mkdirs()
-                        target.outputStream().use { out ->
-                            var rem = dataSize
-                            while (rem > 0L) {
-                                val r = bounded.read(buf, 0, minOf(buf.size.toLong(), rem).toInt())
-                                if (r <= 0) break
-                                out.write(buf, 0, r)
-                                rem -= r.toLong()
-                            }
-                        }
-                        results.add(entry to target)
-                    }
-                }
-            }
-        }
-        return results
     }
 
     private class StopCpioTraversalException : RuntimeException()

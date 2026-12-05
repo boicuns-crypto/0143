@@ -25,11 +25,10 @@ data class Ext4Superblock(
     val is64Bit: Boolean,
     val volumeName: String,
     val imageSizeBytes: Long,
-    val featureRoCompat: Long = 0L,
-    val baseOffset: Long = 0L
+    val featureRoCompat: Long = 0L
 ) {
     val bgdtOffset: Long
-        get() = baseOffset + (if (blockSize == 1024L) 2048L else blockSize)
+        get() = if (blockSize == 1024L) 2048L else blockSize
 
     val hasMetadataCsum: Boolean
         get() = (featureRoCompat and 0x0400L) != 0L
@@ -146,12 +145,12 @@ object Ext4Engine {
         "/vendor/priv-app"
     )
 
-    fun isExt4Image(file: File, baseOffset: Long = 0L): Boolean {
-        if (!file.exists() || baseOffset < 0L || file.length() < baseOffset + 2048L) return false
+    fun isExt4Image(file: File): Boolean {
+        if (!file.exists() || file.length() < 2048L) return false
         return runCatching {
             RandomAccessFile(file, "r").use { raf ->
                 val magicBuf = ByteArray(2)
-                raf.seek(baseOffset + EXT4_SUPERBLOCK_OFFSET + 0x38L)
+                raf.seek(EXT4_SUPERBLOCK_OFFSET + 0x38L)
                 raf.readFully(magicBuf)
                 readU16LE(magicBuf, 0) == EXT4_MAGIC
             }
@@ -170,18 +169,16 @@ object Ext4Engine {
         }.getOrDefault(false)
     }
 
-    fun parseSuperblock(file: File, baseOffset: Long = 0L): Ext4Superblock {
-        require(file.exists() && baseOffset >= 0L && file.length() >= baseOffset + 2048L) {
-            "Файл .img слишком мал для EXT4"
-        }
+    fun parseSuperblock(file: File): Ext4Superblock {
+        require(file.exists() && file.length() >= 2048L) { "Файл .img слишком мал для EXT4" }
         return RandomAccessFile(file, "r").use { raf ->
-            parseSuperblock(raf, baseOffset)
+            parseSuperblock(raf)
         }
     }
 
-    fun parseSuperblock(raf: RandomAccessFile, baseOffset: Long = 0L): Ext4Superblock {
+    fun parseSuperblock(raf: RandomAccessFile): Ext4Superblock {
         val sb = ByteArray(1024)
-        raf.seek(baseOffset + EXT4_SUPERBLOCK_OFFSET)
+        raf.seek(EXT4_SUPERBLOCK_OFFSET)
         raf.readFully(sb)
         val magic = readU16LE(sb, 0x38)
         require(magic == EXT4_MAGIC) {
@@ -216,8 +213,7 @@ object Ext4Engine {
             is64Bit = is64Bit,
             volumeName = volumeName,
             imageSizeBytes = raf.length(),
-            featureRoCompat = featureRoCompat,
-            baseOffset = baseOffset
+            featureRoCompat = featureRoCompat
         )
     }
 
@@ -740,8 +736,8 @@ object Ext4Engine {
         val inodeTableHi = if (sb.descSize >= 64) readU32LE(descBuf, 0x28) else 0L
         val inodeTableBlock = inodeTableLo or (inodeTableHi shl 32)
 
-        val inodeOffset = sb.baseOffset + inodeTableBlock * sb.blockSize + index * sb.inodeSize.toLong()
-        require(inodeOffset >= sb.baseOffset && inodeOffset + 128L <= sb.imageSizeBytes) {
+        val inodeOffset = inodeTableBlock * sb.blockSize + index * sb.inodeSize.toLong()
+        require(inodeOffset >= 0L && inodeOffset + 128L <= sb.imageSizeBytes) {
             "Смещение inode $inodeNumber ($inodeOffset) выходит за границы образа"
         }
 
@@ -895,7 +891,7 @@ object Ext4Engine {
                 emitZeros(runByteCount)
             } else {
                 var remaining = minOf(runByteCount, targetBytes - bytesWritten)
-                var diskOffset = sb.baseOffset + run.physicalBlock * sb.blockSize
+                var diskOffset = run.physicalBlock * sb.blockSize
                 while (remaining > 0L) {
                     if (diskOffset >= sb.imageSizeBytes) {
                         emitZeros(remaining)
@@ -966,8 +962,8 @@ object Ext4Engine {
                     val leafLo = readU32LE(buf, off + 4)
                     val leafHi = readU16LE(buf, off + 8).toLong()
                     val leafBlock = leafLo or (leafHi shl 32)
-                    val childOffset = sb.baseOffset + leafBlock * sb.blockSize
-                    if (childOffset >= sb.baseOffset && childOffset + childBlockSize <= sb.imageSizeBytes) {
+                    val childOffset = leafBlock * sb.blockSize
+                    if (childOffset >= 0L && childOffset + childBlockSize <= sb.imageSizeBytes) {
                         raf.seek(childOffset)
                         raf.readFully(childBuf)
                         walk(childBuf)
@@ -1018,8 +1014,8 @@ object Ext4Engine {
                 logical += step
                 return
             }
-            val blockOffset = sb.baseOffset + blockNum * sb.blockSize
-            if (blockOffset < sb.baseOffset || blockOffset + sb.blockSize > sb.imageSizeBytes) return
+            val blockOffset = blockNum * sb.blockSize
+            if (blockOffset + sb.blockSize > sb.imageSizeBytes) return
             val buf = ByteArray(sb.blockSize.toInt())
             raf.seek(blockOffset)
             raf.readFully(buf)

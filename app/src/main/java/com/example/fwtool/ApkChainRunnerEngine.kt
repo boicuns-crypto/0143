@@ -73,12 +73,7 @@ data class MockCarBusState(
     val fanLevel: Int = 3,
     val ambientBrightness: Int = 65,
     val seatHeatLeft: Boolean = false,
-    val windshieldDefrostActive: Boolean = false,
     val adasLaneKeep: Boolean = true,
-    val accEnabled: Boolean = true,
-    val frontAssistActive: Boolean = true,
-    val blindSpotDetection: Boolean = false,
-    val parkAssistActive: Boolean = true,
     val oemSandboxActive: Boolean = true,
     val switchStates: Map<String, Boolean> = emptyMap(),
     val sliderStates: Map<String, Float> = emptyMap()
@@ -166,7 +161,7 @@ object ApkChainRunnerEngine {
             ?: appFinding.packageName.substringAfterLast('.')
 
         val initEvents = buildList {
-            add("${timeStamp()} [LAUNCH] Старт «$appTitle» (${appFinding.packageName}) в встроенной среде VW_REGIO")
+            add("${timeStamp()} [LAUNCH] Старт «$appTitle» (${appFinding.packageName}) в встроенной среде")
             if (!appFinding.sharedUserId.isNullOrBlank()) {
                 add("${timeStamp()} [SANDBOX] Эмулирован системный UID (${appFinding.sharedUserId}) без ADB/root")
             }
@@ -243,13 +238,8 @@ object ApkChainRunnerEngine {
         val bus = session.mockBus.copy(
             switchStates = nextSwitches,
             seatHeatLeft = if (lblLow.contains("seat") || lblLow.contains("сиден")) checked else session.mockBus.seatHeatLeft,
-            windshieldDefrostActive = if (lblLow.contains("defrost") || lblLow.contains("обогрев лобов") || lblLow.contains("windshield") || lblLow.contains("обдув")) checked else session.mockBus.windshieldDefrostActive,
-            adasLaneKeep = if (lblLow.contains("lane") || lblLow.contains("удержан")) checked else session.mockBus.adasLaneKeep,
-            accEnabled = if (lblLow.contains("acc") || lblLow.contains("круиз")) checked else session.mockBus.accEnabled,
-            frontAssistActive = if (lblLow.contains("front") || lblLow.contains("aeb") || lblLow.contains("столкнов")) checked else session.mockBus.frontAssistActive,
-            blindSpotDetection = if (lblLow.contains("bsd") || lblLow.contains("слепых")) checked else session.mockBus.blindSpotDetection,
-            parkAssistActive = if (lblLow.contains("park") || lblLow.contains("парков")) checked else session.mockBus.parkAssistActive,
-            ignitionAccOn = if (lblLow.contains("acc_ig") || lblLow.contains("зажиг")) checked else session.mockBus.ignitionAccOn
+            adasLaneKeep = if (lblLow.contains("adas") || lblLow.contains("lane") || lblLow.contains("ассист")) checked else session.mockBus.adasLaneKeep,
+            ignitionAccOn = if (lblLow.contains("acc") || lblLow.contains("зажиг")) checked else session.mockBus.ignitionAccOn
         )
         val txCmd = widget.canCommandHint ?: "setProperty(${widget.label}, $checked)"
         val logLine = "${timeStamp()} [TX CAN] $txCmd → ${if (checked) "ON" else "OFF"}"
@@ -1008,83 +998,6 @@ object ApkChainRunnerEngine {
                     subtitle = op
                 )
             )
-        }
-        val ctxLow = screenContext.lowercase(Locale.US)
-        if (ctxLow.contains("климат") || ctxLow.contains("hvac") || ctxLow.contains("clima")) {
-            if (out.none { it.label.contains("обогрев лобового", true) || it.label.contains("defrost", true) }) {
-                out.add(
-                    ApkChainWidget(
-                        id = "vw_defrost_windshield",
-                        kind = ApkChainWidgetKind.SWITCH,
-                        label = "Обогрев лобового стекла (Windshield Defrost)",
-                        subtitle = "Электрообогрев лобового стекла VW MQB / Regio",
-                        canCommandHint = "CarHvac.HVAC_DEFROSTER",
-                        initialChecked = true
-                    )
-                )
-            }
-            if (out.none { it.label.contains("зеркал", true) || it.label.contains("rear", true) }) {
-                out.add(
-                    ApkChainWidget(
-                        id = "vw_defrost_rear",
-                        kind = ApkChainWidgetKind.SWITCH,
-                        label = "Обогрев заднего стекла и зеркал",
-                        subtitle = "CarHvac.HVAC_REAR_DEFROSTER",
-                        canCommandHint = "CarHvac.HVAC_REAR_DEFROSTER",
-                        initialChecked = false
-                    )
-                )
-            }
-        }
-        if (ctxLow.contains("adas") || ctxLow.contains("ассист") || ctxLow.contains("lane")) {
-            if (out.none { it.label.contains("acc", true) || it.label.contains("круиз", true) }) {
-                out.add(
-                    ApkChainWidget(
-                        id = "vw_adas_acc",
-                        kind = ApkChainWidgetKind.SWITCH,
-                        label = "Адаптивный круиз-контроль (ACC)",
-                        subtitle = "CarAdas.ACC_ENABLED",
-                        canCommandHint = "CarAdas.ACC_ENABLED",
-                        initialChecked = true
-                    )
-                )
-            }
-            if (out.none { it.label.contains("lane", true) || it.label.contains("удержан", true) }) {
-                out.add(
-                    ApkChainWidget(
-                        id = "vw_adas_lane",
-                        kind = ApkChainWidgetKind.SWITCH,
-                        label = "Удержание в полосе (Lane Keep Assist)",
-                        subtitle = "CarAdas.LANE_KEEP_ASSIST",
-                        canCommandHint = "CarAdas.LANE_KEEP_ASSIST",
-                        initialChecked = true
-                    )
-                )
-            }
-            if (out.none { it.label.contains("front", true) || it.label.contains("aeb", true) }) {
-                out.add(
-                    ApkChainWidget(
-                        id = "vw_adas_front",
-                        kind = ApkChainWidgetKind.SWITCH,
-                        label = "Фронтальный ассистент (Front Assist / AEB)",
-                        subtitle = "CarAdas.FRONT_ASSIST_AEB",
-                        canCommandHint = "CarAdas.FRONT_ASSIST_AEB",
-                        initialChecked = true
-                    )
-                )
-            }
-            if (out.none { it.label.contains("bsd", true) || it.label.contains("слепых", true) }) {
-                out.add(
-                    ApkChainWidget(
-                        id = "vw_adas_bsd",
-                        kind = ApkChainWidgetKind.SWITCH,
-                        label = "Контроль слепых зон (BSD)",
-                        subtitle = "CarAdas.BSD_WARN",
-                        canCommandHint = "CarAdas.BSD_WARN",
-                        initialChecked = false
-                    )
-                )
-            }
         }
         return out
     }
