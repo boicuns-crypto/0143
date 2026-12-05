@@ -24,6 +24,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.util.Random
+import java.util.zip.GZIPOutputStream
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
@@ -692,6 +693,164 @@ class MaxVagAnalysisUnitTest {
         session = ApkChainRunnerEngine.stepBack(session)
         assertEquals(0, session.currentNodeIndex)
         assertTrue(session.backstack.isEmpty())
+    }
+
+    @Test
+    fun maxVagEngine_unpacksPaddedGzipStreamsAndCarvesCompositeOriginalBin_findsApksDriversAndSignals() = runBlocking {
+        val workDir = tmpDir.newFolder("ws_vw_regio")
+        val partsDir = File(workDir, "parts").apply { mkdirs() }
+        val rnd = Random(2026L)
+
+        // 1. Создаём GZIP-поток с CPIO-рамдиском (init.rc + .ko + permissions xml) + мусорный хвост padding
+        val cpioPayload = buildCpioNewcArchive(
+            linkedMapOf(
+                "vendor/etc/init/init.vw_can.rc" to """
+                    service vw_can_daemon /vendor/bin/vw_can_daemon --uart /dev/ttyS5
+                        user system
+                        group system
+                        seclabel u:r:vw_can:s0
+                    on boot
+                        chmod 0660 /dev/ttyS5
+                        setprop persist.vw.windshield_defrost 1
+                """.trimIndent().toByteArray(StandardCharsets.UTF_8),
+                "vendor/lib/modules/vw_hvac.ko" to ByteArray(64) { 0x7F },
+                "system/etc/permissions/privapp-permissions-vw.xml" to """
+                    <permissions>
+                        <privapp-permissions package="com.vw.carsettings">
+                            <permission name="android.permission.WRITE_SECURE_SETTINGS"/>
+                        </privapp-permissions>
+                    </permissions>
+                """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+            )
+        )
+        val gzValid = gzipBytes(cpioPayload)
+        val gzPadded = gzValid + ByteArray(4096) { 0x55.toByte() }
+        File(partsDir, "01_gzip_0x20000.bin").writeBytes(gzPadded)
+
+        // 2. header.bin: высокий уровень энтропии на старте, но с валидным DTB/сигналами внутри
+        val headerPrefix = ByteArray(4096).also { rnd.nextBytes(it) }
+        val headerDtbo = buildSyntheticDtbo(listOf("vw,mqb-defrost", "/dev/ttyHS4", "climatronic_can"))
+        val headerBytes = ByteArray(72 * 1024)
+        System.arraycopy(headerPrefix, 0, headerBytes, 0, headerPrefix.size)
+        System.arraycopy(headerDtbo, 0, headerBytes, 0x4000, headerDtbo.size)
+        File(partsDir, "header.bin").writeBytes(headerBytes)
+
+        // 3. original.bin: случайный заголовок 0..0x20000 (имитация высокой энтропии), GZIP @ 0x20000 и EXT4 @ 0x30000
+        val vwCarApk = buildSyntheticApk(
+            manifestXml = """
+                <?xml version="1.0" encoding="utf-8"?>
+                <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                    package="com.vw.carsettings"
+                    android:versionCode="41"
+                    android:versionName="4.1"
+                    android:sharedUserId="android.uid.system">
+                    <uses-permission android:name="android.car.permission.CAR_CLIMATE" />
+                    <application android:label="VW Car Settings">
+                        <activity android:name="com.vw.carsettings.ClimateActivity" android:exported="true" />
+                    </application>
+                </manifest>
+            """.trimIndent(),
+            dexBytes = buildSyntheticDexWithJniLoadLibraryAndSignals(
+                classDescriptor = "Lcom/vw/carsettings/HvacBridge;",
+                loadedLibName = "vw_defrost_jni",
+                extraStrings = listOf(
+                    "WindshieldDefrost",
+                    "adas_lane_keep",
+                    "2q0980653",
+                    "com.vw.action.DEFROST_FRONT"
+                )
+            )
+        )
+        val embeddedExt4 = buildExt4ImageWithContents(
+            volumeName = "vw_system",
+            files = linkedMapOf(
+                "/system/priv-app/VwCarSettings/VwCarSettings.apk" to vwCarApk,
+                "/system/lib64/libvw_defrost_jni.so" to ByteArray(64) { 0x7F }
+            )
+        )
+        val origSize = 0x30000 + embeddedExt4.size
+        val origBytes = ByteArray(origSize)
+        val origRandomPrefix = ByteArray(0x20000).also { rnd.nextBytes(it) }
+        System.arraycopy(origRandomPrefix, 0, origBytes, 0, origRandomPrefix.size)
+        System.arraycopy(gzValid, 0, origBytes, 0x20000, gzValid.size)
+        System.arraycopy(embeddedExt4, 0, origBytes, 0x30000, embeddedExt4.size)
+        File(workDir, "original.bin").writeBytes(origBytes)
+
+        // 4. Запускаем полный разбор вкладки «Макс»
+        val report = MaxVagAnalysisEngine.runFullAnalysisInWorkspace(
+            workDir = workDir,
+            copyCollectedArtifacts = true
+        )
+
+        // original.bin и header.bin НЕ должны падать как полностью зашифрованные с нулевым результатом
+        assertFalse(
+            "original.bin should be carved rather than flagged ENCRYPTED: ${report.partitionStatuses}",
+            report.partitionStatuses.any { it.partitionName == "original" && it.status == "ENCRYPTED" }
+        )
+        assertTrue(
+            "Expected SCANNED status for 01_gzip_0x20000, got ${report.partitionStatuses}",
+            report.partitionStatuses.any { it.partitionName.contains("01_gzip_0x20000") && it.fsType.startsWith("GZIP->") && it.status == "SCANNED" }
+        )
+        assertTrue(
+            "Expected COMPOSITE scanned status for original.bin",
+            report.partitionStatuses.any { it.partitionName == "original" && it.fsType == "COMPOSITE" && it.status == "SCANNED" }
+        )
+
+        // Проверяем извлечённые APK, драйверы, init-демонов, /dev и XML из CPIO + вырезанного EXT4
+        assertTrue("Expected com.vw.carsettings in ${report.appFindings.map { it.packageName }}",
+            report.appFindings.any { it.packageName == "com.vw.carsettings" })
+        assertTrue("Expected libvw_defrost_jni.so",
+            report.nativeDrivers.any { it.kind == "SO" && it.fileName == "libvw_defrost_jni.so" })
+        assertTrue("Expected vw_hvac.ko from GZIP->CPIO",
+            report.nativeDrivers.any { it.kind == "KO" && it.fileName == "vw_hvac.ko" })
+        assertTrue("Expected vw_can_daemon",
+            report.initDaemons.any { it.serviceName == "vw_can_daemon" })
+        assertTrue("Expected /dev/ttyS5 and /dev/ttyHS4 in ${report.devNodes.map { it.deviceNode }}",
+            report.devNodes.any { it.deviceNode == "/dev/ttyS5" } && report.devNodes.any { it.deviceNode == "/dev/ttyHS4" })
+        assertTrue("Expected privapp-permissions-vw.xml",
+            report.xmlPrivilegeFindings.any { it.matchedTargets.contains("com.vw.carsettings") })
+    }
+
+    @Test
+    fun maxVagEngine_parsesGptPartitionTableInsideRawBin() = runBlocking {
+        val workDir = tmpDir.newFolder("ws_gpt")
+        val partsDir = File(workDir, "parts").apply { mkdirs() }
+
+        val svApk = buildSyntheticApk(
+            manifestXml = """
+                <?xml version="1.0" encoding="utf-8"?>
+                <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                    package="com.desaysv.svadapter"
+                    android:versionCode="7"
+                    android:versionName="1.7">
+                    <application android:label="SV Adapter">
+                        <service android:name="com.desaysv.svadapter.SvService" android:exported="true" />
+                    </application>
+                </manifest>
+            """.trimIndent(),
+            dexBytes = null
+        )
+        val systemExt4 = buildExt4ImageWithContents(
+            volumeName = "system_a",
+            files = linkedMapOf(
+                "/system/priv-app/SvAdapter/SvAdapter.apk" to svApk,
+                "/vendor/lib/modules/ebo_rvc.ko" to ByteArray(64) { 0x4B }
+            )
+        )
+        val gptDisk = wrapInGptDiskImage(partName = "system_a", partitionData = systemExt4)
+        File(partsDir, "emmc_full.bin").writeBytes(gptDisk)
+
+        val report = MaxVagAnalysisEngine.runFullAnalysisInWorkspace(
+            workDir = workDir,
+            copyCollectedArtifacts = false
+        )
+
+        assertTrue("Expected GPT partition status, got ${report.partitionStatuses}",
+            report.partitionStatuses.any { it.fsType == "GPT" && it.status == "SCANNED" })
+        assertTrue("Expected com.desaysv.svadapter from GPT partition",
+            report.appFindings.any { it.packageName == "com.desaysv.svadapter" })
+        assertTrue("Expected ebo_rvc.ko from GPT partition",
+            report.nativeDrivers.any { it.fileName == "ebo_rvc.ko" })
     }
 
     // ==================== Test Builders ====================
@@ -1413,5 +1572,80 @@ class MaxVagAnalysisUnitTest {
         out.write(prefEl)
         out.write(switchEl)
         return out.toByteArray()
+    }
+
+    private fun gzipBytes(data: ByteArray): ByteArray {
+        val baos = ByteArrayOutputStream()
+        GZIPOutputStream(baos).use { it.write(data) }
+        return baos.toByteArray()
+    }
+
+    private fun buildCpioNewcArchive(files: Map<String, ByteArray>): ByteArray {
+        val out = ByteArrayOutputStream()
+        var ino = 1
+        fun writeEntry(name: String, mode: Int, payload: ByteArray) {
+            val nameBytes = (name + "\u0000").toByteArray(StandardCharsets.UTF_8)
+            val hdrStr = String.format(
+                java.util.Locale.US,
+                "070701%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x",
+                ino++,
+                mode,
+                0,
+                0,
+                1,
+                0,
+                payload.size,
+                0,
+                0,
+                0,
+                0,
+                nameBytes.size,
+                0
+            )
+            out.write(hdrStr.toByteArray(StandardCharsets.US_ASCII))
+            out.write(nameBytes)
+            while (out.size() % 4 != 0) out.write(0)
+            if (payload.isNotEmpty()) {
+                out.write(payload)
+                while (out.size() % 4 != 0) out.write(0)
+            }
+        }
+        files.forEach { (path, bytes) ->
+            writeEntry(path, 0x81A4, bytes)
+        }
+        writeEntry("TRAILER!!!", 0, ByteArray(0))
+        while (out.size() % 512 != 0) out.write(0)
+        return out.toByteArray()
+    }
+
+    private fun wrapInGptDiskImage(partName: String, partitionData: ByteArray): ByteArray {
+        val sectorSz = 512
+        val firstUsableLba = 8L
+        val partSectors = ((partitionData.size + sectorSz - 1) / sectorSz).toLong()
+        val lastLba = firstUsableLba + partSectors - 1L
+        val totalBytes = ((firstUsableLba + partSectors + 2L) * sectorSz).toInt()
+        val disk = ByteArray(totalBytes)
+
+        // GPT Header в LBA 1 (offset 512)
+        val hdrOff = sectorSz
+        "EFI PART".toByteArray(StandardCharsets.US_ASCII).copyInto(disk, hdrOff)
+        putU32LE(disk, hdrOff + 8, 0x00010000L) // revision
+        putU32LE(disk, hdrOff + 12, 92L)        // headerSize
+        putU64LE(disk, hdrOff + 24, 1L)         // myLba
+        putU64LE(disk, hdrOff + 72, 2L)         // partitionEntryLba
+        putU32LE(disk, hdrOff + 80, 4L)         // numberOfPartitionEntries
+        putU32LE(disk, hdrOff + 84, 128L)       // sizeOfPartitionEntry
+
+        // Partition Entry 0 в LBA 2 (offset 1024)
+        val entOff = 2 * sectorSz
+        for (i in 0 until 16) disk[entOff + i] = (i + 1).toByte() // non-zero type GUID
+        disk[entOff + 16] = 1
+        putU64LE(disk, entOff + 32, firstUsableLba)
+        putU64LE(disk, entOff + 40, lastLba)
+        val nameUtf16 = partName.toByteArray(StandardCharsets.UTF_16LE)
+        nameUtf16.copyInto(disk, entOff + 56, 0, minOf(nameUtf16.size, 70))
+
+        System.arraycopy(partitionData, 0, disk, (firstUsableLba * sectorSz).toInt(), partitionData.size)
+        return disk
     }
 }
