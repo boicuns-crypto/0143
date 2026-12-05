@@ -1,6 +1,7 @@
 package com.example.ui
 
 import androidx.compose.ui.graphics.ImageBitmap
+import com.example.fwtool.ApkExecutionChainSession
 import com.example.fwtool.ArscStringItem
 import com.example.fwtool.ArscTranslateSettings
 import com.example.fwtool.AssistantCategory
@@ -255,6 +256,10 @@ data class MaxAnalysisState(
     val sandboxTargetPackage: String? = null,
     val sandboxResult: SandboxApkResult? = null,
     val sandboxError: String? = null,
+    val isLoadingChainRunner: Boolean = false,
+    val chainRunnerTargetPackage: String? = null,
+    val chainRunnerSession: ApkExecutionChainSession? = null,
+    val chainRunnerError: String? = null,
     val error: String? = null
 )
 

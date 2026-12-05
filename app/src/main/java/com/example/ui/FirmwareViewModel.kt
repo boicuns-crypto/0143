@@ -7,6 +7,9 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.fwtool.AnalysisResult
+import com.example.fwtool.ApkChainBackstackEntry
+import com.example.fwtool.ApkChainRunnerEngine
+import com.example.fwtool.ApkChainWidget
 import com.example.fwtool.ApkEngine
 import com.example.fwtool.ApkResourceEntry
 import com.example.fwtool.ApkSessionData
@@ -49,6 +52,7 @@ import com.example.fwtool.MaxAppFinding
 import com.example.fwtool.MaxCategoryTab
 import com.example.fwtool.MaxVagAnalysisEngine
 import com.example.fwtool.McuCanFinderEngine
+import com.example.fwtool.MockCarBusState
 import com.example.fwtool.PartCategory
 import com.example.fwtool.PayloadEngine
 import com.example.fwtool.PayloadExtractionResult
@@ -6646,6 +6650,254 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
             }.onFailure { err ->
                 showMessage("Ошибка сохранения Sandbox APK: ${err.message}")
             }
+        }
+    }
+
+    fun launchMaxApkChainInApp(
+        appFinding: MaxAppFinding,
+        preserveAppBackstack: List<ApkChainBackstackEntry>? = null,
+        preservedMockBus: MockCarBusState? = null,
+        restoreNodeIndex: Int = 0
+    ) {
+        if (appFinding.artifactKind.equals("JAR", ignoreCase = true)) {
+            showMessage("JAR является библиотекой, а не запускаемым APK — выберите APK из списка.")
+            return
+        }
+        if (_uiState.value.maxAnalysis.isLoadingChainRunner) return
+        val app = getApplication<Application>()
+        val extraImgs = buildList {
+            addAll(_uiState.value.availableExt4Images)
+            _uiState.value.imgViewer?.imgFile?.let { add(it) }
+            workspaceImgDir(app).listFiles()?.filter { it.isFile && it.length() > 0L }?.let { addAll(it) }
+        }.distinctBy { it.absolutePath }
+        val allFirmwareApps = _uiState.value.maxAnalysis.report?.appFindings.orEmpty()
+
+        _uiState.update { state ->
+            state.copy(
+                maxAnalysis = state.maxAnalysis.copy(
+                    isLoadingChainRunner = true,
+                    chainRunnerTargetPackage = appFinding.packageName,
+                    chainRunnerError = null
+                )
+            )
+        }
+
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val workDir = FirmwareEngine.workDir(app)
+                    val chainCacheDir = File(app.cacheDir, "chain_runner").apply { mkdirs() }
+                    val safePkg = appFinding.packageName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                        .ifBlank { "car_app" }
+                    val tempApk = File(chainCacheDir, "${safePkg}_tmp.apk")
+                    try {
+                        val extracted = MaxVagAnalysisEngine.extractAppArchiveToFile(
+                            workDir = workDir,
+                            additionalImages = extraImgs,
+                            app = appFinding,
+                            destFile = tempApk
+                        )
+                        require(extracted && tempApk.exists() && tempApk.length() > 22L) {
+                            "Не удалось открыть APK (${appFinding.partition}:${appFinding.fullPath})"
+                        }
+                        val baseSession = ApkChainRunnerEngine.buildChainSession(
+                            apkFile = tempApk,
+                            appFinding = appFinding,
+                            allFirmwareApps = allFirmwareApps,
+                            previousAppBackstack = preserveAppBackstack ?: emptyList(),
+                            initialMockBus = preservedMockBus ?: MockCarBusState()
+                        )
+                        if (restoreNodeIndex in baseSession.nodes.indices && restoreNodeIndex != 0) {
+                            baseSession.copy(
+                                currentNodeIndex = restoreNodeIndex,
+                                visitedIndices = baseSession.visitedIndices + restoreNodeIndex
+                            )
+                        } else {
+                            baseSession
+                        }
+                    } finally {
+                        if (tempApk.exists()) runCatching { tempApk.delete() }
+                    }
+                }
+            }
+
+            res.onSuccess { session ->
+                _uiState.update { state ->
+                    state.copy(
+                        maxAnalysis = state.maxAnalysis.copy(
+                            isLoadingChainRunner = false,
+                            chainRunnerTargetPackage = null,
+                            chainRunnerSession = session,
+                            chainRunnerError = null,
+                            activePassportApp = null,
+                            activePassportText = null,
+                            sandboxResult = null,
+                            sandboxError = null
+                        ),
+                        logText = buildString {
+                            appendLine("[CHAIN LAUNCH] «${session.appTitle}» (${session.appFinding.packageName}) — разделов: ${session.nodes.size}")
+                            session.nodes.forEachIndexed { idx, n ->
+                                appendLine("  ${idx + 1}. ${n.sectionTitle} [${n.componentKind}]")
+                            }
+                        }.trim()
+                    )
+                }
+            }.onFailure { err ->
+                val msg = "Ошибка встроенного запуска APK: ${err.message}"
+                _uiState.update { state ->
+                    state.copy(
+                        maxAnalysis = state.maxAnalysis.copy(
+                            isLoadingChainRunner = false,
+                            chainRunnerTargetPackage = null,
+                            chainRunnerError = msg
+                        ),
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun stepMaxChainToNode(targetIndex: Int, triggerReason: String = "Переход по цепочке") {
+        _uiState.update { state ->
+            val cur = state.maxAnalysis.chainRunnerSession ?: return@update state
+            val updated = ApkChainRunnerEngine.stepToNode(cur, targetIndex, triggerReason)
+            state.copy(
+                maxAnalysis = state.maxAnalysis.copy(chainRunnerSession = updated)
+            )
+        }
+    }
+
+    fun stepMaxChainBack() {
+        val cur = _uiState.value.maxAnalysis.chainRunnerSession ?: return
+        if (cur.backstack.isNotEmpty()) {
+            _uiState.update { state ->
+                val session = state.maxAnalysis.chainRunnerSession ?: return@update state
+                state.copy(
+                    maxAnalysis = state.maxAnalysis.copy(
+                        chainRunnerSession = ApkChainRunnerEngine.stepBack(session)
+                    )
+                )
+            }
+            return
+        }
+        if (cur.appBackstack.isNotEmpty()) {
+            val prevEntry = cur.appBackstack.last()
+            val restAppStack = cur.appBackstack.dropLast(1)
+            val prevApp = _uiState.value.maxAnalysis.report?.appFindings.orEmpty()
+                .firstOrNull { it.packageName.equals(prevEntry.packageName, ignoreCase = true) }
+            if (prevApp != null) {
+                launchMaxApkChainInApp(
+                    appFinding = prevApp,
+                    preserveAppBackstack = restAppStack,
+                    preservedMockBus = cur.mockBus,
+                    restoreNodeIndex = prevEntry.nodeIndex
+                )
+                return
+            }
+        }
+        dismissMaxChainRunner()
+    }
+
+    fun handoffMaxChainToPackage(targetPackageName: String, intentAction: String) {
+        val cur = _uiState.value.maxAnalysis.chainRunnerSession ?: return
+        val targetApp = _uiState.value.maxAnalysis.report?.appFindings.orEmpty()
+            .firstOrNull {
+                !it.artifactKind.equals("JAR", ignoreCase = true) &&
+                    it.packageName.equals(targetPackageName, ignoreCase = true)
+            }
+        if (targetApp == null) {
+            showMessage("Пакет $targetPackageName не найден среди извлечённых APK прошивки")
+            return
+        }
+        val nextAppBackstack = (cur.appBackstack + ApkChainBackstackEntry(
+            packageName = cur.appFinding.packageName,
+            appTitle = cur.appTitle,
+            nodeIndex = cur.currentNodeIndex
+        )).takeLast(12)
+        launchMaxApkChainInApp(
+            appFinding = targetApp,
+            preserveAppBackstack = nextAppBackstack,
+            preservedMockBus = cur.mockBus,
+            restoreNodeIndex = 0
+        )
+    }
+
+    fun toggleMaxChainWidgetSwitch(widget: ApkChainWidget, checked: Boolean) {
+        _uiState.update { state ->
+            val cur = state.maxAnalysis.chainRunnerSession ?: return@update state
+            state.copy(
+                maxAnalysis = state.maxAnalysis.copy(
+                    chainRunnerSession = ApkChainRunnerEngine.toggleWidgetSwitch(cur, widget, checked)
+                )
+            )
+        }
+    }
+
+    fun updateMaxChainWidgetSlider(widget: ApkChainWidget, value: Float) {
+        _uiState.update { state ->
+            val cur = state.maxAnalysis.chainRunnerSession ?: return@update state
+            state.copy(
+                maxAnalysis = state.maxAnalysis.copy(
+                    chainRunnerSession = ApkChainRunnerEngine.updateWidgetSlider(cur, widget, value)
+                )
+            )
+        }
+    }
+
+    fun clickMaxChainWidgetButton(widget: ApkChainWidget) {
+        val cur = _uiState.value.maxAnalysis.chainRunnerSession ?: return
+        val targetPkg = widget.targetPackage
+        if (widget.targetNodeIndex == null && !targetPkg.isNullOrBlank()) {
+            val matched = _uiState.value.maxAnalysis.report?.appFindings.orEmpty()
+                .any { !it.artifactKind.equals("JAR", ignoreCase = true) && it.packageName.equals(targetPkg, ignoreCase = true) }
+            if (matched) {
+                handoffMaxChainToPackage(targetPkg, widget.targetAction ?: "Widget(${widget.label})")
+                return
+            }
+        }
+        _uiState.update { state ->
+            val session = state.maxAnalysis.chainRunnerSession ?: return@update state
+            state.copy(
+                maxAnalysis = state.maxAnalysis.copy(
+                    chainRunnerSession = ApkChainRunnerEngine.fireWidgetButton(session, widget)
+                )
+            )
+        }
+    }
+
+    fun adjustMaxChainMockClimate(deltaTemp: Float) {
+        _uiState.update { state ->
+            val cur = state.maxAnalysis.chainRunnerSession ?: return@update state
+            state.copy(
+                maxAnalysis = state.maxAnalysis.copy(
+                    chainRunnerSession = ApkChainRunnerEngine.adjustMockBusClimate(cur, deltaTemp)
+                )
+            )
+        }
+    }
+
+    fun toggleMaxChainMockIgnition() {
+        _uiState.update { state ->
+            val cur = state.maxAnalysis.chainRunnerSession ?: return@update state
+            state.copy(
+                maxAnalysis = state.maxAnalysis.copy(
+                    chainRunnerSession = ApkChainRunnerEngine.toggleMockIgnition(cur)
+                )
+            )
+        }
+    }
+
+    fun dismissMaxChainRunner() {
+        _uiState.update { state ->
+            state.copy(
+                maxAnalysis = state.maxAnalysis.copy(
+                    isLoadingChainRunner = false,
+                    chainRunnerTargetPackage = null,
+                    chainRunnerSession = null,
+                    chainRunnerError = null
+                )
+            )
         }
     }
 

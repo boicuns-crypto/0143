@@ -794,6 +794,16 @@ fun FirmwareToolScreen(
                                 onPrepareSandboxApk = viewModel::prepareMaxSandboxApk,
                                 onDismissSandboxDialog = viewModel::dismissMaxSandboxDialog,
                                 onSaveSandboxApkToUri = { suggestedName -> saveMaxSandboxApkLauncher.launch(suggestedName) },
+                                onLaunchChainInApp = { app -> viewModel.launchMaxApkChainInApp(app) },
+                                onChainStepToNode = viewModel::stepMaxChainToNode,
+                                onChainStepBack = viewModel::stepMaxChainBack,
+                                onChainHandoffToPackage = viewModel::handoffMaxChainToPackage,
+                                onChainToggleSwitch = viewModel::toggleMaxChainWidgetSwitch,
+                                onChainSliderChange = viewModel::updateMaxChainWidgetSlider,
+                                onChainButtonClick = viewModel::clickMaxChainWidgetButton,
+                                onChainAdjustClimate = viewModel::adjustMaxChainMockClimate,
+                                onChainToggleIgnition = viewModel::toggleMaxChainMockIgnition,
+                                onDismissChainRunner = viewModel::dismissMaxChainRunner,
                                 onCopyText = copyToClipboard
                             )
                             ToolTab.BINARY_SEARCH -> BinarySearchScreen(

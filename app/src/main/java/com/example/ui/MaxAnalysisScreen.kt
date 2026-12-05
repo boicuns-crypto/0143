@@ -82,7 +82,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import com.example.R
-import com.example.fwtool.CarAppLaunchEngine
 import com.example.fwtool.MaxAppFinding
 import com.example.fwtool.MaxCategoryTab
 import com.example.fwtool.MaxCertGroup
@@ -118,6 +117,16 @@ fun MaxAnalysisScreen(
     onPrepareSandboxApk: (MaxAppFinding) -> Unit,
     onDismissSandboxDialog: () -> Unit,
     onSaveSandboxApkToUri: (String) -> Unit,
+    onLaunchChainInApp: (MaxAppFinding) -> Unit,
+    onChainStepToNode: (Int, String) -> Unit,
+    onChainStepBack: () -> Unit,
+    onChainHandoffToPackage: (String, String) -> Unit,
+    onChainToggleSwitch: (com.example.fwtool.ApkChainWidget, Boolean) -> Unit,
+    onChainSliderChange: (com.example.fwtool.ApkChainWidget, Float) -> Unit,
+    onChainButtonClick: (com.example.fwtool.ApkChainWidget) -> Unit,
+    onChainAdjustClimate: (Float) -> Unit,
+    onChainToggleIgnition: () -> Unit,
+    onDismissChainRunner: () -> Unit,
     onCopyText: (String) -> Unit
 ) {
     val context = LocalContext.current
@@ -605,9 +614,12 @@ fun MaxAnalysisScreen(
                     } else {
                         itemsIndexed(filteredApps, key = { i, a -> "app_${i}_${a.partition}_${a.fullPath}" }) { _, app ->
                             val isPreparingThis = state.isPreparingSandbox && state.sandboxTargetPackage == app.packageName
+                            val isLoadingChainThis = state.isLoadingChainRunner && state.chainRunnerTargetPackage == app.packageName
                             MaxAppFindingCard(
                                 app = app,
                                 isPreparingSandbox = isPreparingThis,
+                                isLoadingChain = isLoadingChainThis,
+                                onLaunchChain = { onLaunchChainInApp(app) },
                                 onOpenPassport = { onOpenAppPassport(app) },
                                 onPrepareSandbox = { onPrepareSandboxApk(app) },
                                 onCopyText = onCopyText
@@ -732,9 +744,6 @@ fun MaxAnalysisScreen(
     val passportApp = state.activePassportApp
     val passportText = state.activePassportText
     if (passportApp != null && passportText != null) {
-        val adbBlock = remember(passportApp) {
-            CarAppLaunchEngine.buildAdbLaunchCommands(passportApp).joinToString("\n")
-        }
         AlertDialog(
             onDismissRequest = onDismissPassport,
             title = {
@@ -760,8 +769,17 @@ fun MaxAnalysisScreen(
             },
             confirmButton = {
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    TextButton(onClick = { onCopyText(adbBlock) }) {
-                        Text("Копировать ADB")
+                    if (!passportApp.artifactKind.equals("JAR", ignoreCase = true)) {
+                        FilledTonalButton(
+                            onClick = { onLaunchChainInApp(passportApp) },
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("passport_chain_launch_btn")
+                        ) {
+                            Icon(Icons.Rounded.PlayArrow, null, Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Запуск по цепочке", fontSize = 11.5.sp)
+                        }
                     }
                     TextButton(onClick = { onCopyText(passportText) }) {
                         Text(stringResource(R.string.zip_text_copy))
@@ -777,9 +795,12 @@ fun MaxAnalysisScreen(
     }
 
     state.sandboxResult?.let { sandbox ->
+        val matchingApp = remember(sandbox, report) {
+            report?.appFindings.orEmpty().firstOrNull { it.packageName == sandbox.packageName }
+        }
         MaxSandboxResultDialog(
             sandbox = sandbox,
-            onCopyText = onCopyText,
+            onLaunchChain = matchingApp?.let { appItem -> { onLaunchChainInApp(appItem) } },
             onSaveApk = { onSaveSandboxApkToUri(sandbox.outputApkFile.name) },
             onShareApk = { shareMaxApkFile(context, sandbox.outputApkFile) },
             onDismiss = onDismissSandboxDialog
@@ -796,6 +817,34 @@ fun MaxAnalysisScreen(
                     Text(stringResource(R.string.action_close))
                 }
             }
+        )
+    }
+
+    state.chainRunnerError?.let { errText ->
+        AlertDialog(
+            onDismissRequest = onDismissChainRunner,
+            title = { Text("Ошибка среды запуска APK", style = MaterialTheme.typography.titleSmall) },
+            text = { Text(errText, style = MaterialTheme.typography.bodySmall) },
+            confirmButton = {
+                TextButton(onClick = onDismissChainRunner) {
+                    Text(stringResource(R.string.action_close))
+                }
+            }
+        )
+    }
+
+    state.chainRunnerSession?.let { chainSession ->
+        ApkChainRunnerDialog(
+            session = chainSession,
+            onStepToNode = onChainStepToNode,
+            onStepBack = onChainStepBack,
+            onHandoffToPackage = onChainHandoffToPackage,
+            onToggleSwitch = onChainToggleSwitch,
+            onSliderChange = onChainSliderChange,
+            onButtonClick = onChainButtonClick,
+            onAdjustClimate = onChainAdjustClimate,
+            onToggleIgnition = onChainToggleIgnition,
+            onDismiss = onDismissChainRunner
         )
     }
 }
@@ -950,6 +999,8 @@ private fun MaxRelationChainCard(chain: MaxRelationChain, onCopyText: (String) -
 private fun MaxAppFindingCard(
     app: MaxAppFinding,
     isPreparingSandbox: Boolean,
+    isLoadingChain: Boolean,
+    onLaunchChain: () -> Unit,
     onOpenPassport: () -> Unit,
     onPrepareSandbox: () -> Unit,
     onCopyText: (String) -> Unit
@@ -1058,6 +1109,32 @@ private fun MaxAppFindingCard(
                     .fillMaxWidth()
                     .padding(top = 4.dp)
             ) {
+                if (!app.artifactKind.equals("JAR", ignoreCase = true)) {
+                    Button(
+                        onClick = onLaunchChain,
+                        enabled = !isLoadingChain,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("max_app_chain_launch_${app.packageName}")
+                    ) {
+                        if (isLoadingChain) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onPrimary
+                            )
+                        } else {
+                            Icon(Icons.Rounded.PlayArrow, null, Modifier.size(18.dp))
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = if (isLoadingChain) "Запуск…" else "Запуск по цепочке",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
                 FilledTonalButton(
                     onClick = onOpenPassport,
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
@@ -1067,7 +1144,7 @@ private fun MaxAppFindingCard(
                 ) {
                     Icon(Icons.Rounded.Description, null, Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Отчёт / Запуск (5 п.)", fontSize = 11.5.sp)
+                    Text("Отчёт (5 п.)", fontSize = 11.5.sp)
                 }
                 if (!app.artifactKind.equals("JAR", ignoreCase = true)) {
                     OutlinedButton(
@@ -1303,14 +1380,11 @@ private fun MaxEmptyFilterCard(text: String) {
 @Composable
 private fun MaxSandboxResultDialog(
     sandbox: SandboxApkResult,
-    onCopyText: (String) -> Unit,
+    onLaunchChain: (() -> Unit)?,
     onSaveApk: () -> Unit,
     onShareApk: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    val allAdbCommands = remember(sandbox) {
-        (listOf(sandbox.adbInstallCommand) + sandbox.adbLaunchCommands.drop(1)).joinToString("\n")
-    }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
@@ -1343,7 +1417,7 @@ private fun MaxSandboxResultDialog(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(
-                    text = "Применённые патчи для запуска без OEM-подписи:",
+                    text = "Применённые патчи для автономного запуска без OEM-подписи:",
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.Bold
                 )
@@ -1353,7 +1427,7 @@ private fun MaxSandboxResultDialog(
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 Text(
-                    text = "Что может потребовать эмуляции (Mock) при старте:",
+                    text = "Сэмулировано (Mock) для среды приложения:",
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.Bold
                 )
@@ -1361,30 +1435,23 @@ private fun MaxSandboxResultDialog(
                     Text("• $b", fontFamily = JetBrainsMonoFontFamily, fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
 
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                Text(
-                    text = "Команды установки и запуска (ADB / эмулятор):",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.Bold
-                )
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceContainer,
-                    shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(
-                        text = allAdbCommands,
-                        fontFamily = JetBrainsMonoFontFamily,
-                        fontSize = 10.sp,
-                        modifier = Modifier.padding(8.dp)
-                    )
-                }
-
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
+                    if (onLaunchChain != null) {
+                        Button(
+                            onClick = onLaunchChain,
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("max_sandbox_chain_launch_button")
+                        ) {
+                            Icon(Icons.Rounded.PlayArrow, null, Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Запуск по цепочке (в приложении)", fontSize = 11.5.sp)
+                        }
+                    }
                     FilledTonalButton(
                         onClick = onSaveApk,
                         modifier = Modifier
@@ -1404,16 +1471,6 @@ private fun MaxSandboxResultDialog(
                         Icon(Icons.Rounded.Share, null, Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
                         Text("Поделиться", fontSize = 11.5.sp)
-                    }
-                    OutlinedButton(
-                        onClick = { onCopyText(allAdbCommands) },
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .testTag("max_sandbox_copy_adb_button")
-                    ) {
-                        Icon(Icons.Rounded.ContentCopy, null, Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Копировать ADB", fontSize = 11.5.sp)
                     }
                 }
             }

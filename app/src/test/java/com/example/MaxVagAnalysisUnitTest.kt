@@ -1,5 +1,8 @@
 package com.example
 
+import com.example.fwtool.ApkChainRunnerEngine
+import com.example.fwtool.ApkChainWidgetKind
+import com.example.fwtool.ApkComponentDecl
 import com.example.fwtool.ApkSigner
 import com.example.fwtool.CarAppLaunchEngine
 import com.example.fwtool.DexDeepSignals
@@ -533,6 +536,162 @@ class MaxVagAnalysisUnitTest {
         assertTrue(afterParsed.activities.any { it.name == "com.ebo.hvac.HvacDialogActivity" && it.exported == true })
         assertTrue(res.sha256.isNotBlank())
         assertTrue(MaxApkDeepParser.extractCertificates(outApk).isNotEmpty())
+    }
+
+    @Test
+    fun apkChainRunner_parsesBinaryArscAndAxmlLayout_buildsMultiSectionChain_andStepsWithMockBus() {
+        val arscBytes = buildSyntheticArscWithStrings(
+            pkgName = "com.ebo.carsettings",
+            typeName = "string",
+            entries = listOf(
+                "title_hvac" to "Климат-контроль",
+                "title_seat_heat" to "Подогрев сиденья",
+                "title_ambient" to "Подсветка салона"
+            )
+        )
+        val lookup = ApkChainRunnerEngine.parseArscResourceLookup(arscBytes)
+        assertEquals("Климат-контроль", lookup.resIdToString[0x7F010000])
+        assertEquals("Подогрев сиденья", lookup.resIdToString[0x7F010001])
+        assertEquals("Подсветка салона", lookup.resIdToString[0x7F010002])
+
+        val prefAxml = buildSyntheticBinaryPreferenceAxml(
+            navTitleResId = 0x7F010000,
+            switchTitleResId = 0x7F010001
+        )
+        val parsedPref = ApkChainRunnerEngine.parseLayoutOrPreferenceXml(
+            zipPath = "res/xml/pref_car_settings.xml",
+            bytes = prefAxml,
+            lookup = lookup
+        )
+        assertNotNull(parsedPref)
+        assertTrue(parsedPref!!.widgets.any { it.kind == ApkChainWidgetKind.NAV_ITEM && it.label == "Климат-контроль" })
+        assertTrue(parsedPref.widgets.any { it.kind == ApkChainWidgetKind.SWITCH && it.label == "Подогрев сиденья" })
+
+        val apkFile = tmpDir.newFile("car_chain_demo.apk")
+        apkFile.writeBytes(
+            buildSyntheticApkWithExtras(
+                manifestXml = "<manifest package=\"com.ebo.carsettings\" />",
+                dexBytes = null,
+                extraEntries = mapOf(
+                    "resources.arsc" to arscBytes,
+                    "res/xml/pref_car_settings.xml" to prefAxml,
+                    "res/layout/activity_main.xml" to """
+                        <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android">
+                            <Button android:id="@+id/btn_open_hvac" android:text="Климат и HVAC" />
+                            <Button android:id="@+id/btn_open_comfort" android:text="Комфорт и свет" />
+                        </LinearLayout>
+                    """.trimIndent().toByteArray(StandardCharsets.UTF_8),
+                    "res/layout/dialog_hvac_panel.xml" to """
+                        <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android">
+                            <SeekBar android:id="@+id/sb_temp" android:text="Температура" />
+                            <Switch android:id="@+id/sw_defrost" android:text="Обогрев лобового" />
+                        </LinearLayout>
+                    """.trimIndent().toByteArray(StandardCharsets.UTF_8),
+                    "res/layout/fragment_comfort_lights.xml" to """
+                        <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android">
+                            <SeekBar android:id="@+id/sb_ambient_light" android:text="Подсветка салона" />
+                        </LinearLayout>
+                    """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+                )
+            )
+        )
+
+        val carSettingsApp = MaxAppFinding(
+            artifactKind = "APK",
+            partition = "system",
+            fullPath = "/system/priv-app/EboCarSettings/EboCarSettings.apk",
+            sizeBytes = apkFile.length(),
+            packageName = "com.ebo.carsettings",
+            versionName = "3.0",
+            versionCode = 30L,
+            sharedUserId = "android.uid.system",
+            appLabel = "Настройки авто EBO",
+            matchedKeywords = listOf("ebo", "car", "hvac"),
+            activities = listOf(
+                ApkComponentDecl(kind = "activity", name = "com.ebo.carsettings.MainActivity", exported = false),
+                ApkComponentDecl(kind = "activity", name = "com.ebo.carsettings.HvacActivity", exported = false)
+            ),
+            services = listOf(
+                ApkComponentDecl(kind = "service", name = "com.ebo.carsettings.CarBridgeService", exported = true)
+            ),
+            receivers = emptyList(),
+            providers = emptyList(),
+            metaData = emptyList(),
+            usesPermissions = listOf("android.car.permission.CAR_CONTROL"),
+            declaredPermissions = emptyList(),
+            manifestIntentActions = listOf("com.desaysv.action.CAR_BUS_SYNC"),
+            certificates = emptyList(),
+            dexSignals = DexDeepSignals(
+                dexFilesCount = 1,
+                aidlInterfaces = listOf("com.desaysv.svadapter.ISvCarAdapter"),
+                dexReadOps = listOf("CarHvacManager.getTemp"),
+                dexWriteOps = listOf("CarHvacManager.setTemp")
+            ),
+            isCarSettingsApp = true,
+            carSettingsScore = 92,
+            carSettingsCategories = listOf("Климат", "Комфорт")
+        )
+        val svAdapterCompanion = MaxAppFinding(
+            artifactKind = "APK",
+            partition = "vendor",
+            fullPath = "/vendor/app/SvAdapter/SvAdapter.apk",
+            sizeBytes = 2048L,
+            packageName = "com.desaysv.svadapter",
+            versionName = "1.1",
+            versionCode = 11L,
+            sharedUserId = "android.uid.system",
+            appLabel = "SV Adapter",
+            matchedKeywords = listOf("svadapter", "desaysv"),
+            activities = listOf(ApkComponentDecl(kind = "activity", name = "com.desaysv.svadapter.MainActivity", exported = true)),
+            services = emptyList(),
+            receivers = emptyList(),
+            providers = emptyList(),
+            metaData = emptyList(),
+            usesPermissions = emptyList(),
+            declaredPermissions = emptyList(),
+            manifestIntentActions = listOf("com.desaysv.action.CAR_BUS_SYNC"),
+            certificates = emptyList(),
+            dexSignals = DexDeepSignals()
+        )
+
+        var session = ApkChainRunnerEngine.buildChainSession(
+            apkFile = apkFile,
+            appFinding = carSettingsApp,
+            allFirmwareApps = listOf(carSettingsApp, svAdapterCompanion)
+        )
+
+        assertTrue("Expected >= 4 chain nodes, got ${session.nodes.size}", session.nodes.size >= 4)
+        assertEquals(0, session.currentNodeIndex)
+        assertTrue(session.crossAppLinks.any { it.targetPackageName == "com.desaysv.svadapter" })
+
+        val hvacIdx = session.nodes.indexOfFirst { it.sectionTitle.contains("Климат", ignoreCase = true) }
+        assertTrue("Expected HVAC node in chain", hvacIdx > 0)
+
+        // Переход по цепочке в раздел климата и интерактивное изменение состояния
+        session = ApkChainRunnerEngine.stepToNode(session, hvacIdx, "Переход в Климат")
+        assertEquals(hvacIdx, session.currentNodeIndex)
+        assertTrue(session.visitedIndices.containsAll(setOf(0, hvacIdx)))
+        assertEquals(listOf(0), session.backstack)
+
+        val tempSlider = session.currentNode!!.widgets.firstOrNull { it.kind == ApkChainWidgetKind.SLIDER }
+        assertNotNull("Expected temperature slider in HVAC section", tempSlider)
+        session = ApkChainRunnerEngine.updateWidgetSlider(session, tempSlider!!, 24.5f)
+        assertEquals(24.5f, session.mockBus.leftTempC, 0.01f)
+        assertTrue(session.eventLog.any { it.contains("TX CAN") && it.contains("24.5") })
+
+        val sw = session.currentNode!!.widgets.firstOrNull { it.kind == ApkChainWidgetKind.SWITCH }
+        if (sw != null) {
+            session = ApkChainRunnerEngine.toggleWidgetSwitch(session, sw, true)
+            assertEquals(true, session.mockBus.switchStates[sw.id])
+        }
+
+        session = ApkChainRunnerEngine.toggleMockIgnition(session)
+        assertFalse(session.mockBus.ignitionAccOn)
+
+        // Возврат по цепочке назад
+        session = ApkChainRunnerEngine.stepBack(session)
+        assertEquals(0, session.currentNodeIndex)
+        assertTrue(session.backstack.isEmpty())
     }
 
     // ==================== Test Builders ====================
@@ -1085,5 +1244,174 @@ class MaxVagAnalysisUnitTest {
         for (i in 0 until 8) {
             buf[offset + i] = ((value ushr (8 * i)) and 0xFFL).toByte()
         }
+    }
+
+    private fun buildUtf8StringPoolChunk(strs: List<String>): ByteArray {
+        val strDataOut = ByteArrayOutputStream()
+        val offsets = IntArray(strs.size)
+        strs.forEachIndexed { idx, s ->
+            offsets[idx] = strDataOut.size()
+            val utf = s.toByteArray(StandardCharsets.UTF_8)
+            strDataOut.write(s.length and 0x7F)
+            strDataOut.write(utf.size and 0x7F)
+            strDataOut.write(utf)
+            strDataOut.write(0)
+        }
+        while (strDataOut.size() % 4 != 0) strDataOut.write(0)
+
+        val poolHdrSize = 28
+        val stringsStart = poolHdrSize + strs.size * 4
+        val poolChunkSize = stringsStart + strDataOut.size()
+        val poolChunk = ByteArray(poolChunkSize)
+        putU16LE(poolChunk, 0, 0x0001)
+        putU16LE(poolChunk, 2, poolHdrSize)
+        putU32LE(poolChunk, 4, poolChunkSize.toLong())
+        putU32LE(poolChunk, 8, strs.size.toLong())
+        putU32LE(poolChunk, 12, 0L)
+        putU32LE(poolChunk, 16, 0x0100L)
+        putU32LE(poolChunk, 20, stringsStart.toLong())
+        putU32LE(poolChunk, 24, 0L)
+        offsets.forEachIndexed { idx, off ->
+            putU32LE(poolChunk, poolHdrSize + idx * 4, off.toLong())
+        }
+        strDataOut.toByteArray().copyInto(poolChunk, stringsStart)
+        return poolChunk
+    }
+
+    private fun buildSyntheticArscWithStrings(
+        pkgName: String,
+        typeName: String,
+        entries: List<Pair<String, String>>
+    ): ByteArray {
+        val globalPool = buildUtf8StringPoolChunk(entries.map { it.second })
+        val typePool = buildUtf8StringPoolChunk(listOf(typeName))
+        val keyPool = buildUtf8StringPoolChunk(entries.map { it.first })
+
+        // ResTable_type chunk (header 84 bytes, offsets count = entries.size, then 16-byte ResTable_entry+Res_value per entry)
+        val typeHdrSize = 84
+        val offsetsSize = entries.size * 4
+        val entriesStart = typeHdrSize + offsetsSize
+        val typeChunkSize = entriesStart + entries.size * 16
+        val typeChunk = ByteArray(typeChunkSize)
+        putU16LE(typeChunk, 0, 0x0201) // RES_TABLE_TYPE_TYPE
+        putU16LE(typeChunk, 2, typeHdrSize)
+        putU32LE(typeChunk, 4, typeChunkSize.toLong())
+        typeChunk[8] = 1 // typeId = 1
+        putU32LE(typeChunk, 12, entries.size.toLong())
+        putU32LE(typeChunk, 16, entriesStart.toLong())
+        putU32LE(typeChunk, 20, 64L) // config size
+        for (i in entries.indices) {
+            putU32LE(typeChunk, typeHdrSize + i * 4, (i * 16).toLong())
+            val eOff = entriesStart + i * 16
+            putU16LE(typeChunk, eOff + 0, 8) // entry size
+            putU16LE(typeChunk, eOff + 2, 0) // flags = 0 (simple)
+            putU32LE(typeChunk, eOff + 4, i.toLong()) // key index
+            putU16LE(typeChunk, eOff + 8, 8) // Res_value size
+            typeChunk[eOff + 10] = 0
+            typeChunk[eOff + 11] = 0x03 // TYPE_STRING
+            putU32LE(typeChunk, eOff + 12, i.toLong()) // global string index
+        }
+
+        val pkgHdrSize = 288
+        val typeStringsOff = pkgHdrSize
+        val keyStringsOff = typeStringsOff + typePool.size
+        val pkgBodySize = typePool.size + keyPool.size + typeChunk.size
+        val pkgChunkSize = pkgHdrSize + pkgBodySize
+        val pkgChunk = ByteArray(pkgChunkSize)
+        putU16LE(pkgChunk, 0, 0x0200) // RES_TABLE_PACKAGE_TYPE
+        putU16LE(pkgChunk, 2, pkgHdrSize)
+        putU32LE(pkgChunk, 4, pkgChunkSize.toLong())
+        putU32LE(pkgChunk, 8, 0x7FL) // packageId = 0x7F
+        val pkgUtf16 = pkgName.toByteArray(StandardCharsets.UTF_16LE)
+        pkgUtf16.copyInto(pkgChunk, 12, 0, minOf(pkgUtf16.size, 256))
+        putU32LE(pkgChunk, 268, typeStringsOff.toLong())
+        putU32LE(pkgChunk, 272, 1L)
+        putU32LE(pkgChunk, 276, keyStringsOff.toLong())
+        putU32LE(pkgChunk, 280, entries.size.toLong())
+        typePool.copyInto(pkgChunk, typeStringsOff)
+        keyPool.copyInto(pkgChunk, keyStringsOff)
+        typeChunk.copyInto(pkgChunk, keyStringsOff + keyPool.size)
+
+        val tableSize = 12 + globalPool.size + pkgChunk.size
+        val table = ByteArray(tableSize)
+        putU16LE(table, 0, 0x0002) // RES_TABLE_TYPE
+        putU16LE(table, 2, 12)
+        putU32LE(table, 4, tableSize.toLong())
+        putU32LE(table, 8, 1L) // packageCount = 1
+        globalPool.copyInto(table, 12)
+        pkgChunk.copyInto(table, 12 + globalPool.size)
+        return table
+    }
+
+    private fun buildSyntheticBinaryPreferenceAxml(
+        navTitleResId: Int,
+        switchTitleResId: Int
+    ): ByteArray {
+        val strs = listOf(
+            "PreferenceScreen", // 0
+            "Preference",       // 1
+            "SwitchPreference", // 2
+            "title",            // 3
+            "key",              // 4
+            "nav_hvac",         // 5
+            "sw_seat_heat"      // 6
+        )
+        val poolChunk = buildUtf8StringPoolChunk(strs)
+
+        fun makeElement(tagIdx: Int, attrs: List<Triple<Int, Int, Int>>): ByteArray {
+            val chunkSize = 36 + attrs.size * 20
+            val buf = ByteArray(chunkSize)
+            putU16LE(buf, 0, 0x0102)
+            putU16LE(buf, 2, 16)
+            putU32LE(buf, 4, chunkSize.toLong())
+            putU32LE(buf, 8, 1L)
+            putU32LE(buf, 12, 0xFFFFFFFFL)
+            putU32LE(buf, 16, 0xFFFFFFFFL)
+            putU32LE(buf, 20, tagIdx.toLong())
+            putU16LE(buf, 24, 20)
+            putU16LE(buf, 26, 20)
+            putU16LE(buf, 28, attrs.size)
+            attrs.forEachIndexed { idx, (nameIdx, type, valOrIdx) ->
+                val aOff = 36 + idx * 20
+                putU32LE(buf, aOff + 0, 0xFFFFFFFFL)
+                putU32LE(buf, aOff + 4, nameIdx.toLong())
+                val rawStr = if (type == 0x03) valOrIdx.toLong() else 0xFFFFFFFFL
+                putU32LE(buf, aOff + 8, rawStr)
+                putU16LE(buf, aOff + 12, 8)
+                buf[aOff + 14] = 0
+                buf[aOff + 15] = type.toByte()
+                putU32LE(buf, aOff + 16, valOrIdx.toLong() and 0xFFFFFFFFL)
+            }
+            return buf
+        }
+
+        val rootEl = makeElement(0, listOf(Triple(4, 0x03, 5)))
+        val prefEl = makeElement(
+            1,
+            listOf(
+                Triple(3, 0x01, navTitleResId),
+                Triple(4, 0x03, 5)
+            )
+        )
+        val switchEl = makeElement(
+            2,
+            listOf(
+                Triple(3, 0x01, switchTitleResId),
+                Triple(4, 0x03, 6)
+            )
+        )
+
+        val totalSize = 8 + poolChunk.size + rootEl.size + prefEl.size + switchEl.size
+        val out = ByteArrayOutputStream(totalSize)
+        val hdr = ByteArray(8)
+        putU16LE(hdr, 0, 0x0003)
+        putU16LE(hdr, 2, 8)
+        putU32LE(hdr, 4, totalSize.toLong())
+        out.write(hdr)
+        out.write(poolChunk)
+        out.write(rootEl)
+        out.write(prefEl)
+        out.write(switchEl)
+        return out.toByteArray()
     }
 }
