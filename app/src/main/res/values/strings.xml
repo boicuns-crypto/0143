@@ -8,7 +8,8 @@
 
     <string name="nav_overview">Обзор</string>
     <string name="nav_parts">Разделы</string>
-    <string name="nav_assistants">Ассистенты</string>
+    <string name="nav_assistants">Ассист.</string>
+    <string name="nav_max">Макс</string>
     <string name="nav_manifest">Manifest</string>
     <string name="nav_log">Лог</string>
 
@@ -174,6 +175,8 @@
     <string name="firmware_collect_artifacts_cta">Собрать полезные файлы (APK/XML/отчёты)</string>
     <string name="firmware_collect_artifacts_share_txt">Открыть / Поделиться INDEX.txt</string>
     <string name="firmware_collect_dev_packages_cta">Собрать 7 пакетов (APK + конфиги)</string>
+    <string name="max_screen_title">Макс: VAG / Драйверы / Подписи</string>
+    <string name="max_start_cta">Запустить полный разбор (Макс)</string>
     <string name="img_boot_export_kernel">Экспорт kernel</string>
     <string name="img_boot_export_ramdisk">Экспорт ramdisk</string>
     <string name="img_boot_view_ramdisk">Просмотр ramdisk</string>

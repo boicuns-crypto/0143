@@ -19,6 +19,8 @@ import com.example.fwtool.FirmwareDetectedType
 import com.example.fwtool.FirmwareFullMapResult
 import com.example.fwtool.FullUnpackSummary
 import com.example.fwtool.ManifestPart
+import com.example.fwtool.MaxCategoryTab
+import com.example.fwtool.MaxVagAnalysisReport
 import com.example.fwtool.McuCanScanSummary
 import com.example.fwtool.PayloadProps
 import com.example.fwtool.RamdiskCpioEntry
@@ -232,6 +234,19 @@ data class FirmwareMapState(
     val devPackagesIndexTxtFile: File? = null,
     val devPackagesIndexJsonFile: File? = null,
     val devPackagesError: String? = null
+)
+
+data class MaxAnalysisState(
+    val selectedTab: MaxCategoryTab = MaxCategoryTab.ALL_AND_RELATIONS,
+    val searchQuery: String = "",
+    val isScanning: Boolean = false,
+    val progress: Float? = null,
+    val stageLabel: String = "",
+    val report: MaxVagAnalysisReport? = null,
+    val indexTxtFile: File? = null,
+    val indexJsonFile: File? = null,
+    val collectedDir: File? = null,
+    val error: String? = null
 )
 
 data class ArscTranslatorState(

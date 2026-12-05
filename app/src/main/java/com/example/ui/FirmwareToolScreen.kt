@@ -33,6 +33,7 @@ import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.DirectionsCar
 import androidx.compose.material.icons.outlined.FolderZip
 import androidx.compose.material.icons.outlined.Memory
+import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Code
@@ -44,6 +45,7 @@ import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.ManageSearch
 import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Unarchive
 import androidx.compose.material3.Button
@@ -102,6 +104,7 @@ private val NAV_DESTINATIONS = listOf(
     NavDestination(ToolTab.OVERVIEW, R.string.nav_overview, Icons.Rounded.Memory, Icons.Outlined.Memory, "nav_overview"),
     NavDestination(ToolTab.PARTS, R.string.nav_parts, Icons.Rounded.FolderZip, Icons.Outlined.FolderZip, "nav_parts"),
     NavDestination(ToolTab.ASSISTANTS, R.string.nav_assistants, Icons.Rounded.DirectionsCar, Icons.Outlined.DirectionsCar, "nav_assistants"),
+    NavDestination(ToolTab.MAX, R.string.nav_max, Icons.Rounded.Security, Icons.Outlined.Security, "nav_max"),
     NavDestination(ToolTab.MANIFEST, R.string.nav_manifest, Icons.Rounded.Code, Icons.Outlined.Code, "nav_manifest"),
     NavDestination(ToolTab.LOG, R.string.nav_log, Icons.Rounded.Terminal, Icons.Outlined.Terminal, "nav_log")
 )
@@ -459,6 +462,24 @@ fun FirmwareToolScreen(
         if (uri != null) viewModel.exportDevPackagesIndexCopyToUri(uri, asJson = false)
     }
 
+    val saveMaxIndexTxtLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri ->
+        if (uri != null) viewModel.exportMaxIndexToUri(uri, asJson = false)
+    }
+
+    val saveMaxIndexJsonLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) viewModel.exportMaxIndexToUri(uri, asJson = true)
+    }
+
+    val saveMaxZipLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/zip")
+    ) { uri ->
+        if (uri != null) viewModel.exportMaxCollectedZipToUri(uri)
+    }
+
     val copyToClipboard: (String) -> Unit = { text ->
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboard.setPrimaryClip(ClipData.newPlainText("Firmware Bin Tool", text))
@@ -575,7 +596,14 @@ fun FirmwareToolScreen(
                                         contentDescription = stringResource(dest.labelRes)
                                     )
                                 },
-                                label = { Text(stringResource(dest.labelRes)) },
+                                label = {
+                                    Text(
+                                        text = stringResource(dest.labelRes),
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                },
                                 modifier = Modifier.testTag(dest.testTag)
                             )
                         }
@@ -741,6 +769,20 @@ fun FirmwareToolScreen(
                                         preferredTitle = state.assistantsAudit.targetImgTitle
                                     )
                                 }
+                            )
+                            ToolTab.MAX -> MaxAnalysisScreen(
+                                state = state.maxAnalysis,
+                                availableImagesCount = state.availableExt4Images.size,
+                                onSelectCategory = viewModel::selectMaxCategory,
+                                onSearchQueryChange = viewModel::updateMaxSearchQuery,
+                                onStartAnalysis = { viewModel.startMaxAnalysis(copyCollectedArtifacts = true) },
+                                onStopAnalysis = viewModel::stopMaxAnalysis,
+                                onExportReportsToWorkspace = viewModel::exportMaxReportsToWorkspace,
+                                onCopyArtifactsWithPaths = { viewModel.startMaxAnalysis(copyCollectedArtifacts = true) },
+                                onSaveIndexTxtToUri = { saveMaxIndexTxtLauncher.launch("max_vag_analysis_INDEX.txt") },
+                                onSaveIndexJsonToUri = { saveMaxIndexJsonLauncher.launch("max_vag_analysis_INDEX.json") },
+                                onSaveCollectedZipToUri = { saveMaxZipLauncher.launch("max_vag_collected_files.zip") },
+                                onCopyText = copyToClipboard
                             )
                             ToolTab.BINARY_SEARCH -> BinarySearchScreen(
                                 state = state.binarySearch,

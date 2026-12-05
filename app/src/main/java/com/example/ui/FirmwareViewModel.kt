@@ -44,6 +44,8 @@ import com.example.fwtool.FullFirmwareUnpacker
 import com.example.fwtool.HexRow
 import com.example.fwtool.ImgContainerKind
 import com.example.fwtool.ManifestPart
+import com.example.fwtool.MaxCategoryTab
+import com.example.fwtool.MaxVagAnalysisEngine
 import com.example.fwtool.McuCanFinderEngine
 import com.example.fwtool.PartCategory
 import com.example.fwtool.PayloadEngine
@@ -83,6 +85,7 @@ enum class ToolTab {
     OVERVIEW,
     PARTS,
     ASSISTANTS,
+    MAX,
     BINARY_SEARCH,
     FIRMWARE_MAP,
     MANIFEST,
@@ -248,6 +251,7 @@ data class FirmwareUiState(
     val mcuCanFinder: McuCanFinderState? = null,
     val assistantsAudit: AssistantsAuditState = AssistantsAuditState(),
     val assistantsDialogOpen: Boolean = false,
+    val maxAnalysis: MaxAnalysisState = MaxAnalysisState(),
     val availableExt4Images: List<File> = emptyList(),
     val binarySearch: BinarySearchState = BinarySearchState(),
     val availableBinarySearchTargets: List<BinarySearchTargetOption> = emptyList(),
@@ -281,6 +285,7 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
     private var fullUnpackJob: Job? = null
     private var collectArtifactsJob: Job? = null
     private var collectDevPackagesJob: Job? = null
+    private var maxAnalysisJob: Job? = null
     private val arscCancelRequested = AtomicBoolean(false)
     private var pendingArscExportItems: List<ArscStringItem>? = null
     private val ext4PatchesByFile = LinkedHashMap<String, List<Ext4PatchRecord>>()
@@ -369,6 +374,8 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(selectedTab = tab) }
         if (tab == ToolTab.ASSISTANTS) {
             refreshAvailableExt4Images()
+        } else if (tab == ToolTab.MAX) {
+            refreshMaxTargets()
         } else if (tab == ToolTab.BINARY_SEARCH) {
             refreshBinarySearchTargets()
         }
@@ -6432,6 +6439,224 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
             }
             res.onSuccess { count ->
                 showMessage("Экспортировано в ZIP: $count файлов с сохранением путей")
+            }.onFailure { err ->
+                showMessage("Ошибка экспорта ZIP: ${err.message}")
+            }
+        }
+    }
+
+    // ==================== Вкладка «Макс» (Полный VAG / Драйверы / Подписи) ====================
+
+    fun refreshMaxTargets() {
+        refreshAvailableExt4Images()
+        val app = getApplication<Application>()
+        viewModelScope.launch {
+            val (txt, json, dir) = withContext(Dispatchers.IO) {
+                Triple(
+                    MaxVagAnalysisEngine.indexTxtFile(app).takeIf { it.exists() },
+                    MaxVagAnalysisEngine.indexJsonFile(app).takeIf { it.exists() },
+                    MaxVagAnalysisEngine.collectedFilesDir(app).takeIf { it.exists() && it.isDirectory }
+                )
+            }
+            _uiState.update { st ->
+                st.copy(
+                    maxAnalysis = st.maxAnalysis.copy(
+                        indexTxtFile = st.maxAnalysis.indexTxtFile ?: txt,
+                        indexJsonFile = st.maxAnalysis.indexJsonFile ?: json,
+                        collectedDir = st.maxAnalysis.collectedDir ?: dir
+                    )
+                )
+            }
+        }
+    }
+
+    fun selectMaxCategory(tab: MaxCategoryTab) {
+        _uiState.update { state ->
+            state.copy(maxAnalysis = state.maxAnalysis.copy(selectedTab = tab))
+        }
+    }
+
+    fun updateMaxSearchQuery(query: String) {
+        _uiState.update { state ->
+            state.copy(maxAnalysis = state.maxAnalysis.copy(searchQuery = query))
+        }
+    }
+
+    fun startMaxAnalysis(copyCollectedArtifacts: Boolean = true) {
+        if (_uiState.value.maxAnalysis.isScanning) return
+        val app = getApplication<Application>()
+        val extraImgs = buildList {
+            addAll(_uiState.value.availableExt4Images)
+            _uiState.value.imgViewer?.imgFile?.let { add(it) }
+            workspaceImgDir(app).listFiles()?.filter { it.isFile && it.length() > 0L }?.let { addAll(it) }
+        }.distinctBy { it.absolutePath }
+
+        _uiState.update { state ->
+            state.copy(
+                maxAnalysis = state.maxAnalysis.copy(
+                    isScanning = true,
+                    progress = 0.02f,
+                    stageLabel = "Подготовка сквозного сканирования (Макс)…",
+                    error = null
+                )
+            )
+        }
+
+        maxAnalysisJob?.cancel()
+        maxAnalysisJob = viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    MaxVagAnalysisEngine.runFullAnalysisFromContext(
+                        context = app,
+                        additionalImages = extraImgs,
+                        copyCollectedArtifacts = copyCollectedArtifacts
+                    ) { frac, stage ->
+                        _uiState.update { st ->
+                            st.copy(
+                                maxAnalysis = st.maxAnalysis.copy(
+                                    progress = frac,
+                                    stageLabel = stage
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+
+            res.onSuccess { report ->
+                val txtFile = File(report.indexTxtFilePath).takeIf { it.exists() }
+                val jsonFile = File(report.indexJsonFilePath).takeIf { it.exists() }
+                val colDir = File(report.collectedFilesDirPath).takeIf { it.exists() }
+                val logSummary = buildString {
+                    appendLine("[OK] Полный разбор «Макс» завершён (${report.durationMs} мс)")
+                    appendLine("Разделов проверено: ${report.partitionStatuses.size} | Приложений VAG/авто: ${report.appFindings.size} | Ключей подписи: ${report.certGroups.size}")
+                    appendLine("XML/SELinux: ${report.xmlPrivilegeFindings.size} | .so/.ko/HAL: ${report.nativeDrivers.size} | Демонов: ${report.initDaemons.size} | /dev: ${report.devNodes.size}")
+                    appendLine("Связей: ${report.relationChains.size} | Отчёты: firmware_workspace/${MaxVagAnalysisEngine.MAX_DIR_NAME}/")
+                }.trim()
+                _uiState.update { state ->
+                    state.copy(
+                        maxAnalysis = state.maxAnalysis.copy(
+                            isScanning = false,
+                            progress = null,
+                            stageLabel = "",
+                            report = report,
+                            indexTxtFile = txtFile,
+                            indexJsonFile = jsonFile,
+                            collectedDir = colDir,
+                            error = null
+                        ),
+                        logText = logSummary,
+                        snackbarMessage = "Макс: найдено ${report.appFindings.size} прил., ${report.nativeDrivers.size} драйверов, ${report.relationChains.size} связей"
+                    )
+                }
+            }.onFailure { err ->
+                if (err is kotlinx.coroutines.CancellationException) {
+                    _uiState.update { state ->
+                        state.copy(
+                            maxAnalysis = state.maxAnalysis.copy(
+                                isScanning = false,
+                                progress = null,
+                                stageLabel = ""
+                            ),
+                            snackbarMessage = "Разбор «Макс» остановлен"
+                        )
+                    }
+                } else {
+                    val msg = "Ошибка разбора «Макс»: ${err.message}"
+                    _uiState.update { state ->
+                        state.copy(
+                            maxAnalysis = state.maxAnalysis.copy(
+                                isScanning = false,
+                                progress = null,
+                                stageLabel = "",
+                                error = msg
+                            ),
+                            snackbarMessage = msg
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun stopMaxAnalysis() {
+        maxAnalysisJob?.cancel()
+        maxAnalysisJob = null
+    }
+
+    fun exportMaxReportsToWorkspace() {
+        val report = _uiState.value.maxAnalysis.report ?: return
+        val app = getApplication<Application>()
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val dir = MaxVagAnalysisEngine.maxAnalysisDir(app).apply { mkdirs() }
+                    val txtFile = File(dir, MaxVagAnalysisEngine.INDEX_TXT_NAME)
+                    val jsonFile = File(dir, MaxVagAnalysisEngine.INDEX_JSON_NAME)
+                    txtFile.writeText(MaxVagAnalysisEngine.serializeIndexTxt(report), StandardCharsets.UTF_8)
+                    jsonFile.writeText(MaxVagAnalysisEngine.serializeIndexJson(report), StandardCharsets.UTF_8)
+                    txtFile to jsonFile
+                }
+            }
+            res.onSuccess { (txtFile, jsonFile) ->
+                _uiState.update { st ->
+                    st.copy(
+                        maxAnalysis = st.maxAnalysis.copy(
+                            indexTxtFile = txtFile,
+                            indexJsonFile = jsonFile
+                        ),
+                        snackbarMessage = "Сохранено в firmware_workspace/max_analysis/: ${txtFile.name} и ${jsonFile.name}"
+                    )
+                }
+            }.onFailure { err ->
+                showMessage("Ошибка сохранения отчётов Макс: ${err.message}")
+            }
+        }
+    }
+
+    fun exportMaxIndexToUri(uri: Uri, asJson: Boolean) {
+        val st = _uiState.value.maxAnalysis
+        val app = getApplication<Application>()
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val text = if (asJson) {
+                        st.report?.let { MaxVagAnalysisEngine.serializeIndexJson(it) }
+                            ?: st.indexJsonFile?.takeIf { it.exists() }?.readText(StandardCharsets.UTF_8)
+                            ?: MaxVagAnalysisEngine.indexJsonFile(app).takeIf { it.exists() }?.readText(StandardCharsets.UTF_8)
+                            ?: error("Файл max_vag_analysis_INDEX.json ещё не создан")
+                    } else {
+                        st.report?.let { MaxVagAnalysisEngine.serializeIndexTxt(it) }
+                            ?: st.indexTxtFile?.takeIf { it.exists() }?.readText(StandardCharsets.UTF_8)
+                            ?: MaxVagAnalysisEngine.indexTxtFile(app).takeIf { it.exists() }?.readText(StandardCharsets.UTF_8)
+                            ?: error("Файл max_vag_analysis_INDEX.txt ещё не создан")
+                    }
+                    app.contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(text.toByteArray(StandardCharsets.UTF_8))
+                    } ?: error("Не удалось открыть файл для записи")
+                }
+            }
+            res.onSuccess {
+                showMessage(if (asJson) "max_vag_analysis_INDEX.json сохранён" else "max_vag_analysis_INDEX.txt сохранён")
+            }.onFailure { err ->
+                showMessage("Ошибка экспорта отчёта Макс: ${err.message}")
+            }
+        }
+    }
+
+    fun exportMaxCollectedZipToUri(uri: Uri) {
+        val app = getApplication<Application>()
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val dir = MaxVagAnalysisEngine.collectedFilesDir(app)
+                    app.contentResolver.openOutputStream(uri)?.use { out ->
+                        MaxVagAnalysisEngine.exportCollectedFilesToZip(dir, out)
+                    } ?: error("Не удалось открыть ZIP для записи")
+                }
+            }
+            res.onSuccess { count ->
+                showMessage("Экспортировано в ZIP: $count файлов (с сохранением путей)")
             }.onFailure { err ->
                 showMessage("Ошибка экспорта ZIP: ${err.message}")
             }
