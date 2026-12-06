@@ -15,6 +15,7 @@ import java.util.TimeZone
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
+import org.apache.commons.compress.archivers.zip.ZipArchiveInputStream
 
 enum class MaxCategoryTab(val id: String, val label: String) {
     ALL_AND_RELATIONS("relations", "Связи"),
@@ -162,6 +163,7 @@ object MaxVagAnalysisEngine {
     const val INDEX_TXT_NAME = "max_vag_analysis_INDEX.txt"
     const val INDEX_JSON_NAME = "max_vag_analysis_INDEX.json"
     const val COLLECTED_DIR_NAME = "collected_files"
+    const val APK_CACHE_DIR_NAME = "apk_cache"
 
     private const val MAX_FILE_READ_BYTES = 192L * 1024L * 1024L
     private const val MAX_TEXT_CONFIG_BYTES = 1024L * 1024L
@@ -289,8 +291,10 @@ object MaxVagAnalysisEngine {
         workDir.mkdirs()
         val outDir = File(workDir, MAX_DIR_NAME).apply { mkdirs() }
         val collectedRoot = File(outDir, COLLECTED_DIR_NAME)
+        val apkCacheRoot = File(outDir, APK_CACHE_DIR_NAME)
         val probeDir = File(workDir, ".max_vag_probe_tmp")
         cleanDir(probeDir)
+        cleanDir(apkCacheRoot)
         if (copyCollectedArtifacts) {
             cleanDir(collectedRoot)
         }
@@ -666,8 +670,28 @@ object MaxVagAnalysisEngine {
                         pathPkgKeywords.add("carsetting")
                     }
 
-                    if (pathPkgKeywords.isEmpty() && !carSettingsClass.isCarSettingsApp) {
+                    val pkgLow = prelimPkgName.lowercase(Locale.US)
+                    val pathLow = ref.path.lowercase(Locale.US)
+                    val isAutoAndroidPkg = pkgLow.startsWith("com.android.car") ||
+                        pkgLow.startsWith("com.android.hvac") ||
+                        pkgLow.contains("carsettings") ||
+                        pkgLow.contains("automotive")
+                    val hasStrongAutoKeyword = pathPkgKeywords.any { it != "car" && it != "firmware_app" }
+                    val isNonAutoGoogleOrAosp = !isAutoAndroidPkg &&
+                        !carSettingsClass.isCarSettingsApp &&
+                        dexSignals.vhalReferences.isEmpty() &&
+                        dexSignals.carSettingAndCanSignals.isEmpty() &&
+                        !hasStrongAutoKeyword &&
+                        (pkgLow.startsWith("com.android.") || pkgLow.startsWith("com.google.") || pathLow.contains("google/"))
+                    if (isNonAutoGoogleOrAosp) {
                         return@forEachIndexed
+                    }
+                    val isPrivOrVendor = pathLow.contains("priv-app") || pathLow.contains("vendor/") || pathLow.contains("product/") || pathLow.contains("odm/")
+                    if (pathPkgKeywords.isEmpty() && !carSettingsClass.isCarSettingsApp && !isPrivOrVendor && !isAutoAndroidPkg) {
+                        return@forEachIndexed
+                    }
+                    if (pathPkgKeywords.isEmpty()) {
+                        pathPkgKeywords.add(if (isAutoAndroidPkg) "car" else "firmware_app")
                     }
 
                     val certs = MaxApkDeepParser.extractCertificates(localArchive)
@@ -706,6 +730,13 @@ object MaxVagAnalysisEngine {
                         uiCarStrings = uiResources.carSettingsUiStrings
                     )
                     appFindings.add(finding)
+                    if (!isJar && localArchive.exists() && localArchive.length() > 22L) {
+                        runCatching {
+                            val cachedApk = apkCacheTargetFile(outDir, ref.partition, ref.path)
+                            cachedApk.parentFile?.mkdirs()
+                            localArchive.copyTo(cachedApk, overwrite = true)
+                        }
+                    }
                     val copyReason = if (finding.isCarSettingsApp) {
                         "Настройки авто [${finding.carSettingsCategories.joinToString(", ")}] (${finding.matchedKeywords.joinToString(", ")})"
                     } else {
@@ -982,7 +1013,15 @@ object MaxVagAnalysisEngine {
                     if (!ok) continue
                     extractedCount++
                     val eLow = outF.name.lowercase(Locale.US)
-                    if (eLow == "payload.bin" || eLow.endsWith(".img") || eLow.endsWith(".bin") ||
+                    if (eLow.endsWith(".apk") || eLow.endsWith(".jar")) {
+                        classifyVirtualFile(
+                            ref = VirtualItemRef.DiskFile(displayPartName, "/$safeRel", outF),
+                            apkJarRefs = apkJarRefs,
+                            xmlPermRefs = xmlPermRefs,
+                            nativeLibRefs = nativeLibRefs,
+                            initPropRefs = initPropRefs
+                        )
+                    } else if (eLow == "payload.bin" || eLow.endsWith(".img") || eLow.endsWith(".bin") ||
                         eLow.endsWith(".zip") || eLow.endsWith(".gz") || eLow.endsWith(".tgz") ||
                         eLow.endsWith(".tar") || eLow.endsWith(".cpio")
                     ) {
@@ -1568,7 +1607,13 @@ object MaxVagAnalysisEngine {
                         }
                         MaxPartitionScanner.CarvedKind.ZIP_APK -> {
                             val carvedZip = File(probeDir, "carved_${sanitizeSeg(reg.label)}_${System.nanoTime()}.zip")
-                            if (extractEmbeddedZipStream(file, reg.offsetBytes, carvedZip)) {
+                            val carvedOk = if (reg.hasExactBounds && reg.estimatedSizeBytes in 22L..MAX_FILE_READ_BYTES) {
+                                copyFileSlice(file, reg.offsetBytes, reg.estimatedSizeBytes, carvedZip)
+                                carvedZip.exists() && carvedZip.length() > 22L
+                            } else {
+                                extractEmbeddedZipStream(file, reg.offsetBytes, carvedZip)
+                            }
+                            if (carvedOk) {
                                 subContainerCount++
                                 if (readZipEntrySmallBytes(carvedZip, "AndroidManifest.xml", 128 * 1024) != null) {
                                     apkJarRefs.add(VirtualItemRef.DiskFile(displayPartName, "/${reg.label}.apk", carvedZip))
@@ -1928,32 +1973,28 @@ object MaxVagAnalysisEngine {
                         return r
                     }
                 }.buffered(64 * 1024)
-                ZipInputStream(bounded).use { zis ->
+                ZipArchiveInputStream(bounded, StandardCharsets.UTF_8.name(), true, true).use { zis ->
                     ZipOutputStream(destZip.outputStream().buffered()).use { zos ->
                         while (entriesWritten < 8000) {
                             val ze = try {
                                 zis.nextEntry
-                            } catch (e: java.util.zip.ZipException) {
-                                if (entriesWritten > 0) null else throw e
-                            } catch (e: java.io.EOFException) {
+                            } catch (e: Exception) {
                                 if (entriesWritten > 0) null else throw e
                             } ?: break
-                            if (ze.isDirectory || ze.name.isBlank()) {
-                                runCatching { zis.closeEntry() }
+                            if (ze.isDirectory || ze.name.isNullOrBlank()) {
                                 continue
                             }
                             zos.putNextEntry(ZipEntry(ze.name))
                             while (true) {
                                 val r = try {
                                     zis.read(buf)
-                                } catch (_: java.util.zip.ZipException) {
+                                } catch (_: Exception) {
                                     -1
                                 }
                                 if (r <= 0) break
                                 zos.write(buf, 0, r)
                             }
                             zos.closeEntry()
-                            runCatching { zis.closeEntry() }
                             entriesWritten++
                         }
                     }
@@ -2985,9 +3026,18 @@ object MaxVagAnalysisEngine {
         return false
     }
 
+    private fun apkCacheTargetFile(maxDir: File, partition: String, fullPath: String): File {
+        val relSegs = fullPath.replace('\\', '/').trimStart('/')
+            .split('/')
+            .filter { it.isNotBlank() && it != "." && it != ".." }
+            .joinToString("/")
+            .ifBlank { "app.apk" }
+        return File(File(File(maxDir, APK_CACHE_DIR_NAME), sanitizeSeg(partition)), relSegs)
+    }
+
     /**
-     * Извлекает один конкретный APK/JAR из скопированных артефактов max_analysis/collected_files,
-     * распакованных каталогов или напрямую из образов EXT4 / EROFS / Sparse / Super.
+     * Извлекает один конкретный APK/JAR из кэша max_analysis/apk_cache, скопированных артефактов
+     * max_analysis/collected_files, распакованных каталогов или напрямую из образов EXT4 / EROFS / Sparse / Super.
      */
     fun extractAppArchiveToFile(
         workDir: File,
@@ -2998,15 +3048,41 @@ object MaxVagAnalysisEngine {
         destFile.parentFile?.mkdirs()
         if (destFile.exists()) destFile.delete()
 
+        val maxDir = File(workDir, MAX_DIR_NAME)
         val relNormalized = app.fullPath.trimStart('/')
+
+        // 0. Быстрый кэш APK, сохранённый при анализе «Макс» (включая карвированные APK и EROFS)
+        val cachedApk = apkCacheTargetFile(maxDir, app.partition, app.fullPath)
+        if (cachedApk.exists() && cachedApk.isFile && cachedApk.length() > 22L) {
+            cachedApk.copyTo(destFile, overwrite = true)
+            if (destFile.exists() && destFile.length() > 22L) return true
+        }
+
         // 1. Уже скопированный файл в collected_files
         val collectedCandidate = File(
-            File(File(workDir, MAX_DIR_NAME), COLLECTED_DIR_NAME),
+            File(maxDir, COLLECTED_DIR_NAME),
             "${sanitizeSeg(app.partition)}/$relNormalized"
         )
         if (collectedCandidate.exists() && collectedCandidate.isFile && collectedCandidate.length() > 0L) {
             collectedCandidate.copyTo(destFile, overwrite = true)
             return destFile.exists() && destFile.length() > 0L
+        }
+
+        // 1b. Fallback-поиск в apk_cache и collected_files по относительному пути / имени файла
+        val fileNameOnly = relNormalized.substringAfterLast('/')
+        listOf(File(maxDir, APK_CACHE_DIR_NAME), File(maxDir, COLLECTED_DIR_NAME)).forEach { dir ->
+            if (dir.exists() && dir.isDirectory) {
+                val match = dir.walkTopDown().firstOrNull { f ->
+                    f.isFile && f.length() > 22L && (
+                        f.invariantSeparatorsPath.endsWith("/$relNormalized", ignoreCase = true) ||
+                            (fileNameOnly.isNotBlank() && f.name.equals(fileNameOnly, ignoreCase = true) && f.length() == app.sizeBytes)
+                        )
+                }
+                if (match != null) {
+                    match.copyTo(destFile, overwrite = true)
+                    if (destFile.exists() && destFile.length() > 22L) return true
+                }
+            }
         }
 
         // 2. Прямой файл в unpacked_all

@@ -882,8 +882,11 @@ object ApkChainRunnerEngine {
                     w
                 }
             }
-            // Cross-APK переходы в связанные пакеты прошивки
-            if (idx == 0 || idx == ordered.lastIndex) {
+            // Cross-APK переходы в связанные пакеты прошивки (на старте, в конце и на ключевых авто-экранах)
+            val attachCrossLinks = idx == 0 || idx == ordered.lastIndex || ordered.size <= 5 ||
+                node.categoryTag.contains("Климат", true) || node.categoryTag.contains("ADAS", true) ||
+                node.categoryTag.contains("Комфорт", true) || node.categoryTag.contains("CAN", true)
+            if (attachCrossLinks) {
                 crossAppLinks.forEach { link ->
                     transitions.add(
                         ApkChainTransition(
@@ -1118,6 +1121,21 @@ object ApkChainRunnerEngine {
         return out
     }
 
+    private fun isAutomotiveEcosystemApp(app: MaxAppFinding): Boolean {
+        if (app.isCarSettingsApp) return true
+        val blob = buildString {
+            append(app.packageName).append(' ')
+            append(app.fullPath).append(' ')
+            append(app.matchedKeywords.joinToString(" ")).append(' ')
+            append(app.carSettingsCategories.joinToString(" "))
+        }.lowercase(Locale.US)
+        return listOf(
+            "car", "vag", "vw", "jetta", "desay", "svadapter", "generalcarservice",
+            "dsvengmode", "mycar", "hvac", "clima", "defrost", "adas", "assist",
+            "driverassistance", "park", "rvc", "avm", "tpms", "cluster", "canbus", "vhal"
+        ).any { blob.contains(it) }
+    }
+
     private fun findCrossAppLinks(
         app: MaxAppFinding,
         allApps: List<MaxAppFinding>
@@ -1126,6 +1144,7 @@ object ApkChainRunnerEngine {
         val mySignals = (app.manifestIntentActions + app.dexSignals.intentActions +
             app.dexSignals.aidlInterfaces + app.dexSignals.carSettingAndCanSignals)
             .map { it.lowercase(Locale.US) }
+        val appInAutoEcosystem = isAutomotiveEcosystemApp(app)
 
         val links = mutableListOf<ApkChainCrossAppLink>()
         for (other in allApps) {
@@ -1139,11 +1158,13 @@ object ApkChainRunnerEngine {
                 ms.length >= 6 && (otherSignals.any { os -> os == ms || os.contains(ms) || ms.contains(os) } ||
                     ms.contains(otherPkgLow))
             }
-            val isCompanionCarService = app.isCarSettingsApp && (
-                otherPkgLow.contains("generalcarservice") || otherPkgLow.contains("svadapter") ||
-                    otherPkgLow.contains("adasmaster") || otherPkgLow.contains("driverassistance") ||
-                    otherPkgLow.contains("dsvengmode") || otherPkgLow.contains("mycar")
-                )
+            val otherAutoHint = other.isCarSettingsApp || listOf(
+                "generalcarservice", "svadapter", "adasmaster", "driverassistance",
+                "dsvengmode", "mycar", "com.android.car", "hvac", "clima",
+                "adas", "assist", "carsetting", "park", "rvc", "avm", "cluster", "tpms"
+            ).any { otherPkgLow.contains(it) } ||
+                other.carSettingsCategories.isNotEmpty()
+            val isCompanionCarService = appInAutoEcosystem && otherAutoHint
 
             if (sharedSignal != null || isCompanionCarService) {
                 links.add(
@@ -1151,13 +1172,17 @@ object ApkChainRunnerEngine {
                         targetPackageName = other.packageName,
                         targetLabel = other.appLabel?.takeIf { !it.startsWith("@0x") }
                             ?: other.packageName.substringAfterLast('.'),
-                        reason = if (sharedSignal != null) "Общий Intent/AIDL" else "Связанный авто-сервис прошивки",
+                        reason = when {
+                            sharedSignal != null -> "Общий Intent/AIDL"
+                            other.carSettingsCategories.isNotEmpty() -> other.carSettingsCategories.first()
+                            else -> "Связанный авто-сервис прошивки"
+                        },
                         matchedActionOrAidl = sharedSignal ?: other.packageName
                     )
                 )
             }
         }
-        return links.distinctBy { it.targetPackageName }.take(5)
+        return links.distinctBy { it.targetPackageName }.take(8)
     }
 
     private fun findBestTargetNodeIndex(
@@ -1165,8 +1190,9 @@ object ApkChainRunnerEngine {
         nodes: List<ApkChainNode>,
         currentIdx: Int
     ): Int? {
-        val hintText = "${widget.label} ${widget.targetAction.orEmpty()}".lowercase(Locale.US)
-        val tokens = hintText.split(' ', '.', '_', '/', '-').filter { it.length >= 4 }
+        val hintText = "${widget.label} ${widget.subtitle.orEmpty()} ${widget.targetAction.orEmpty()} ${widget.canCommandHint.orEmpty()}"
+            .lowercase(Locale.US)
+        val tokens = hintText.split(' ', '.', '_', '/', '-', ':', '(', ')').filter { it.length >= 3 }
         // 1. Точное совпадение по action/class
         widget.targetAction?.let { ta ->
             val taLow = ta.substringAfterLast('.').lowercase(Locale.US)
@@ -1178,19 +1204,20 @@ object ApkChainRunnerEngine {
             }
             if (match >= 0) return match
         }
-        // 2. Совпадение по тематике раздела
+        // 2. Совпадение по тематике раздела (включая обогрев лобового стекла и все ассистенты)
         val candidates = listOf(
-            listOf("климат", "hvac", "clima", "кондиц", "defrost"),
-            listOf("комфорт", "свет", "зеркал", "двер", "light", "door", "mirror", "seat", "ambient"),
-            listOf("adas", "ассист", "lane", "парков", "rvc", "камер", "avm", "park"),
+            listOf("климат", "hvac", "clima", "кондиц", "defrost", "defog", "windshield", "обогрев", "лобов", "обдув", "temp", "темп", "вент", "fan"),
+            listOf("комфорт", "свет", "зеркал", "двер", "light", "door", "mirror", "seat", "сиден", "руль", "ambient"),
+            listOf("adas", "ассист", "lane", "lka", "ldw", "acc", "cruise", "круиз", "aeb", "fcw", "bsd", "bsm", "rcta", "парков", "rvc", "камер", "avm", "park"),
             listOf("tpms", "прибор", "cluster", "шин"),
-            listOf("can", "aidl", "сервис", "engmode", "инженер")
+            listOf("can", "aidl", "сервис", "engmode", "инженер", "vhal", "mcu")
         )
         for (group in candidates) {
             if (group.any { hintText.contains(it) }) {
                 val match = nodes.indexOfFirst { n ->
                     n.index != currentIdx && group.any {
-                        (n.sectionTitle + " " + n.categoryTag + " " + n.componentName).lowercase(Locale.US).contains(it)
+                        (n.sectionTitle + " " + n.categoryTag + " " + n.componentName + " " + n.summary)
+                            .lowercase(Locale.US).contains(it)
                     }
                 }
                 if (match >= 0) return match
@@ -1199,10 +1226,16 @@ object ApkChainRunnerEngine {
         if (tokens.isNotEmpty()) {
             val match = nodes.indexOfFirst { n ->
                 n.index != currentIdx && tokens.any { tok ->
-                    (n.sectionTitle + " " + n.componentName).lowercase(Locale.US).contains(tok)
+                    (n.sectionTitle + " " + n.componentName + " " + n.summary).lowercase(Locale.US).contains(tok)
                 }
             }
             if (match >= 0) return match
+        }
+        if (widget.kind == ApkChainWidgetKind.NAV_ITEM &&
+            widget.targetPackage.isNullOrBlank() &&
+            nodes.size > 1
+        ) {
+            return (currentIdx + 1) % nodes.size
         }
         return null
     }

@@ -4929,14 +4929,31 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
             val found = withContext(Dispatchers.IO) {
                 val list = mutableListOf<File>()
                 val imgDir = workspaceImgDir(app)
-                imgDir.listFiles()
-                    ?.filter {
-                        it.isFile && it.length() > 4096L &&
-                            FirmwareEngine.classifyUnopenableAsExt4OrBootReason(it) == null &&
-                            Ext4Engine.isExt4Image(it)
+                val workDir = FirmwareEngine.workDir(app)
+                val extraImgDirs = listOf(
+                    imgDir,
+                    File(workDir, "parts"),
+                    File(workDir, "payload_extract"),
+                    File(workDir, FullFirmwareUnpacker.UNPACKED_ALL_DIR_NAME)
+                )
+                extraImgDirs.forEach { dir ->
+                    if (dir.exists() && dir.isDirectory) {
+                        dir.walkTopDown()
+                            .filter {
+                                it.isFile && it.length() > 4096L &&
+                                    (it.name.endsWith(".img", ignoreCase = true) ||
+                                        it.name.endsWith(".bin", ignoreCase = true)) &&
+                                    FirmwareEngine.classifyUnopenableAsExt4OrBootReason(it) == null &&
+                                    Ext4Engine.isExt4Image(it)
+                            }
+                            .sortedByDescending { it.lastModified() }
+                            .forEach { f ->
+                                if (list.none { it.absolutePath == f.absolutePath }) {
+                                    list.add(f)
+                                }
+                            }
                     }
-                    ?.sortedByDescending { it.lastModified() }
-                    ?.let { list.addAll(it) }
+                }
 
                 val orig = FirmwareEngine.originalBinaryFile(app)
                 if (orig.exists() && orig.length() > 4096L &&
@@ -6689,34 +6706,40 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                     val chainCacheDir = File(app.cacheDir, "chain_runner").apply { mkdirs() }
                     val safePkg = appFinding.packageName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
                         .ifBlank { "car_app" }
-                    val tempApk = File(chainCacheDir, "${safePkg}_tmp.apk")
-                    try {
+                    val cachedApk = File(chainCacheDir, "${safePkg}_${appFinding.sizeBytes}.apk")
+                    if (!cachedApk.exists() || cachedApk.length() <= 22L) {
                         val extracted = MaxVagAnalysisEngine.extractAppArchiveToFile(
                             workDir = workDir,
                             additionalImages = extraImgs,
                             app = appFinding,
-                            destFile = tempApk
+                            destFile = cachedApk
                         )
-                        require(extracted && tempApk.exists() && tempApk.length() > 22L) {
+                        require(extracted && cachedApk.exists() && cachedApk.length() > 22L) {
                             "Не удалось открыть APK (${appFinding.partition}:${appFinding.fullPath})"
                         }
-                        val baseSession = ApkChainRunnerEngine.buildChainSession(
-                            apkFile = tempApk,
-                            appFinding = appFinding,
-                            allFirmwareApps = allFirmwareApps,
-                            previousAppBackstack = preserveAppBackstack ?: emptyList(),
-                            initialMockBus = preservedMockBus ?: MockCarBusState()
+                        // Ограничиваем LRU-кэш цепочки 12 последними APK
+                        chainCacheDir.listFiles()
+                            ?.filter { it.isFile && it.absolutePath != cachedApk.absolutePath }
+                            ?.sortedByDescending { it.lastModified() }
+                            ?.drop(11)
+                            ?.forEach { old -> runCatching { old.delete() } }
+                    } else {
+                        runCatching { cachedApk.setLastModified(System.currentTimeMillis()) }
+                    }
+                    val baseSession = ApkChainRunnerEngine.buildChainSession(
+                        apkFile = cachedApk,
+                        appFinding = appFinding,
+                        allFirmwareApps = allFirmwareApps,
+                        previousAppBackstack = preserveAppBackstack ?: emptyList(),
+                        initialMockBus = preservedMockBus ?: MockCarBusState()
+                    )
+                    if (restoreNodeIndex in baseSession.nodes.indices && restoreNodeIndex != 0) {
+                        baseSession.copy(
+                            currentNodeIndex = restoreNodeIndex,
+                            visitedIndices = baseSession.visitedIndices + restoreNodeIndex
                         )
-                        if (restoreNodeIndex in baseSession.nodes.indices && restoreNodeIndex != 0) {
-                            baseSession.copy(
-                                currentNodeIndex = restoreNodeIndex,
-                                visitedIndices = baseSession.visitedIndices + restoreNodeIndex
-                            )
-                        } else {
-                            baseSession
-                        }
-                    } finally {
-                        if (tempApk.exists()) runCatching { tempApk.delete() }
+                    } else {
+                        baseSession
                     }
                 }
             }
@@ -6799,15 +6822,46 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
         dismissMaxChainRunner()
     }
 
+    private fun findTargetAppForHandoff(
+        apps: List<MaxAppFinding>,
+        targetPackageName: String,
+        currentPackageName: String? = null
+    ): MaxAppFinding? {
+        val candidates = apps.filter {
+            !it.artifactKind.equals("JAR", ignoreCase = true) &&
+                !it.packageName.equals(currentPackageName, ignoreCase = true)
+        }
+        val cleanTarget = targetPackageName.trim()
+        val shortTarget = cleanTarget.substringAfterLast('.')
+        return candidates.firstOrNull { it.packageName.equals(cleanTarget, ignoreCase = true) }
+            ?: candidates.firstOrNull {
+                shortTarget.length >= 3 &&
+                    it.packageName.substringAfterLast('.').equals(shortTarget, ignoreCase = true)
+            }
+            ?: candidates.firstOrNull {
+                shortTarget.length >= 4 &&
+                    (it.packageName.contains(shortTarget, ignoreCase = true) ||
+                        it.appLabel?.contains(shortTarget, ignoreCase = true) == true)
+            }
+    }
+
     fun handoffMaxChainToPackage(targetPackageName: String, intentAction: String) {
         val cur = _uiState.value.maxAnalysis.chainRunnerSession ?: return
-        val targetApp = _uiState.value.maxAnalysis.report?.appFindings.orEmpty()
-            .firstOrNull {
-                !it.artifactKind.equals("JAR", ignoreCase = true) &&
-                    it.packageName.equals(targetPackageName, ignoreCase = true)
-            }
+        if (_uiState.value.maxAnalysis.isLoadingChainRunner) return
+        val apps = _uiState.value.maxAnalysis.report?.appFindings.orEmpty()
+        val targetApp = findTargetAppForHandoff(
+            apps = apps,
+            targetPackageName = targetPackageName,
+            currentPackageName = cur.appFinding.packageName
+        )
         if (targetApp == null) {
-            showMessage("Пакет $targetPackageName не найден среди извлечённых APK прошивки")
+            val msg = "Пакет $targetPackageName не найден среди извлечённых APK прошивки"
+            _uiState.update { state ->
+                state.copy(
+                    maxAnalysis = state.maxAnalysis.copy(chainRunnerError = msg),
+                    snackbarMessage = msg
+                )
+            }
             return
         }
         val nextAppBackstack = (cur.appBackstack + ApkChainBackstackEntry(
@@ -6849,10 +6903,14 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
         val cur = _uiState.value.maxAnalysis.chainRunnerSession ?: return
         val targetPkg = widget.targetPackage
         if (widget.targetNodeIndex == null && !targetPkg.isNullOrBlank()) {
-            val matched = _uiState.value.maxAnalysis.report?.appFindings.orEmpty()
-                .any { !it.artifactKind.equals("JAR", ignoreCase = true) && it.packageName.equals(targetPkg, ignoreCase = true) }
-            if (matched) {
-                handoffMaxChainToPackage(targetPkg, widget.targetAction ?: "Widget(${widget.label})")
+            val apps = _uiState.value.maxAnalysis.report?.appFindings.orEmpty()
+            val matched = findTargetAppForHandoff(
+                apps = apps,
+                targetPackageName = targetPkg,
+                currentPackageName = cur.appFinding.packageName
+            )
+            if (matched != null) {
+                handoffMaxChainToPackage(matched.packageName, widget.targetAction ?: "Widget(${widget.label})")
                 return
             }
         }
@@ -6884,6 +6942,14 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                 maxAnalysis = state.maxAnalysis.copy(
                     chainRunnerSession = ApkChainRunnerEngine.toggleMockIgnition(cur)
                 )
+            )
+        }
+    }
+
+    fun dismissMaxChainRunnerError() {
+        _uiState.update { state ->
+            state.copy(
+                maxAnalysis = state.maxAnalysis.copy(chainRunnerError = null)
             )
         }
     }

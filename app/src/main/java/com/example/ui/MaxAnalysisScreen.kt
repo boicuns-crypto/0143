@@ -126,6 +126,7 @@ fun MaxAnalysisScreen(
     onChainButtonClick: (com.example.fwtool.ApkChainWidget) -> Unit,
     onChainAdjustClimate: (Float) -> Unit,
     onChainToggleIgnition: () -> Unit,
+    onDismissChainRunnerError: () -> Unit,
     onDismissChainRunner: () -> Unit,
     onCopyText: (String) -> Unit
 ) {
@@ -820,22 +821,28 @@ fun MaxAnalysisScreen(
         )
     }
 
-    state.chainRunnerError?.let { errText ->
-        AlertDialog(
-            onDismissRequest = onDismissChainRunner,
-            title = { Text("Ошибка среды запуска APK", style = MaterialTheme.typography.titleSmall) },
-            text = { Text(errText, style = MaterialTheme.typography.bodySmall) },
-            confirmButton = {
-                TextButton(onClick = onDismissChainRunner) {
-                    Text(stringResource(R.string.action_close))
+    if (state.chainRunnerSession == null) {
+        state.chainRunnerError?.let { errText ->
+            AlertDialog(
+                onDismissRequest = onDismissChainRunnerError,
+                title = { Text("Ошибка среды запуска APK", style = MaterialTheme.typography.titleSmall) },
+                text = { Text(errText, style = MaterialTheme.typography.bodySmall) },
+                confirmButton = {
+                    TextButton(onClick = onDismissChainRunnerError) {
+                        Text(stringResource(R.string.action_close))
+                    }
                 }
-            }
-        )
+            )
+        }
     }
 
     state.chainRunnerSession?.let { chainSession ->
         ApkChainRunnerDialog(
             session = chainSession,
+            isLoadingTransition = state.isLoadingChainRunner,
+            loadingTargetPackage = state.chainRunnerTargetPackage,
+            transitionError = state.chainRunnerError,
+            onDismissTransitionError = onDismissChainRunnerError,
             onStepToNode = onChainStepToNode,
             onStepBack = onChainStepBack,
             onHandoffToPackage = onChainHandoffToPackage,

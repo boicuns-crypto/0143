@@ -1,11 +1,13 @@
 package com.example
 
 import com.example.fwtool.ApkChainRunnerEngine
+import com.example.fwtool.ApkChainWidget
 import com.example.fwtool.ApkChainWidgetKind
 import com.example.fwtool.ApkComponentDecl
 import com.example.fwtool.ApkSigner
 import com.example.fwtool.CarAppLaunchEngine
 import com.example.fwtool.DexDeepSignals
+import com.example.fwtool.FirmwareEngine
 import com.example.fwtool.MaxApkDeepParser
 import com.example.fwtool.MaxAppFinding
 import com.example.fwtool.MaxPartitionScanner
@@ -851,6 +853,239 @@ class MaxVagAnalysisUnitTest {
             report.appFindings.any { it.packageName == "com.desaysv.svadapter" })
         assertTrue("Expected ebo_rvc.ko from GPT partition",
             report.nativeDrivers.any { it.fileName == "ebo_rvc.ko" })
+    }
+
+    @Test
+    fun firmwareEngine_refineSignaturesWithFile_rejectsFalseGzipAndCollapsesNestedZipEntries() {
+        val rawFile = tmpDir.newFile("false_gzip_and_zip.bin")
+        val buf = ByteArray(48 * 1024)
+        // Ложный GZIP @ 0x200
+        buf[0x200] = 0x1F.toByte()
+        buf[0x201] = 0x8B.toByte()
+        buf[0x202] = 0x08.toByte()
+        buf[0x203] = 0x00.toByte()
+        buf[0x210] = 0xFF.toByte()
+        buf[0x211] = 0xFF.toByte()
+
+        // Реальный ZIP с 2 внутренними PK\x03\x04 @ 0x2000
+        val zipBytes = ByteArrayOutputStream().use { baos ->
+            ZipOutputStream(baos).use { zos ->
+                zos.putNextEntry(ZipEntry("a.txt"))
+                zos.write("hello-a".toByteArray(StandardCharsets.UTF_8))
+                zos.closeEntry()
+                zos.putNextEntry(ZipEntry("b.txt"))
+                zos.write("hello-b".toByteArray(StandardCharsets.UTF_8))
+                zos.closeEntry()
+            }
+            baos.toByteArray()
+        }
+        System.arraycopy(zipBytes, 0, buf, 0x2000, zipBytes.size)
+        val nestedLocalHdrRel = zipBytes.indexOfSequence(byteArrayOf(0x50, 0x4B, 0x03, 0x04), start = 4)
+        assertTrue(nestedLocalHdrRel > 0)
+
+        // Реальный GZIP @ 0x6000
+        val realGz = gzipBytes("valid-stream-content-12345".toByteArray(StandardCharsets.UTF_8))
+        System.arraycopy(realGz, 0, buf, 0x6000, realGz.size)
+        rawFile.writeBytes(buf)
+
+        val refined = FirmwareEngine.refineSignaturesWithFile(
+            rawFile,
+            listOf(
+                0x200L to "GZIP",
+                0x2000L to "ZIP Archive",
+                (0x2000L + nestedLocalHdrRel.toLong()) to "ZIP Archive",
+                0x6000L to "GZIP"
+            )
+        )
+
+        assertFalse("False GZIP at 0x200 must be filtered out", refined.any { it.first == 0x200L })
+        assertTrue("Valid GZIP at 0x6000 must stay", refined.any { it.first == 0x6000L })
+        assertEquals(1, refined.count { it.second == "ZIP Archive" })
+        assertEquals(0x2000L, refined.first { it.second == "ZIP Archive" }.first)
+    }
+
+    @Test
+    fun maxVagEngine_carvesPast80ZipEntriesAndKeepsComAndroidCarHvac_withPersistentApkCache() = runBlocking {
+        val workDir = tmpDir.newFolder("ws_80zip_car_hvac")
+        val rnd = Random(77L)
+
+        // 1. Большой ZIP с 80 записями (раньше насыщал MAX_CARVED_REGIONS=64 и блокировал поиск далее)
+        val noiseZip80 = ByteArrayOutputStream().use { baos ->
+            ZipOutputStream(baos).use { zos ->
+                for (i in 0 until 80) {
+                    zos.putNextEntry(ZipEntry("data/item_$i.txt"))
+                    zos.write("entry_$i".toByteArray(StandardCharsets.UTF_8))
+                    zos.closeEntry()
+                }
+            }
+            baos.toByteArray()
+        }
+
+        // 2. Целевой APK com.android.car.hvac сразу после шумового ZIP
+        val hvacApk = buildSyntheticApk(
+            manifestXml = """
+                <?xml version="1.0" encoding="utf-8"?>
+                <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                    package="com.android.car.hvac"
+                    android:versionCode="10"
+                    android:versionName="1.0">
+                    <uses-permission android:name="android.car.permission.CONTROL_CAR_CLIMATE" />
+                    <application android:label="Car HVAC">
+                        <activity android:name="com.android.car.hvac.HvacControllerActivity" android:exported="true" />
+                    </application>
+                </manifest>
+            """.trimIndent(),
+            dexBytes = buildSyntheticDexWithJniLoadLibraryAndSignals(
+                classDescriptor = "Lcom/android/car/hvac/WindshieldDefrostCtrl;",
+                loadedLibName = "hvac_vhal",
+                extraStrings = listOf("HVAC_DEFROSTER", "WindshieldDefrost")
+            )
+        )
+
+        // 3. Образ EXT4 на том же файле в секции /oem/priv-app/AdasMaster/AdasMaster.apk
+        val adasApk = buildSyntheticApk(
+            manifestXml = """
+                <?xml version="1.0" encoding="utf-8"?>
+                <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+                    package="com.vw.adasmaster"
+                    android:versionCode="5"
+                    android:versionName="5.0">
+                    <application android:label="ADAS Master">
+                        <activity android:name="com.vw.adasmaster.AdasMainActivity" android:exported="true" />
+                    </application>
+                </manifest>
+            """.trimIndent(),
+            dexBytes = null
+        )
+        val ext4Bytes = buildExt4ImageWithContents(
+            volumeName = "oem",
+            files = linkedMapOf("/oem/priv-app/AdasMaster/AdasMaster.apk" to adasApk)
+        )
+
+        val origBytes = ByteArray(0x4000 + noiseZip80.size + 4096 + hvacApk.size + 4096 + ext4Bytes.size)
+        val prefix = ByteArray(0x4000).also { rnd.nextBytes(it) }
+        System.arraycopy(prefix, 0, origBytes, 0, prefix.size)
+        val zipOff = 0x4000
+        System.arraycopy(noiseZip80, 0, origBytes, zipOff, noiseZip80.size)
+        val hvacOff = zipOff + noiseZip80.size + 4096
+        System.arraycopy(hvacApk, 0, origBytes, hvacOff, hvacApk.size)
+        val ext4Off = hvacOff + hvacApk.size + 4096
+        System.arraycopy(ext4Bytes, 0, origBytes, ext4Off, ext4Bytes.size)
+        File(workDir, "original.bin").writeBytes(origBytes)
+
+        val report = MaxVagAnalysisEngine.runFullAnalysisInWorkspace(
+            workDir = workDir,
+            copyCollectedArtifacts = false
+        )
+
+        val hvacFinding = report.appFindings.firstOrNull { it.packageName == "com.android.car.hvac" }
+        assertNotNull("com.android.car.hvac must be discovered past 80-entry ZIP and retained", hvacFinding)
+        assertTrue("Expected com.vw.adasmaster in ${report.appFindings.map { it.packageName }}",
+            report.appFindings.any { it.packageName == "com.vw.adasmaster" })
+
+        val extractedHvac = File(tmpDir.root, "extracted_hvac.apk")
+        val okExtract = MaxVagAnalysisEngine.extractAppArchiveToFile(
+            workDir = workDir,
+            additionalImages = emptyList(),
+            app = hvacFinding!!,
+            destFile = extractedHvac
+        )
+        assertTrue("Expected apk_cache extraction for carved APK without copyCollectedArtifacts", okExtract)
+        assertTrue(extractedHvac.length() > 22L)
+    }
+
+    @Test
+    fun maxPartitionScanner_decompressLz4RawBlock_restoresLiteralsAndBackReferenceMatches() {
+        // 5 literals ("VW_AC") -> token = (5 << 4) | 1 => match len = 1 + 4 = 5 from offset 3 ("_AC_A") -> "VW_AC_AC_A"
+        val src = byteArrayOf(
+            0x51.toByte(),
+            'V'.code.toByte(), 'W'.code.toByte(), '_'.code.toByte(), 'A'.code.toByte(), 'C'.code.toByte(),
+            0x03, 0x00
+        )
+        val decoded = MaxPartitionScanner.decompressLz4RawBlock(src, 0, src.size, 10)
+        assertNotNull(decoded)
+        assertEquals("VW_AC_AC_A", String(decoded!!, StandardCharsets.US_ASCII))
+    }
+
+    @Test
+    fun apkChainRunner_linksCompanionAutoAppsAndTogglesWindshieldDefrost() {
+        val dummyApk = tmpDir.newFile("chain_links_test.apk")
+        dummyApk.writeBytes(
+            buildSyntheticApkWithExtras(
+                manifestXml = "<manifest package=\"com.vw.carsettings\" />",
+                dexBytes = null,
+                extraEntries = mapOf(
+                    "res/layout/fragment_hvac.xml" to """
+                        <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android">
+                            <Switch android:id="@+id/sw_defrost" android:text="Обогрев лобового стекла" />
+                        </LinearLayout>
+                    """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+                )
+            )
+        )
+
+        val settingsApp = MaxAppFinding(
+            artifactKind = "APK",
+            partition = "system",
+            fullPath = "/system/priv-app/VwCarSettings/VwCarSettings.apk",
+            sizeBytes = dummyApk.length(),
+            packageName = "com.vw.carsettings",
+            versionName = "1.0",
+            versionCode = 1L,
+            sharedUserId = null,
+            appLabel = "Настройки авто VW",
+            matchedKeywords = listOf("vw", "car"),
+            activities = listOf(ApkComponentDecl("activity", "com.vw.carsettings.MainActivity", exported = true)),
+            services = emptyList(),
+            receivers = emptyList(),
+            providers = emptyList(),
+            metaData = emptyList(),
+            usesPermissions = emptyList(),
+            declaredPermissions = emptyList(),
+            manifestIntentActions = emptyList(),
+            certificates = emptyList(),
+            dexSignals = DexDeepSignals(),
+            isCarSettingsApp = false,
+            carSettingsCategories = listOf("Климат", "ADAS")
+        )
+        val companionHvac = settingsApp.copy(
+            packageName = "com.android.car.hvac",
+            fullPath = "/system/priv-app/CarHvac/CarHvac.apk",
+            appLabel = "Климат HVAC",
+            matchedKeywords = listOf("car", "hvac")
+        )
+        val companionAdas = settingsApp.copy(
+            packageName = "com.vw.adas.assistant",
+            fullPath = "/oem/app/AdasAssistant/AdasAssistant.apk",
+            appLabel = "Ассистенты ADAS",
+            matchedKeywords = listOf("vw", "adas")
+        )
+
+        var session = ApkChainRunnerEngine.buildChainSession(
+            apkFile = dummyApk,
+            appFinding = settingsApp,
+            allFirmwareApps = listOf(settingsApp, companionHvac, companionAdas)
+        )
+        assertTrue(session.crossAppLinks.any { it.targetPackageName == "com.android.car.hvac" })
+        assertTrue(session.crossAppLinks.any { it.targetPackageName == "com.vw.adas.assistant" })
+
+        val defrostNode = session.nodes.firstOrNull { n ->
+            n.widgets.any { it.label.contains("лобов", ignoreCase = true) }
+        }
+        assertNotNull("Expected windshield defrost switch node", defrostNode)
+        val defrostSwitch = defrostNode!!.widgets.first { it.label.contains("лобов", ignoreCase = true) }
+        session = ApkChainRunnerEngine.toggleWidgetSwitch(session, defrostSwitch, true)
+        assertTrue(session.mockBus.windshieldDefrostActive)
+    }
+
+    private fun ByteArray.indexOfSequence(needle: ByteArray, start: Int = 0): Int {
+        outer@ for (i in start..(this.size - needle.size)) {
+            for (j in needle.indices) {
+                if (this[i + j] != needle[j]) continue@outer
+            }
+            return i
+        }
+        return -1
     }
 
     // ==================== Test Builders ====================

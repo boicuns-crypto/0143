@@ -13,6 +13,7 @@ import java.security.MessageDigest
 import java.util.Arrays
 import java.util.Locale
 import java.util.zip.CRC32
+import java.util.zip.GZIPInputStream
 
 data class DesaEntry(
     val index: Int,
@@ -270,7 +271,13 @@ object FirmwareEngine {
         val desaInfo = parseDesaInfoIfPresent(origFile)
         val payloadInfo = if (desaInfo == null) PayloadEngine.parseManifestIfPresent(origFile) else null
         val imgKind = if (desaInfo == null && payloadInfo == null) detectImgKind(origFile) else null
-        val analysis = rawAnalysis.copy(desaInfo = desaInfo, payloadInfo = payloadInfo, imgKind = imgKind)
+        val refinedSigs = refineSignaturesWithFile(origFile, rawAnalysis.signatures)
+        val analysis = rawAnalysis.copy(
+            signatures = refinedSigs,
+            desaInfo = desaInfo,
+            payloadInfo = payloadInfo,
+            imgKind = imgKind
+        )
 
         buildAndWriteClassifiedManifest(origFile, File(dir, "manifest.json"), analysis)
         return analysis
@@ -329,7 +336,13 @@ object FirmwareEngine {
         val desaInfo = parseDesaInfoIfPresent(origFile)
         val payloadInfo = if (desaInfo == null) PayloadEngine.parseManifestIfPresent(origFile) else null
         val imgKind = if (desaInfo == null && payloadInfo == null) detectImgKind(origFile) else null
-        val analysis = rawAnalysis.copy(desaInfo = desaInfo, payloadInfo = payloadInfo, imgKind = imgKind)
+        val refinedSigs = refineSignaturesWithFile(origFile, rawAnalysis.signatures)
+        val analysis = rawAnalysis.copy(
+            signatures = refinedSigs,
+            desaInfo = desaInfo,
+            payloadInfo = payloadInfo,
+            imgKind = imgKind
+        )
 
         buildAndWriteClassifiedManifest(origFile, File(dir, "manifest.json"), analysis)
         return analysis
@@ -361,7 +374,13 @@ object FirmwareEngine {
         val desaInfo = parseDesaInfoIfPresent(origFile)
         val payloadInfo = if (desaInfo == null) PayloadEngine.parseManifestIfPresent(origFile) else null
         val imgKind = if (desaInfo == null && payloadInfo == null) detectImgKind(origFile) else null
-        val analysis = rawAnalysis.copy(desaInfo = desaInfo, payloadInfo = payloadInfo, imgKind = imgKind)
+        val refinedSigs = refineSignaturesWithFile(origFile, rawAnalysis.signatures)
+        val analysis = rawAnalysis.copy(
+            signatures = refinedSigs,
+            desaInfo = desaInfo,
+            payloadInfo = payloadInfo,
+            imgKind = imgKind
+        )
         val parts = readManifestParts(context, origFile.length())
         return WorkspaceSnapshot(
             analysis = analysis,
@@ -2549,7 +2568,8 @@ object FirmwareEngine {
 
             for ((name, sig) in SIGNATURES) {
                 var count = matchCounts[name] ?: 0
-                if (count >= 5) continue
+                val maxHits = if (name == "GZIP" || name == "ZIP Archive") 24 else 5
+                if (count >= maxHits) continue
 
                 var nextAllowedGlobalOffset = lastEndOffsets[name] ?: 0L
 
@@ -2563,14 +2583,16 @@ object FirmwareEngine {
                         }
                         val tailGlobalStart = totalBytes - tailLen.toLong()
                         var pos = 0
-                        while (pos < tailLen && pos <= combinedLen - sig.size && count < 5) {
+                        while (pos < tailLen && pos <= combinedLen - sig.size && count < maxHits) {
                             val matchIdx = indexOfInRange(boundaryBuf, combinedLen, sig, pos)
                             if (matchIdx == -1 || matchIdx >= tailLen) break
                             val globalPos = tailGlobalStart + matchIdx.toLong()
-                            if (globalPos >= nextAllowedGlobalOffset) {
+                            if (globalPos >= nextAllowedGlobalOffset &&
+                                isLikelyValidStreamSignature(name, boundaryBuf, combinedLen, matchIdx)
+                            ) {
                                 found.add(globalPos to name)
                                 count++
-                                nextAllowedGlobalOffset = globalPos + sig.size.toLong()
+                                nextAllowedGlobalOffset = globalPos + if (name == "ZIP Archive") 4096L else sig.size.toLong()
                             }
                             pos = matchIdx + sig.size
                         }
@@ -2582,13 +2604,15 @@ object FirmwareEngine {
                     val skip = nextAllowedGlobalOffset - totalBytes
                     pos = if (skip >= bytesRead) bytesRead else skip.toInt()
                 }
-                while (pos <= bytesRead - sig.size && count < 5) {
+                while (pos <= bytesRead - sig.size && count < maxHits) {
                     val matchIdx = indexOfInRange(buffer, bytesRead, sig, pos)
                     if (matchIdx == -1) break
                     val globalPos = totalBytes + matchIdx.toLong()
-                    found.add(globalPos to name)
-                    count++
-                    nextAllowedGlobalOffset = globalPos + sig.size.toLong()
+                    if (isLikelyValidStreamSignature(name, buffer, bytesRead, matchIdx)) {
+                        found.add(globalPos to name)
+                        count++
+                        nextAllowedGlobalOffset = globalPos + if (name == "ZIP Archive") 4096L else sig.size.toLong()
+                    }
                     pos = matchIdx + sig.size
                 }
 
@@ -2635,6 +2659,98 @@ object FirmwareEngine {
             headerHex = headerHex,
             signatures = found
         )
+    }
+
+    private fun isLikelyValidStreamSignature(
+        sigName: String,
+        buf: ByteArray,
+        validLen: Int,
+        pos: Int
+    ): Boolean {
+        return when (sigName) {
+            "GZIP" -> {
+                if (pos + 10 > validLen) return true // Допроверим по файлу в refineSignaturesWithFile
+                val flg = buf[pos + 3].toInt() and 0xFF
+                val xfl = buf[pos + 8].toInt() and 0xFF
+                val os = buf[pos + 9].toInt() and 0xFF
+                if ((flg and 0xE0) != 0 || xfl !in setOf(0, 2, 4) || (os > 13 && os != 255)) {
+                    return false
+                }
+                if (pos + 32 <= validLen) {
+                    val sampleLen = minOf(validLen - pos, 4096)
+                    val ok = runCatching {
+                        val outProbe = ByteArray(64)
+                        GZIPInputStream(buf.inputStream(pos, sampleLen), 256).use { gz ->
+                            val r = try {
+                                gz.read(outProbe, 0, outProbe.size)
+                            } catch (_: java.io.EOFException) {
+                                0
+                            }
+                            r > 0
+                        }
+                    }.getOrDefault(false)
+                    if (!ok) return false
+                }
+                true
+            }
+            "ZIP Archive" -> {
+                if (pos + 30 > validLen) return true
+                val ver = readUInt16LE(buf, pos + 4)
+                val method = readUInt16LE(buf, pos + 8)
+                val nameLen = readUInt16LE(buf, pos + 26)
+                if (ver !in 10..63 || method !in setOf(0, 8, 9, 12, 14) || nameLen !in 1..256) {
+                    return false
+                }
+                if (pos + 30 + nameLen <= validLen) {
+                    for (i in 0 until nameLen) {
+                        val c = buf[pos + 30 + i].toInt() and 0xFF
+                        if (c !in 0x20..0x7E) return false
+                    }
+                }
+                true
+            }
+            else -> true
+        }
+    }
+
+    internal fun refineSignaturesWithFile(
+        file: File,
+        signatures: List<Pair<Long, String>>
+    ): List<Pair<Long, String>> {
+        if (signatures.isEmpty() || !file.exists() || !file.isFile) return signatures
+        val fileLen = file.length()
+        val refined = ArrayList<Pair<Long, String>>(signatures.size)
+        val coveredZipRanges = ArrayList<LongRange>()
+        RandomAccessFile(file, "r").use { raf ->
+            for ((offset, name) in signatures.sortedBy { it.first }) {
+                if (offset < 0L || offset >= fileLen) continue
+                when (name) {
+                    "GZIP" -> {
+                        if (ZipSectionReader.isValidGzipStreamAt(raf, offset, minOf(fileLen - offset, 128L * 1024L))) {
+                            refined.add(offset to name)
+                        }
+                    }
+                    "ZIP Archive" -> {
+                        if (coveredZipRanges.any { offset in it }) continue
+                        val zipEnd = MaxPartitionScanner.findZipArchiveEndOffset(raf, offset, fileLen)
+                        if (zipEnd != null && zipEnd > offset) {
+                            coveredZipRanges.add(offset until zipEnd)
+                            refined.add(offset to name)
+                        } else {
+                            // Проверяем хотя бы валидный заголовок ZIP-записи
+                            val probe = ByteArray(minOf(64L, fileLen - offset).toInt())
+                            raf.seek(offset)
+                            raf.readFully(probe)
+                            if (probe.size >= 30 && isLikelyValidStreamSignature("ZIP Archive", probe, probe.size, 0)) {
+                                refined.add(offset to name)
+                            }
+                        }
+                    }
+                    else -> refined.add(offset to name)
+                }
+            }
+        }
+        return refined
     }
 
     private fun readUInt16LE(buf: ByteArray, offset: Int): Int =
@@ -2848,10 +2964,17 @@ object FirmwareEngine {
                 "Файл ${file.name} — нераспакованный OTA-контейнер CrAU (payload.bin). Сначала извлеките нужные .img-разделы."
             b0 == 0x50 && b1 == 0x4B && b2 == 0x03 && b3 == 0x04 ->
                 "Файл ${file.name} — ZIP/APK-архив, а не образ ФС EXT4 или Android Boot."
+            MaxPartitionScanner.isErofsImage(file) ->
+                "Файл ${file.name} — образ ФС EROFS (0xE0F5E1E2), а не EXT4 или Android Boot."
             b0 == 0x1F && b1 == 0x8B && b2 == 0x08 ->
                 "Файл ${file.name} — сжатый поток GZIP (не распакован). Прямое открытие как EXT4/Boot невозможно."
-            b0 == 0x04 && b1 == 0x22 && b2 == 0x4D && b3 == 0x18 ->
+            (b0 == 0x04 && b1 == 0x22 && b2 == 0x4D && b3 == 0x18) ||
+                (b0 == 0x02 && b1 == 0x21 && b2 == 0x4C && b3 == 0x18) ->
                 "Файл ${file.name} — сжатый блок LZ4 (не распакован). Прямое открытие как EXT4/Boot невозможно."
+            b0 == 0x28 && b1 == 0xB5 && b2 == 0x2F && b3 == 0xFD ->
+                "Файл ${file.name} — сжатый поток Zstandard (ZSTD, не распакован). Прямое открытие как EXT4/Boot невозможно."
+            read >= 6 && b0 == 0xFD && b1 == 0x37 && b2 == 0x7A && b3 == 0x58 && (head[4].toInt() and 0xFF) == 0x5A ->
+                "Файл ${file.name} — сжатый поток XZ/LZMA (не распакован). Прямое открытие как EXT4/Boot невозможно."
             (b0 == 'h'.code && b1 == 's'.code && b2 == 'q'.code && b3 == 's'.code) ||
                 (b0 == 's'.code && b1 == 'q'.code && b2 == 's'.code && b3 == 'h'.code) ->
                 "Файл ${file.name} — образ SquashFS (только чтение), не является EXT4 или Android Boot."
@@ -2921,12 +3044,18 @@ object FirmwareEngine {
         val b2 = buf[2].toInt() and 0xFF
         val b3 = buf[3].toInt() and 0xFF
         if (len >= 0x43A && (buf[0x438].toInt() and 0xFF) == 0x53 && (buf[0x439].toInt() and 0xFF) == 0xEF) return true
+        if (len >= 0x404 && (buf[0x400].toInt() and 0xFF) == 0xE2 && (buf[0x401].toInt() and 0xFF) == 0xE1 &&
+            (buf[0x402].toInt() and 0xFF) == 0xF5 && (buf[0x403].toInt() and 0xFF) == 0xE0
+        ) return true
         if (PayloadEngine.isCrAuMagic(buf, len)) return true
         if (len >= 8 && String(buf, 0, 8, Charsets.US_ASCII).let { it == "ANDROID!" || it == "VNDRBOOT" }) return true
         return (b0 == 'D'.code && b1 == 'E'.code && b2 == 'S'.code && b3 == 'A'.code) ||
             (b0 == 0x50 && b1 == 0x4B && b2 == 0x03 && b3 == 0x04) ||
             (b0 == 0x1F && b1 == 0x8B && b2 == 0x08) ||
             (b0 == 0x04 && b1 == 0x22 && b2 == 0x4D && b3 == 0x18) ||
+            (b0 == 0x02 && b1 == 0x21 && b2 == 0x4C && b3 == 0x18) ||
+            (b0 == 0x28 && b1 == 0xB5 && b2 == 0x2F && b3 == 0xFD) ||
+            (len >= 6 && b0 == 0xFD && b1 == 0x37 && b2 == 0x7A && b3 == 0x58 && (buf[4].toInt() and 0xFF) == 0x5A) ||
             (b0 == 0x3A && b1 == 0xFF && b2 == 0x26 && b3 == 0xED) ||
             (b0 == 'h'.code && b1 == 's'.code && b2 == 'q'.code && b3 == 's'.code) ||
             (b0 == 's'.code && b1 == 'q'.code && b2 == 's'.code && b3 == 'h'.code) ||

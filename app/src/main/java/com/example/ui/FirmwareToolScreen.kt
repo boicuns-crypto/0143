@@ -803,6 +803,7 @@ fun FirmwareToolScreen(
                                 onChainButtonClick = viewModel::clickMaxChainWidgetButton,
                                 onChainAdjustClimate = viewModel::adjustMaxChainMockClimate,
                                 onChainToggleIgnition = viewModel::toggleMaxChainMockIgnition,
+                                onDismissChainRunnerError = viewModel::dismissMaxChainRunnerError,
                                 onDismissChainRunner = viewModel::dismissMaxChainRunner,
                                 onCopyText = copyToClipboard
                             )

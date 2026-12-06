@@ -51,16 +51,19 @@ import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -86,6 +89,10 @@ import java.util.Locale
 @Composable
 fun ApkChainRunnerDialog(
     session: ApkExecutionChainSession,
+    isLoadingTransition: Boolean = false,
+    loadingTargetPackage: String? = null,
+    transitionError: String? = null,
+    onDismissTransitionError: () -> Unit = {},
     onStepToNode: (targetIndex: Int, triggerReason: String) -> Unit,
     onStepBack: () -> Unit,
     onHandoffToPackage: (packageName: String, intentAction: String) -> Unit,
@@ -558,6 +565,90 @@ fun ApkChainRunnerDialog(
                                     .testTag("chain_runner_finish_btn")
                             ) {
                                 Text("Завершить сеанс", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (isLoadingTransition) {
+                Surface(
+                    color = MaterialTheme.colorScheme.scrim.copy(alpha = 0.45f),
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Card(
+                            modifier = Modifier
+                                .padding(24.dp)
+                                .widthIn(max = 360.dp)
+                                .testTag("chain_runner_loading_card"),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(20.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                CircularProgressIndicator(modifier = Modifier.size(32.dp))
+                                Text(
+                                    text = "Переход в ${loadingTargetPackage ?: "приложение"}…",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (transitionError != null) {
+                Surface(
+                    color = MaterialTheme.colorScheme.scrim.copy(alpha = 0.45f),
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Card(
+                            modifier = Modifier
+                                .padding(24.dp)
+                                .widthIn(max = 400.dp)
+                                .testTag("chain_runner_transition_error_card"),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(18.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text(
+                                    text = "Не удалось выполнить переход",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                                Text(
+                                    text = transitionError,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.End
+                                ) {
+                                    TextButton(
+                                        onClick = onDismissTransitionError,
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("chain_runner_error_dismiss_btn")
+                                    ) {
+                                        Text("Понятно")
+                                    }
+                                }
                             }
                         }
                     }

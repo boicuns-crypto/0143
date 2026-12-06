@@ -133,17 +133,34 @@ object Ext4Engine {
         "/system/priv-app",
         "/system/media",
         "/system/build.prop",
-        "/vendor/app"
+        "/system_ext",
+        "/system/system_ext",
+        "/vendor/app",
+        "/vendor/priv-app",
+        "/product/app",
+        "/oem",
+        "/odm",
+        "/preload"
     )
 
     val DEBLOAT_SCAN_ROOTS = listOf(
         "/app",
         "/priv-app",
         "/preinstall",
+        "/preload",
+        "/my_preload",
+        "/cust",
+        "/data/app",
         "/system/app",
         "/system/priv-app",
+        "/system_ext",
+        "/system/system_ext",
         "/vendor/app",
-        "/vendor/priv-app"
+        "/vendor/priv-app",
+        "/product/app",
+        "/product/priv-app",
+        "/oem",
+        "/odm"
     )
 
     fun isExt4Image(file: File, baseOffset: Long = 0L): Boolean {
@@ -274,7 +291,12 @@ object Ext4Engine {
     fun findAllApks(
         imgFile: File,
         superblock: Ext4Superblock,
-        roots: List<String> = listOf("/app", "/priv-app", "/system", "/vendor", "/product", "/preinstall"),
+        roots: List<String> = listOf(
+            "/app", "/priv-app", "/preinstall", "/preload", "/my_preload", "/cust", "/data/app",
+            "/system/app", "/system/priv-app", "/system_ext", "/system/system_ext",
+            "/vendor/app", "/vendor/priv-app", "/product/app", "/product/priv-app",
+            "/oem", "/odm", "/system", "/vendor", "/product"
+        ),
         includeBak: Boolean = false,
         onProgress: ((String, Int) -> Unit)? = null
     ): List<Ext4Entry> {
@@ -288,7 +310,12 @@ object Ext4Engine {
             } else {
                 listOf("/" to EXT4_ROOT_INODE)
             }
-            collectApksBfs(raf, superblock, startQueue, includeBak, onProgress)
+            val found = collectApksBfs(raf, superblock, startQueue, includeBak, onProgress)
+            if (found.isEmpty() && resolvedRoots.isNotEmpty() && resolvedRoots.none { it.first == "/" }) {
+                collectApksBfs(raf, superblock, listOf("/" to EXT4_ROOT_INODE), includeBak, onProgress)
+            } else {
+                found
+            }
         }
     }
 
@@ -308,7 +335,12 @@ object Ext4Engine {
             } else {
                 listOf("/" to EXT4_ROOT_INODE)
             }
-            collectApksBfs(raf, superblock, effectiveRoots, includeBak, onDirScanned)
+            val found = collectApksBfs(raf, superblock, effectiveRoots, includeBak, onDirScanned)
+            if (found.isEmpty() && resolvedRoots.isNotEmpty() && resolvedRoots.none { it.first == "/" }) {
+                collectApksBfs(raf, superblock, listOf("/" to EXT4_ROOT_INODE), includeBak, onDirScanned)
+            } else {
+                found
+            }
         }
     }
 
@@ -341,7 +373,22 @@ object Ext4Engine {
                 ?: continue
 
             for (child in children) {
-                if (child.isSymlink) continue
+                if (child.isSymlink) {
+                    val resolved = resolveSymlinkTargetEntry(raf, sb, child, dirPath) ?: continue
+                    if (resolved.isDir) {
+                        if (child.name == "lost+found" || child.name == "proc" || child.name == "sys" || child.name == "dev") {
+                            continue
+                        }
+                        if (visitedInodes.add(resolved.inodeNumber)) {
+                            queue.add(resolved.fullPath to resolved.inodeNumber)
+                        }
+                    } else if (resolved.isApk || (includeBak && resolved.isBak)) {
+                        if (seenPaths.add(resolved.fullPath)) {
+                            foundApks.add(resolved)
+                        }
+                    }
+                    continue
+                }
                 if (child.isDir) {
                     if (child.name == "lost+found" || child.name == "proc" || child.name == "sys" || child.name == "dev") {
                         continue
@@ -393,11 +440,24 @@ object Ext4Engine {
                 val dirInode = runCatching { readInode(raf, superblock, dirInodeNum) }.getOrNull() ?: continue
                 if (!dirInode.isDir) continue
 
-                val children = runCatching { readDirectoryEntries(raf, superblock, dirInode, dirPath) }.getOrNull()
+                val children = runCatching { readDirectoryEntries(raf, sb = superblock, dirInode = dirInode, dirPath = dirPath) }.getOrNull()
                     ?: continue
 
                 for (child in children) {
-                    if (child.isSymlink) continue
+                    if (child.isSymlink) {
+                        val resolved = resolveSymlinkTargetEntry(raf, superblock, child, dirPath) ?: continue
+                        if (resolved.isDir) {
+                            if (child.name == "lost+found" || child.name == "proc" || child.name == "sys" || child.name == "dev") {
+                                continue
+                            }
+                            if (visitedInodes.add(resolved.inodeNumber)) {
+                                queue.add(resolved.fullPath to resolved.inodeNumber)
+                            }
+                        } else if (seenPaths.add(resolved.fullPath)) {
+                            files.add(resolved)
+                        }
+                        continue
+                    }
                     if (child.isDir) {
                         if (child.name == "lost+found" || child.name == "proc" || child.name == "sys" || child.name == "dev") {
                             continue
@@ -697,22 +757,84 @@ object Ext4Engine {
         return Triple(w, h, bmp?.asImageBitmap())
     }
 
+    private fun readSymlinkTarget(
+        raf: RandomAccessFile,
+        sb: Ext4Superblock,
+        inode: Ext4Inode
+    ): String? {
+        if (!inode.isSymlink || inode.size <= 0L || inode.size > 4096L) return null
+        val baos = ByteArrayOutputStream(inode.size.toInt().coerceIn(1, 4096))
+        val written = runCatching {
+            streamInodeData(raf, sb, inode, baos, maxBytes = inode.size)
+        }.getOrDefault(0L)
+        if (written <= 0L) return null
+        return String(baos.toByteArray(), StandardCharsets.UTF_8)
+            .trimEnd('\u0000')
+            .trim()
+            .takeIf { it.isNotBlank() }
+    }
+
+    private fun resolveSymlinkTargetEntry(
+        raf: RandomAccessFile,
+        sb: Ext4Superblock,
+        symlinkChild: Ext4Entry,
+        parentDirPath: String
+    ): Ext4Entry? {
+        val linkInode = runCatching { readInode(raf, sb, symlinkChild.inodeNumber) }.getOrNull() ?: return null
+        val rawTarget = readSymlinkTarget(raf, sb, linkInode) ?: return null
+        val targetPath = if (rawTarget.startsWith("/")) {
+            normalizePath(rawTarget)
+        } else {
+            val base = parentDirPath.trimEnd('/').ifEmpty { "" }
+            normalizePath("$base/$rawTarget")
+        }
+        val targetInodeNum = resolvePathInode(raf, sb, targetPath, depth = 1) ?: return null
+        val targetInode = runCatching { readInode(raf, sb, targetInodeNum) }.getOrNull() ?: return null
+        return Ext4Entry(
+            inodeNumber = targetInodeNum,
+            name = symlinkChild.name,
+            fullPath = symlinkChild.fullPath,
+            parentDirPath = symlinkChild.parentDirPath,
+            size = targetInode.size,
+            mode = targetInode.mode,
+            isDir = targetInode.isDir,
+            isSymlink = false
+        )
+    }
+
     private fun resolvePathInode(
         raf: RandomAccessFile,
         sb: Ext4Superblock,
-        normPath: String
+        normPath: String,
+        depth: Int = 0
     ): Long? {
+        if (depth > 8) return null
         if (normPath == "/") return EXT4_ROOT_INODE
         val segments = normPath.trim('/').split('/').filter { it.isNotEmpty() }
         var curInodeNum = EXT4_ROOT_INODE
         var curPath = ""
-        for (segment in segments) {
+        for ((segIdx, segment) in segments.withIndex()) {
             val curInode = runCatching { readInode(raf, sb, curInodeNum) }.getOrNull() ?: return null
             if (!curInode.isDir) return null
             val entries = runCatching {
                 readDirectoryEntries(raf, sb, curInode, curPath.ifEmpty { "/" })
             }.getOrNull() ?: return null
             val match = entries.firstOrNull { it.name == segment } ?: return null
+            if (match.isSymlink) {
+                val symInode = runCatching { readInode(raf, sb, match.inodeNumber) }.getOrNull() ?: return null
+                val rawTarget = readSymlinkTarget(raf, sb, symInode) ?: return null
+                val resolvedTarget = if (rawTarget.startsWith("/")) {
+                    normalizePath(rawTarget)
+                } else {
+                    val base = curPath.ifEmpty { "" }
+                    normalizePath("$base/$rawTarget")
+                }
+                val rest = segments.drop(segIdx + 1)
+                val fullRewritten = if (rest.isEmpty()) resolvedTarget else {
+                    normalizePath("${resolvedTarget.trimEnd('/')}/${rest.joinToString("/")}")
+                }
+                return resolvePathInode(raf, sb, fullRewritten, depth + 1)
+            }
             curInodeNum = match.inodeNumber
             curPath = "$curPath/$segment"
         }

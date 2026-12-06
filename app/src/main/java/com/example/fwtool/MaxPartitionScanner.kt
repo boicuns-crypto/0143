@@ -10,6 +10,7 @@ import java.io.RandomAccessFile
 import java.nio.charset.StandardCharsets
 import java.util.Locale
 import java.util.zip.GZIPInputStream
+import java.util.zip.Inflater
 import java.util.zip.ZipException
 import java.util.zip.ZipInputStream
 
@@ -415,7 +416,7 @@ object MaxPartitionScanner {
         destFile: File,
         maxBytes: Long = 192L * 1024L * 1024L
     ): Boolean {
-        if (entry.isDir || entry.isCompressed) return false
+        if (entry.isDir) return false
         return runCatching {
             RandomAccessFile(imgFile, "r").use { raf ->
                 val data = readErofsInodeDataInternal(raf, imgFile.length(), sb, entry.nid, maxBytes)
@@ -433,7 +434,7 @@ object MaxPartitionScanner {
         entry: ErofsEntry,
         maxBytes: Long = 512L * 1024L
     ): String {
-        if (entry.isDir || entry.isCompressed) return ""
+        if (entry.isDir) return ""
         return runCatching {
             RandomAccessFile(imgFile, "r").use { raf ->
                 val data = readErofsInodeDataInternal(raf, imgFile.length(), sb, entry.nid, maxBytes)
@@ -499,7 +500,7 @@ object MaxPartitionScanner {
         maxBytes: Long
     ): ByteArray? {
         val meta = readErofsInodeMeta(raf, fileLen, sb, nid) ?: return null
-        if (meta.isCompressed || meta.size < 0L || meta.size > maxBytes) return null
+        if (meta.size < 0L || meta.size > maxBytes) return null
         val totalSize = meta.size.toInt()
         if (totalSize == 0) return ByteArray(0)
 
@@ -550,9 +551,198 @@ object MaxPartitionScanner {
                     }
                 }
             }
+            1 -> { // EROFS_INODE_FLAT_COMPRESSION_LEGACY (8-byte z_erofs_map_header + 8-byte lcluster indexes)
+                return readErofsCompressedLegacy(raf, fileLen, sb, inoOff, meta, totalSize)
+            }
             else -> return null
         }
         return out.toByteArray()
+    }
+
+    private fun readErofsCompressedLegacy(
+        raf: RandomAccessFile,
+        fileLen: Long,
+        sb: ErofsSuperblock,
+        inoOff: Long,
+        meta: ErofsInodeMeta,
+        totalSize: Int
+    ): ByteArray? {
+        val mapOff = inoOff + meta.inodeSize.toLong() + meta.xattrBytes.toLong()
+        if (mapOff < sb.baseOffset || mapOff + 8L > fileLen) return null
+        val hdr = ByteArray(8)
+        raf.seek(mapOff)
+        raf.readFully(hdr)
+        val advise = readU16LE(hdr, 2)
+        if ((advise and 0x01) != 0) return null // compacted 2B не относится к layout=1
+        val algo = hdr[4].toInt() and 0x0F // 0=LZ4, 2=DEFLATE
+        val clusterBits = 12 + (hdr[5].toInt() and 0x07)
+        if (clusterBits !in 12..16) return null
+        val lclusterSz = 1 shl clusterBits
+        val numClusters = ((totalSize.toLong() + lclusterSz.toLong() - 1L) / lclusterSz.toLong()).toInt()
+        if (numClusters <= 0 || numClusters > 262_144) return null
+
+        val idxTableOff = mapOff + 8L
+        val idxTableBytes = numClusters * 8
+        if (idxTableOff + idxTableBytes.toLong() > fileLen) return null
+        val idxBuf = ByteArray(idxTableBytes)
+        raf.seek(idxTableOff)
+        raf.readFully(idxBuf)
+
+        val outBuf = ByteArray(totalSize)
+        val blkSz = sb.blockSize
+        val hasZeroPad = (sb.featureIncompat and 0x01L) != 0L
+        val pclusterBuf = ByteArray(lclusterSz)
+
+        var cIdx = 0
+        while (cIdx < numClusters) {
+            val cOff = cIdx * 8
+            val cAdv = readU16LE(idxBuf, cOff)
+            val cType = cAdv and 0x03
+            val clusterOfs = readU16LE(idxBuf, cOff + 2)
+            val blkAddr = readU32LE(idxBuf, cOff + 4)
+
+            val outStart = cIdx * lclusterSz
+            val remFile = totalSize - outStart
+            if (remFile <= 0) break
+
+            if (cType == 0) { // PLAIN
+                val physOff = sb.baseOffset + blkAddr * blkSz.toLong()
+                if (physOff < sb.baseOffset || physOff >= fileLen) return null
+                val copyLen = minOf(lclusterSz - clusterOfs, remFile)
+                if (copyLen > 0) {
+                    val srcPos = physOff + clusterOfs.toLong()
+                    if (srcPos + copyLen.toLong() > fileLen) return null
+                    raf.seek(srcPos)
+                    raf.readFully(outBuf, outStart, copyLen)
+                }
+                cIdx++
+            } else if (cType == 1) { // HEAD
+                var span = 1
+                while (cIdx + span < numClusters) {
+                    val nType = readU16LE(idxBuf, (cIdx + span) * 8) and 0x03
+                    if (nType == 2) span++ else break
+                }
+                val expectedSpanBytes = minOf(span * lclusterSz - clusterOfs, remFile)
+                val physOff = sb.baseOffset + blkAddr * blkSz.toLong()
+                if (physOff < sb.baseOffset || physOff + lclusterSz.toLong() > fileLen) return null
+                raf.seek(physOff)
+                raf.readFully(pclusterBuf)
+
+                val decomp = when (algo) {
+                    0 -> decompressErofsLz4Pcluster(pclusterBuf, expectedSpanBytes + clusterOfs, hasZeroPad)
+                    2 -> decompressErofsDeflatePcluster(pclusterBuf, expectedSpanBytes + clusterOfs, hasZeroPad)
+                    else -> null
+                } ?: return null
+
+                val srcStart = clusterOfs.coerceIn(0, decomp.size)
+                val avail = (decomp.size - srcStart).coerceAtLeast(0)
+                val copyLen = minOf(expectedSpanBytes, avail)
+                if (copyLen <= 0) return null
+                System.arraycopy(decomp, srcStart, outBuf, outStart, copyLen)
+                cIdx += span
+            } else {
+                // Одиночный NONHEAD без HEAD — некорректный индекс
+                return null
+            }
+        }
+        return outBuf
+    }
+
+    private fun decompressErofsLz4Pcluster(
+        pcluster: ByteArray,
+        targetOutLen: Int,
+        hasZeroPad: Boolean
+    ): ByteArray? {
+        if (targetOutLen <= 0) return ByteArray(0)
+        val startCandidates = if (hasZeroPad) {
+            var leadZero = 0
+            while (leadZero < pcluster.size && pcluster[leadZero].toInt() == 0) leadZero++
+            intArrayOf(leadZero, 0)
+        } else {
+            intArrayOf(0)
+        }
+        for (startOff in startCandidates.distinct()) {
+            if (startOff >= pcluster.size) continue
+            val dec = decompressLz4RawBlock(pcluster, startOff, pcluster.size - startOff, targetOutLen)
+            if (dec != null && dec.size >= minOf(targetOutLen, 1)) return dec
+        }
+        return null
+    }
+
+    private fun decompressErofsDeflatePcluster(
+        pcluster: ByteArray,
+        targetOutLen: Int,
+        hasZeroPad: Boolean
+    ): ByteArray? {
+        val startOff = if (hasZeroPad) {
+            var leadZero = 0
+            while (leadZero < pcluster.size && pcluster[leadZero].toInt() == 0) leadZero++
+            leadZero
+        } else 0
+        if (startOff >= pcluster.size) return null
+        return runCatching {
+            val inflater = Inflater(true)
+            try {
+                inflater.setInput(pcluster, startOff, pcluster.size - startOff)
+                val out = ByteArray(targetOutLen)
+                val n = inflater.inflate(out)
+                if (n > 0) out.copyOf(n) else null
+            } finally {
+                inflater.end()
+            }
+        }.getOrNull()
+    }
+
+    internal fun decompressLz4RawBlock(
+        src: ByteArray,
+        srcOff: Int,
+        srcLen: Int,
+        maxOutLen: Int
+    ): ByteArray? {
+        if (srcOff < 0 || srcLen <= 0 || srcOff + srcLen > src.size || maxOutLen <= 0) return null
+        val out = ByteArray(maxOutLen)
+        var ip = srcOff
+        val ipEnd = srcOff + srcLen
+        var op = 0
+        while (ip < ipEnd) {
+            val token = src[ip++].toInt() and 0xFF
+            var litLen = token ushr 4
+            if (litLen == 15) {
+                while (ip < ipEnd) {
+                    val b = src[ip++].toInt() and 0xFF
+                    litLen += b
+                    if (b != 255) break
+                }
+            }
+            if (litLen < 0 || ip + litLen > ipEnd || op + litLen > maxOutLen) return null
+            if (litLen > 0) {
+                System.arraycopy(src, ip, out, op, litLen)
+                ip += litLen
+                op += litLen
+            }
+            if (ip >= ipEnd || op >= maxOutLen) break
+
+            if (ip + 2 > ipEnd) return null
+            val matchOffset = (src[ip].toInt() and 0xFF) or ((src[ip + 1].toInt() and 0xFF) shl 8)
+            ip += 2
+            if (matchOffset <= 0 || matchOffset > op) return null
+
+            var matchLen = token and 0x0F
+            if (matchLen == 15) {
+                while (ip < ipEnd) {
+                    val b = src[ip++].toInt() and 0xFF
+                    matchLen += b
+                    if (b != 255) break
+                }
+            }
+            matchLen += 4
+            if (op + matchLen > maxOutLen) return null
+            var matchPos = op - matchOffset
+            for (k in 0 until matchLen) {
+                out[op++] = out[matchPos++]
+            }
+        }
+        return if (op > 0) out.copyOf(op) else null
     }
 
     // ==================== 4. Device Tree (DTB / DTBO) ASCII Node Extractor ====================
@@ -643,7 +833,8 @@ object MaxPartitionScanner {
         val kind: CarvedKind,
         val offsetBytes: Long,
         val estimatedSizeBytes: Long,
-        val label: String
+        val label: String,
+        val hasExactBounds: Boolean = false
     )
 
     data class GptPartitionEntry(
@@ -874,7 +1065,7 @@ object MaxPartitionScanner {
     private const val CARVE_PRE_RESERVE = 1152
     private const val CARVE_LOOKAHEAD = 512
     private const val CARVE_OVERLAP = CARVE_PRE_RESERVE + CARVE_LOOKAHEAD
-    private const val MAX_CARVED_REGIONS = 64
+    private const val MAX_CARVED_REGIONS = 512
 
     private val CARVE_START_LUT = BooleanArray(256).apply {
         this[0x53] = true // EXT4 53 EF (+0x438)
@@ -900,6 +1091,99 @@ object MaxPartitionScanner {
     }
 
     /**
+     * Находит точный конец ZIP/APK-архива через EOCD (PK\x05\x06) и проверку Central Directory (PK\x01\x02).
+     * Возвращает пару (trueZipStart, zipEndExclusive), чтобы при попадании в середину APK восстановить его начало.
+     */
+    fun findZipArchiveBounds(
+        raf: RandomAccessFile,
+        localHeaderPos: Long,
+        fileLen: Long,
+        maxSearchBytes: Long = 128L * 1024L * 1024L
+    ): Pair<Long, Long>? {
+        if (localHeaderPos < 0L || localHeaderPos + 30L > fileLen) return null
+        val savedPos = runCatching { raf.filePointer }.getOrNull()
+        try {
+            val scanLimitEnd = minOf(fileLen, localHeaderPos + maxSearchBytes)
+            val chunkSz = 256 * 1024
+            val overlap = 32
+            val buf = ByteArray(chunkSz + overlap)
+            var carry = 0
+            var cursor = localHeaderPos
+            val hdrCheck = ByteArray(4)
+
+            while (cursor < scanLimitEnd) {
+                val toRead = minOf(chunkSz.toLong(), scanLimitEnd - cursor).toInt()
+                raf.seek(cursor)
+                val r = readExactRaf(raf, buf, carry, toRead)
+                if (r <= 0) break
+                val valid = carry + r
+                val bufAbsStart = cursor - carry.toLong()
+                val limit = valid - 22
+
+                var i = 0
+                while (i <= limit) {
+                    if (buf[i] == 0x50.toByte() && buf[i + 1] == 0x4B.toByte() &&
+                        buf[i + 2] == 0x05.toByte() && buf[i + 3] == 0x06.toByte()
+                    ) {
+                        val totalEntries = readU16LE(buf, i + 10)
+                        val cdSize = readU32LE(buf, i + 12)
+                        val cdOffset = readU32LE(buf, i + 16)
+                        val commentLen = readU16LE(buf, i + 20)
+                        val eocdAbs = bufAbsStart + i.toLong()
+                        val zipEndAbs = eocdAbs + 22L + commentLen.toLong()
+                        val cdStartAbs = eocdAbs - cdSize
+                        val trueStartAbs = cdStartAbs - cdOffset
+
+                        if (totalEntries in 1..65534 &&
+                            cdSize in 46L..(32L * 1024L * 1024L) &&
+                            cdOffset >= 30L &&
+                            cdStartAbs > trueStartAbs &&
+                            trueStartAbs >= 0L &&
+                            trueStartAbs <= localHeaderPos &&
+                            zipEndAbs <= fileLen
+                        ) {
+                            // Проверяем PK\x01\x02 в начале Central Directory и PK\x03\x04 в trueStartAbs
+                            raf.seek(cdStartAbs)
+                            if (readExactRaf(raf, hdrCheck, 0, 4) == 4 &&
+                                hdrCheck[0] == 0x50.toByte() && hdrCheck[1] == 0x4B.toByte() &&
+                                hdrCheck[2] == 0x01.toByte() && hdrCheck[3] == 0x02.toByte()
+                            ) {
+                                raf.seek(trueStartAbs)
+                                if (readExactRaf(raf, hdrCheck, 0, 4) == 4 &&
+                                    hdrCheck[0] == 0x50.toByte() && hdrCheck[1] == 0x4B.toByte() &&
+                                    hdrCheck[2] == 0x03.toByte() && hdrCheck[3] == 0x04.toByte()
+                                ) {
+                                    return trueStartAbs to zipEndAbs
+                                }
+                            }
+                        }
+                    }
+                    i++
+                }
+                cursor += r.toLong()
+                if (cursor < scanLimitEnd) {
+                    val keep = minOf(overlap, valid)
+                    System.arraycopy(buf, valid - keep, buf, 0, keep)
+                    carry = keep
+                }
+            }
+            return null
+        } finally {
+            if (savedPos != null) runCatching { raf.seek(savedPos) }
+        }
+    }
+
+    fun findZipArchiveEndOffset(
+        raf: RandomAccessFile,
+        zipStartOffset: Long,
+        fileLen: Long,
+        maxSearchBytes: Long = 128L * 1024L * 1024L
+    ): Long? {
+        val bounds = findZipArchiveBounds(raf, zipStartOffset, fileLen, maxSearchBytes) ?: return null
+        return if (bounds.first == zipStartOffset) bounds.second else null
+    }
+
+    /**
      * Глубокий потоковый поиск вложенных ФС и контейнеров (EXT4, EROFS, Sparse, Super, Boot,
      * DTB, SquashFS, GZIP, ZIP/APK, TAR, CPIO, DESA, CrAU, ELF, QNX) внутри большого .bin/.img.
      */
@@ -914,6 +1198,7 @@ object MaxPartitionScanner {
         val regions = mutableListOf<CarvedContainerRegion>()
         val seenOffsets = HashSet<Long>()
         val coveredFsRanges = mutableListOf<LongRange>()
+        val coveredExactArchiveRanges = mutableListOf<LongRange>()
         val buf = ByteArray(CARVE_CHUNK_SIZE + CARVE_OVERLAP)
         var carryLen = 0
         var streamPos = 0L
@@ -933,9 +1218,10 @@ object MaxPartitionScanner {
                 val validLen = carryLen + readTotal
                 val isLast = (streamPos + readTotal.toLong()) >= fileLen
                 val bufAbsStart = streamPos - carryLen.toLong()
-                val scanStart = if (streamPos == 0L) 0 else CARVE_PRE_RESERVE
+                val scanStart = if (streamPos == 0L || carryLen == 0) 0 else CARVE_PRE_RESERVE
                 val scanEnd = if (isLast) validLen else (validLen - CARVE_LOOKAHEAD).coerceAtLeast(scanStart)
 
+                var jumpedOut = false
                 var pos = scanStart
                 while (pos < scanEnd && regions.size < MAX_CARVED_REGIONS) {
                     val b = buf[pos].toInt() and 0xFF
@@ -945,6 +1231,10 @@ object MaxPartitionScanner {
                     }
 
                     val candidateAbsHere = bufAbsStart + pos.toLong()
+                    if (coveredExactArchiveRanges.any { candidateAbsHere in it }) {
+                        pos++
+                        continue
+                    }
                     // Не ищем вторичные артефакты (APK/ELF/GZIP) внутри уже найденных разделов EXT4/EROFS
                     val insideFs = coveredFsRanges.any { candidateAbsHere in it }
 
@@ -966,6 +1256,24 @@ object MaxPartitionScanner {
                                 coveredFsRanges.add(carved.offsetBytes until endExcl)
                             }
                         }
+                        if (carved.kind == CarvedKind.ZIP_APK && carved.hasExactBounds) {
+                            val endExcl = (carved.offsetBytes + carved.estimatedSizeBytes).coerceAtMost(fileLen)
+                            if (endExcl > carved.offsetBytes) {
+                                coveredExactArchiveRanges.add(carved.offsetBytes until endExcl)
+                                val chunkAbsEnd = bufAbsStart + scanEnd.toLong()
+                                if (endExcl < chunkAbsEnd) {
+                                    pos = (endExcl - bufAbsStart).toInt().coerceAtLeast(pos + 1)
+                                    continue
+                                } else if (endExcl > streamPos + readTotal.toLong() && endExcl < fileLen) {
+                                    // Быстрый скачок потока сразу за границу найденного APK/ZIP
+                                    raf.seek(endExcl)
+                                    streamPos = endExcl
+                                    carryLen = 0
+                                    jumpedOut = true
+                                    break
+                                }
+                            }
+                        }
                         if (carved.kind == CarvedKind.GZIP || carved.kind == CarvedKind.ZIP_APK ||
                             carved.kind == CarvedKind.ELF || carved.kind == CarvedKind.ANDROID_BOOT
                         ) {
@@ -974,6 +1282,19 @@ object MaxPartitionScanner {
                         }
                     }
                     pos++
+                }
+
+                if (jumpedOut) {
+                    if (streamPos - lastReportedBytes >= 16L * 1024L * 1024L) {
+                        lastReportedBytes = streamPos
+                        val mbDone = streamPos / (1024L * 1024L)
+                        val mbTot = (fileLen / (1024L * 1024L)).coerceAtLeast(1L)
+                        onProgress(
+                            (streamPos.toFloat() / fileLen.toFloat()).coerceIn(0f, 1f),
+                            "Сканирование контейнера ${file.name} ($mbDone / $mbTot МБ)…"
+                        )
+                    }
+                    continue
                 }
 
                 streamPos += readTotal.toLong()
@@ -1177,7 +1498,7 @@ object MaxPartitionScanner {
             }
         }
 
-        // 10. PKZIP / Embedded APK (PK\x03\x04)
+        // 10. PKZIP / Embedded APK (PK\x03\x04) — с восстановлением точного диапазона [start..EOCD]
         if (b == 'P'.code && pos + 34 <= validLen &&
             buf[pos + 1] == 'K'.code.toByte() &&
             (buf[pos + 2].toInt() and 0xFF) == 0x03 &&
@@ -1191,11 +1512,24 @@ object MaxPartitionScanner {
             ) {
                 val entryName = readPrintableTagOrNull(buf, pos + 30, nameLen)
                 if (entryName != null && (entryName.contains('.') || entryName.contains('/'))) {
+                    val exactBounds = findZipArchiveBounds(raf, absPos, fileLen)
+                    if (exactBounds != null) {
+                        val (trueStart, zipEnd) = exactBounds
+                        val exactLen = (zipEnd - trueStart).coerceAtLeast(22L)
+                        return CarvedContainerRegion(
+                            kind = CarvedKind.ZIP_APK,
+                            offsetBytes = trueStart,
+                            estimatedSizeBytes = exactLen,
+                            label = "zip_0x${trueStart.toString(16)}",
+                            hasExactBounds = true
+                        )
+                    }
                     return CarvedContainerRegion(
-                        CarvedKind.ZIP_APK,
-                        absPos,
-                        minOf(fileLen - absPos, 256L * 1024L * 1024L),
-                        "zip_0x${absPos.toString(16)}"
+                        kind = CarvedKind.ZIP_APK,
+                        offsetBytes = absPos,
+                        estimatedSizeBytes = minOf(fileLen - absPos, 128L * 1024L * 1024L),
+                        label = "zip_0x${absPos.toString(16)}",
+                        hasExactBounds = false
                     )
                 }
             }
@@ -1358,11 +1692,11 @@ object MaxPartitionScanner {
     }
 
     private fun probeValidGzipDeflateStream(buf: ByteArray, pos: Int, validLen: Int): Boolean {
-        val sampleLen = minOf(validLen - pos, 512)
+        val sampleLen = minOf(validLen - pos, 8192)
         if (sampleLen < 16) return false
         return runCatching {
             val outProbe = ByteArray(64)
-            GZIPInputStream(buf.inputStream(pos, sampleLen), 256).use { gz ->
+            GZIPInputStream(buf.inputStream(pos, sampleLen), 512).use { gz ->
                 val n = try {
                     gz.read(outProbe, 0, outProbe.size)
                 } catch (_: EOFException) {
@@ -1371,6 +1705,16 @@ object MaxPartitionScanner {
                 n > 0
             }
         }.getOrDefault(false)
+    }
+
+    private fun readExactRaf(raf: RandomAccessFile, buf: ByteArray, dstOff: Int, target: Int): Int {
+        var tot = 0
+        while (tot < target) {
+            val r = raf.read(buf, dstOff + tot, target - tot)
+            if (r <= 0) break
+            tot += r
+        }
+        return tot
     }
 
     private fun hasTarUstarMagic(buf: ByteArray, base: Int): Boolean {
