@@ -937,10 +937,20 @@ private fun ChainWidgetRow(
 
         ApkChainWidgetKind.NAV_ITEM -> {
             val targetIdx = widget.targetNodeIndex
+            val externalTargetPkg = widget.targetPackage?.takeIf {
+                it.isNotBlank() && !it.equals(session.appFinding.packageName, ignoreCase = true)
+            }
             Surface(
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
                 shape = RoundedCornerShape(10.dp),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                border = BorderStroke(
+                    1.dp,
+                    if (externalTargetPkg != null && targetIdx == null) {
+                        MaterialTheme.colorScheme.tertiary.copy(alpha = 0.55f)
+                    } else {
+                        MaterialTheme.colorScheme.outlineVariant
+                    }
+                ),
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 52.dp)
@@ -987,10 +997,28 @@ private fun ChainWidgetRow(
                                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                             )
                         }
+                    } else if (externalTargetPkg != null) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.tertiaryContainer,
+                            shape = RoundedCornerShape(6.dp)
+                        ) {
+                            Text(
+                                text = "→ ${externalTargetPkg.substringAfterLast('.')}",
+                                fontFamily = JetBrainsMonoFontFamily,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
                     }
                     Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                        contentDescription = "Перейти"
+                        imageVector = if (externalTargetPkg != null && targetIdx == null) {
+                            Icons.Rounded.OpenInNew
+                        } else {
+                            Icons.AutoMirrored.Rounded.KeyboardArrowRight
+                        },
+                        contentDescription = if (externalTargetPkg != null && targetIdx == null) "Открыть APK" else "Перейти"
                     )
                 }
             }
@@ -1079,6 +1107,9 @@ private fun ChainWidgetRow(
         }
 
         ApkChainWidgetKind.BUTTON -> {
+            val externalTargetPkg = widget.targetPackage?.takeIf {
+                it.isNotBlank() && !it.equals(session.appFinding.packageName, ignoreCase = true)
+            }
             FilledTonalButton(
                 onClick = { onButtonClick(widget) },
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
@@ -1087,7 +1118,15 @@ private fun ChainWidgetRow(
                     .heightIn(min = 48.dp)
                     .testTag("chain_widget_btn_${widget.id}")
             ) {
-                Icon(Icons.Rounded.TouchApp, contentDescription = null, modifier = Modifier.size(18.dp))
+                Icon(
+                    imageVector = if (externalTargetPkg != null && widget.targetNodeIndex == null) {
+                        Icons.Rounded.OpenInNew
+                    } else {
+                        Icons.Rounded.TouchApp
+                    },
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
                 Spacer(Modifier.width(8.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
@@ -1109,6 +1148,20 @@ private fun ChainWidgetRow(
                 }
                 if (widget.targetNodeIndex != null) {
                     Icon(Icons.AutoMirrored.Rounded.ArrowForward, contentDescription = null, modifier = Modifier.size(18.dp))
+                } else if (externalTargetPkg != null) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.tertiaryContainer,
+                        shape = RoundedCornerShape(6.dp)
+                    ) {
+                        Text(
+                            text = "→ ${externalTargetPkg.substringAfterLast('.')}",
+                            fontFamily = JetBrainsMonoFontFamily,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
                 }
             }
         }

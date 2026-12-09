@@ -109,6 +109,7 @@ fun AssistantsAuditDialog(
     onSaveJsonCopyToUri: () -> Unit,
     onCopyText: (String) -> Unit,
     onOpenBinarySearch: () -> Unit = {},
+    onLaunchAppChain: (AssistantMatchEntry) -> Unit = {},
     onDismiss: () -> Unit
 ) {
     BackHandler(enabled = !state.isScanning) { onDismiss() }
@@ -187,7 +188,8 @@ fun AssistantsAuditDialog(
                     onExportJsonToWorkspace = onExportJsonToWorkspace,
                     onSaveJsonCopyToUri = onSaveJsonCopyToUri,
                     onCopyText = onCopyText,
-                    onOpenBinarySearch = onOpenBinarySearch
+                    onOpenBinarySearch = onOpenBinarySearch,
+                    onLaunchAppChain = onLaunchAppChain
                 )
             }
         }
@@ -207,7 +209,8 @@ fun AssistantsScreen(
     onExportJsonToWorkspace: () -> Unit,
     onSaveJsonCopyToUri: () -> Unit,
     onCopyText: (String) -> Unit,
-    onOpenBinarySearch: () -> Unit = {}
+    onOpenBinarySearch: () -> Unit = {},
+    onLaunchAppChain: (AssistantMatchEntry) -> Unit = {}
 ) {
     val context = LocalContext.current
     var sourceFilter by remember { mutableStateOf(AssistantSourceFilter.ALL) }
@@ -718,6 +721,11 @@ fun AssistantsScreen(
                 ) { _, entry ->
                     AssistantMatchCard(
                         entry = entry,
+                        onLaunchChain = if (entry.sourceType != AssistantSourceType.PROP_ETC) {
+                            { onLaunchAppChain(entry) }
+                        } else {
+                            null
+                        },
                         onCopy = {
                             val text = "[${entry.category.code} | ${entry.sourceType.jsonValue} | ${entry.matchedKeyword}]\n${entry.packageOrPath}\n${entry.value}"
                             onCopyText(text)
@@ -886,6 +894,7 @@ private fun AssistantCategoryCard(
 @Composable
 private fun AssistantMatchCard(
     entry: AssistantMatchEntry,
+    onLaunchChain: (() -> Unit)?,
     onCopy: () -> Unit
 ) {
     Card(
@@ -964,6 +973,31 @@ private fun AssistantMatchCard(
                 lineHeight = 16.sp,
                 color = MaterialTheme.colorScheme.onSurface
             )
+
+            if (onLaunchChain != null) {
+                FilledTonalButton(
+                    onClick = onLaunchChain,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("assistants_launch_chain_${entry.packageOrPath}")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PlayArrow,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Запуск по цепочке APK",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
         }
     }
 }

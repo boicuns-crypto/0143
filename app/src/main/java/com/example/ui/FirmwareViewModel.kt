@@ -22,6 +22,8 @@ import com.example.fwtool.ArscTranslateEngineMode
 import com.example.fwtool.ArscTranslateSettings
 import com.example.fwtool.ArscTranslatorEngine
 import com.example.fwtool.AssistantCategory
+import com.example.fwtool.AssistantMatchEntry
+import com.example.fwtool.AssistantSourceType
 import com.example.fwtool.AssistantsAuditEngine
 import com.example.fwtool.BatchAuditEngine
 import com.example.fwtool.BinarySearchEngine
@@ -48,6 +50,7 @@ import com.example.fwtool.FullFirmwareUnpacker
 import com.example.fwtool.HexRow
 import com.example.fwtool.ImgContainerKind
 import com.example.fwtool.ManifestPart
+import com.example.fwtool.MaxApkDeepParser
 import com.example.fwtool.MaxAppFinding
 import com.example.fwtool.MaxCategoryTab
 import com.example.fwtool.MaxVagAnalysisEngine
@@ -86,6 +89,7 @@ import java.io.File
 import java.nio.charset.StandardCharsets
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.zip.ZipFile
 
 enum class ToolTab {
     OVERVIEW,
@@ -295,6 +299,7 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
     private val arscCancelRequested = AtomicBoolean(false)
     private var pendingArscExportItems: List<ArscStringItem>? = null
     private val ext4PatchesByFile = LinkedHashMap<String, List<Ext4PatchRecord>>()
+    private val chainSessionAppsCache = LinkedHashMap<String, MaxAppFinding>()
 
     init {
         restoreWorkspaceIfPresent()
@@ -6670,6 +6675,324 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    private fun currentKnownChainApps(): List<MaxAppFinding> {
+        return (_uiState.value.maxAnalysis.report?.appFindings.orEmpty() + chainSessionAppsCache.values)
+            .distinctBy { it.packageName.lowercase(Locale.US) }
+    }
+
+    private fun activeExt4Source(): Pair<File, Ext4Superblock>? {
+        val st = _uiState.value
+        st.imgViewer?.let { v -> v.ext4Superblock?.let { sb -> return v.imgFile to sb } }
+        st.climateFinder?.let { c -> return c.imgFile to c.superblock }
+        st.debloater?.let { d -> return d.imgFile to d.superblock }
+        st.mcuCanFinder?.let { m -> m.imgFile?.let { f -> m.superblock?.let { sb -> return f to sb } } }
+        return null
+    }
+
+    private fun buildMaxAppFindingFromLocalApk(
+        apkFile: File,
+        partition: String,
+        fullPath: String,
+        scratchDir: File
+    ): MaxAppFinding {
+        val manifestBytes = runCatching {
+            ZipFile(apkFile).use { zip ->
+                zip.getEntry("AndroidManifest.xml")?.let { ze -> zip.getInputStream(ze).use { it.readBytes() } }
+            }
+        }.getOrNull()
+        val manifest = manifestBytes?.let { MaxApkDeepParser.parseFullManifest(it) }
+        val dexSignals = runCatching { MaxApkDeepParser.analyzeDexArchive(apkFile, scratchDir) }
+            .getOrElse { com.example.fwtool.DexDeepSignals() }
+        val uiResources = runCatching { MaxApkDeepParser.extractUiResourceSummary(apkFile) }
+            .getOrElse { com.example.fwtool.ApkUiResourceSummary() }
+        val certs = runCatching { MaxApkDeepParser.extractCertificates(apkFile) }.getOrElse { emptyList() }
+        val pkgName = manifest?.packageName?.takeIf { it.isNotBlank() }
+            ?: dexSignals.matchedPackageDescriptors.firstOrNull()
+            ?: fullPath.substringAfterLast('/').removeSuffix(".apk").removeSuffix(".bak")
+        val carSettingsClass = CarAppLaunchEngine.classifyCarSettings(
+            packageName = pkgName,
+            fullPath = fullPath,
+            manifest = manifest,
+            dexSignals = dexSignals,
+            uiResources = uiResources
+        )
+        return MaxAppFinding(
+            artifactKind = "APK",
+            partition = partition,
+            fullPath = fullPath,
+            sizeBytes = apkFile.length(),
+            packageName = pkgName,
+            versionName = manifest?.versionName ?: "—",
+            versionCode = manifest?.versionCode,
+            sharedUserId = manifest?.sharedUserId,
+            appLabel = manifest?.appLabel,
+            matchedKeywords = carSettingsClass.categories.ifEmpty { listOf("apk") },
+            activities = manifest?.activities.orEmpty(),
+            services = manifest?.services.orEmpty(),
+            receivers = manifest?.receivers.orEmpty(),
+            providers = manifest?.providers.orEmpty(),
+            metaData = manifest?.metaData.orEmpty(),
+            usesPermissions = manifest?.usesPermissions.orEmpty(),
+            declaredPermissions = manifest?.declaredPermissions.orEmpty(),
+            manifestIntentActions = manifest?.intentActions.orEmpty(),
+            certificates = certs,
+            dexSignals = dexSignals,
+            minSdk = manifest?.minSdk,
+            targetSdk = manifest?.targetSdk,
+            usesLibraries = manifest?.usesLibraries.orEmpty(),
+            isCarSettingsApp = carSettingsClass.isCarSettingsApp,
+            carSettingsScore = carSettingsClass.score,
+            carSettingsCategories = carSettingsClass.categories,
+            carSettingsReasons = carSettingsClass.reasons,
+            uiLayouts = uiResources.layoutFiles,
+            uiDialogsAndOverlays = uiResources.dialogAndOverlayLayouts,
+            uiCarStrings = uiResources.carSettingsUiStrings
+        )
+    }
+
+    fun launchChainFromExt4Entry(entry: Ext4Entry) {
+        if (!entry.isApkOrBak) {
+            showMessage("Выберите APK-файл для запуска по цепочке")
+            return
+        }
+        val source = activeExt4Source() ?: run {
+            showMessage("Не открыт EXT4-образ для извлечения ${entry.name}")
+            return
+        }
+        val existingMatch = currentKnownChainApps().firstOrNull {
+            !it.artifactKind.equals("JAR", ignoreCase = true) &&
+                it.fullPath.equals(entry.fullPath, ignoreCase = true)
+        }
+        if (existingMatch != null) {
+            launchMaxApkChainInApp(existingMatch)
+            return
+        }
+        if (_uiState.value.maxAnalysis.isLoadingChainRunner) return
+        val app = getApplication<Application>()
+        _uiState.update { state ->
+            state.copy(
+                maxAnalysis = state.maxAnalysis.copy(
+                    isLoadingChainRunner = true,
+                    chainRunnerTargetPackage = entry.name,
+                    chainRunnerError = null
+                )
+            )
+        }
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val chainCacheDir = File(app.cacheDir, "chain_runner").apply { mkdirs() }
+                    val scratchDir = File(app.cacheDir, "chain_scratch").apply { mkdirs() }
+                    val safeName = entry.name.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "ext4_app.apk" }
+                    val cachedApk = File(chainCacheDir, "ext4_${safeName}_${entry.size}.apk")
+                    if (!cachedApk.exists() || cachedApk.length() <= 22L) {
+                        Ext4Engine.extractEntryToTempFile(source.first, source.second, entry, cachedApk)
+                    } else {
+                        runCatching { cachedApk.setLastModified(System.currentTimeMillis()) }
+                    }
+                    require(cachedApk.exists() && cachedApk.length() > 22L) {
+                        "Не удалось извлечь ${entry.fullPath} из ${source.first.name}"
+                    }
+                    val finding = buildMaxAppFindingFromLocalApk(
+                        apkFile = cachedApk,
+                        partition = source.first.nameWithoutExtension,
+                        fullPath = entry.fullPath,
+                        scratchDir = scratchDir
+                    )
+                    chainSessionAppsCache[finding.packageName.lowercase(Locale.US)] = finding
+                    val allApps = (_uiState.value.maxAnalysis.report?.appFindings.orEmpty() + chainSessionAppsCache.values)
+                        .distinctBy { it.packageName.lowercase(Locale.US) }
+                    ApkChainRunnerEngine.buildChainSession(
+                        apkFile = cachedApk,
+                        appFinding = finding,
+                        allFirmwareApps = allApps
+                    )
+                }
+            }
+            res.onSuccess { session ->
+                _uiState.update { state ->
+                    state.copy(
+                        maxAnalysis = state.maxAnalysis.copy(
+                            isLoadingChainRunner = false,
+                            chainRunnerTargetPackage = null,
+                            chainRunnerSession = session,
+                            chainRunnerError = null
+                        ),
+                        logText = "[CHAIN LAUNCH EXT4] «${session.appTitle}» (${session.appFinding.packageName}) — разделов: ${session.nodes.size}"
+                    )
+                }
+            }.onFailure { err ->
+                val msg = "Ошибка запуска ${entry.name}: ${err.message}"
+                _uiState.update { state ->
+                    state.copy(
+                        maxAnalysis = state.maxAnalysis.copy(
+                            isLoadingChainRunner = false,
+                            chainRunnerTargetPackage = null,
+                            chainRunnerError = msg
+                        ),
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun launchChainFromAssistantMatch(entry: AssistantMatchEntry) {
+        if (entry.sourceType == AssistantSourceType.PROP_ETC) {
+            showMessage("Этот результат относится к системному конфигу, а не к APK")
+            return
+        }
+        val pkgOrPath = entry.packageOrPath.trim()
+        val known = currentKnownChainApps()
+        val directMatch = known.firstOrNull { app ->
+            !app.artifactKind.equals("JAR", ignoreCase = true) && (
+                app.packageName.equals(pkgOrPath, ignoreCase = true) ||
+                    app.fullPath.equals(pkgOrPath, ignoreCase = true) ||
+                    pkgOrPath.contains(app.packageName, ignoreCase = true)
+                )
+        }
+        if (directMatch != null) {
+            launchMaxApkChainInApp(directMatch)
+            return
+        }
+        if (_uiState.value.maxAnalysis.isLoadingChainRunner) return
+        val app = getApplication<Application>()
+        val targetImg = _uiState.value.assistantsAudit.targetImgFile
+            ?: activeExt4Source()?.first
+            ?: _uiState.value.availableExt4Images.firstOrNull { it.exists() && it.isFile }
+        if (targetImg == null) {
+            showMessage("Не найден образ EXT4 для открытия $pkgOrPath")
+            return
+        }
+        _uiState.update { state ->
+            state.copy(
+                maxAnalysis = state.maxAnalysis.copy(
+                    isLoadingChainRunner = true,
+                    chainRunnerTargetPackage = pkgOrPath,
+                    chainRunnerError = null
+                )
+            )
+        }
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val sb = _uiState.value.imgViewer?.ext4Superblock?.takeIf {
+                        _uiState.value.imgViewer?.imgFile?.absolutePath == targetImg.absolutePath
+                    } ?: Ext4Engine.readSuperblock(targetImg)
+                    val allApks = Ext4Engine.findAllApks(targetImg, sb, includeBak = false)
+                    val chainCacheDir = File(app.cacheDir, "chain_runner").apply { mkdirs() }
+                    val scratchDir = File(app.cacheDir, "chain_scratch").apply { mkdirs() }
+                    val matchedEntry = resolveExt4ApkForPackageHint(targetImg, sb, allApks, pkgOrPath, chainCacheDir)
+                        ?: error("APK для «$pkgOrPath» не найден в ${targetImg.name}")
+                    val safeName = matchedEntry.name.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "assistant_app.apk" }
+                    val cachedApk = File(chainCacheDir, "ext4_${safeName}_${matchedEntry.size}.apk")
+                    if (!cachedApk.exists() || cachedApk.length() <= 22L) {
+                        Ext4Engine.extractEntryToTempFile(targetImg, sb, matchedEntry, cachedApk)
+                    }
+                    val finding = buildMaxAppFindingFromLocalApk(
+                        apkFile = cachedApk,
+                        partition = targetImg.nameWithoutExtension,
+                        fullPath = matchedEntry.fullPath,
+                        scratchDir = scratchDir
+                    )
+                    chainSessionAppsCache[finding.packageName.lowercase(Locale.US)] = finding
+                    ApkChainRunnerEngine.buildChainSession(
+                        apkFile = cachedApk,
+                        appFinding = finding,
+                        allFirmwareApps = (_uiState.value.maxAnalysis.report?.appFindings.orEmpty() + chainSessionAppsCache.values)
+                            .distinctBy { it.packageName.lowercase(Locale.US) }
+                    )
+                }
+            }
+            res.onSuccess { session ->
+                _uiState.update { state ->
+                    state.copy(
+                        maxAnalysis = state.maxAnalysis.copy(
+                            isLoadingChainRunner = false,
+                            chainRunnerTargetPackage = null,
+                            chainRunnerSession = session,
+                            chainRunnerError = null
+                        ),
+                        logText = "[CHAIN LAUNCH ASSISTANTS] «${session.appTitle}» (${session.appFinding.packageName})"
+                    )
+                }
+            }.onFailure { err ->
+                val msg = "Не удалось открыть APK для ассистента: ${err.message}"
+                _uiState.update { state ->
+                    state.copy(
+                        maxAnalysis = state.maxAnalysis.copy(
+                            isLoadingChainRunner = false,
+                            chainRunnerTargetPackage = null,
+                            chainRunnerError = msg
+                        ),
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    private fun resolveExt4ApkForPackageHint(
+        imgFile: File,
+        sb: Ext4Superblock,
+        apks: List<Ext4Entry>,
+        pkgOrPath: String,
+        tmpDir: File
+    ): Ext4Entry? {
+        val cleanHint = pkgOrPath.substringBefore(':').trim()
+        val shortTail = cleanHint.substringAfterLast('.')
+        // 1. Точное совпадение пути или имени файла
+        apks.firstOrNull { it.fullPath.equals(cleanHint, ignoreCase = true) }?.let { return it }
+        val scored = apks.sortedByDescending { e ->
+            val pLow = e.fullPath.lowercase(Locale.US)
+            val cLow = cleanHint.lowercase(Locale.US)
+            val sLow = shortTail.lowercase(Locale.US)
+            when {
+                pLow.contains(cLow) -> 10
+                sLow.length >= 4 && pLow.contains(sLow) -> 5
+                else -> 0
+            }
+        }
+        if (scored.firstOrNull()?.let {
+                it.fullPath.contains(cleanHint, ignoreCase = true) ||
+                    (shortTail.length >= 4 && it.fullPath.contains(shortTail, ignoreCase = true))
+            } == true
+        ) {
+            // Быстрая проверка манифеста только для топ-кандидатов
+            for (cand in scored.take(6)) {
+                val tmp = File(tmpDir, "probe_${cand.inode}_${cand.size}.apk")
+                val pkg = runCatching {
+                    if (!tmp.exists() || tmp.length() <= 22L) {
+                        Ext4Engine.extractEntryToTempFile(imgFile, sb, cand, tmp)
+                    }
+                    ZipFile(tmp).use { z ->
+                        z.getEntry("AndroidManifest.xml")?.let { ze ->
+                            MaxApkDeepParser.parseFullManifest(z.getInputStream(ze).readBytes())?.packageName
+                        }
+                    }
+                }.getOrNull()
+                if (pkg.equals(cleanHint, ignoreCase = true)) return cand
+            }
+            return scored.first()
+        }
+        // 2. Общий перебор APK в образе (по манифесту), если в пути нет совпадения
+        for (cand in apks.take(40)) {
+            val tmp = File(tmpDir, "probe_${cand.inode}_${cand.size}.apk")
+            val pkg = runCatching {
+                if (!tmp.exists() || tmp.length() <= 22L) {
+                    Ext4Engine.extractEntryToTempFile(imgFile, sb, cand, tmp)
+                }
+                ZipFile(tmp).use { z ->
+                    z.getEntry("AndroidManifest.xml")?.let { ze ->
+                        MaxApkDeepParser.parseFullManifest(z.getInputStream(ze).readBytes())?.packageName
+                    }
+                }
+            }.getOrNull()
+            if (pkg.equals(cleanHint, ignoreCase = true)) return cand
+        }
+        return null
+    }
+
     fun launchMaxApkChainInApp(
         appFinding: MaxAppFinding,
         preserveAppBackstack: List<ApkChainBackstackEntry>? = null,
@@ -6681,13 +7004,15 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
             return
         }
         if (_uiState.value.maxAnalysis.isLoadingChainRunner) return
+        chainSessionAppsCache[appFinding.packageName.lowercase(Locale.US)] = appFinding
         val app = getApplication<Application>()
         val extraImgs = buildList {
             addAll(_uiState.value.availableExt4Images)
             _uiState.value.imgViewer?.imgFile?.let { add(it) }
             workspaceImgDir(app).listFiles()?.filter { it.isFile && it.length() > 0L }?.let { addAll(it) }
         }.distinctBy { it.absolutePath }
-        val allFirmwareApps = _uiState.value.maxAnalysis.report?.appFindings.orEmpty()
+        val activeExt4 = activeExt4Source()
+        val allFirmwareApps = currentKnownChainApps()
 
         _uiState.update { state ->
             state.copy(
@@ -6708,12 +7033,24 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
                         .ifBlank { "car_app" }
                     val cachedApk = File(chainCacheDir, "${safePkg}_${appFinding.sizeBytes}.apk")
                     if (!cachedApk.exists() || cachedApk.length() <= 22L) {
-                        val extracted = MaxVagAnalysisEngine.extractAppArchiveToFile(
+                        var extracted = MaxVagAnalysisEngine.extractAppArchiveToFile(
                             workDir = workDir,
                             additionalImages = extraImgs,
                             app = appFinding,
                             destFile = cachedApk
                         )
+                        if (!extracted && activeExt4 != null) {
+                            val ext4Entry = runCatching {
+                                Ext4Engine.findAllApks(activeExt4.first, activeExt4.second, includeBak = true)
+                                    .firstOrNull { it.fullPath.equals(appFinding.fullPath, ignoreCase = true) }
+                            }.getOrNull()
+                            if (ext4Entry != null) {
+                                runCatching {
+                                    Ext4Engine.extractEntryToTempFile(activeExt4.first, activeExt4.second, ext4Entry, cachedApk)
+                                    extracted = cachedApk.exists() && cachedApk.length() > 22L
+                                }
+                            }
+                        }
                         require(extracted && cachedApk.exists() && cachedApk.length() > 22L) {
                             "Не удалось открыть APK (${appFinding.partition}:${appFinding.fullPath})"
                         }
@@ -6807,7 +7144,7 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
         if (cur.appBackstack.isNotEmpty()) {
             val prevEntry = cur.appBackstack.last()
             val restAppStack = cur.appBackstack.dropLast(1)
-            val prevApp = _uiState.value.maxAnalysis.report?.appFindings.orEmpty()
+            val prevApp = currentKnownChainApps()
                 .firstOrNull { it.packageName.equals(prevEntry.packageName, ignoreCase = true) }
             if (prevApp != null) {
                 launchMaxApkChainInApp(
@@ -6848,13 +7185,30 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
     fun handoffMaxChainToPackage(targetPackageName: String, intentAction: String) {
         val cur = _uiState.value.maxAnalysis.chainRunnerSession ?: return
         if (_uiState.value.maxAnalysis.isLoadingChainRunner) return
-        val apps = _uiState.value.maxAnalysis.report?.appFindings.orEmpty()
+        val apps = currentKnownChainApps()
         val targetApp = findTargetAppForHandoff(
             apps = apps,
             targetPackageName = targetPackageName,
             currentPackageName = cur.appFinding.packageName
         )
-        if (targetApp == null) {
+        if (targetApp != null) {
+            val nextAppBackstack = (cur.appBackstack + ApkChainBackstackEntry(
+                packageName = cur.appFinding.packageName,
+                appTitle = cur.appTitle,
+                nodeIndex = cur.currentNodeIndex
+            )).takeLast(12)
+            launchMaxApkChainInApp(
+                appFinding = targetApp,
+                preserveAppBackstack = nextAppBackstack,
+                preservedMockBus = cur.mockBus,
+                restoreNodeIndex = 0
+            )
+            return
+        }
+
+        // Если «Макс» ещё не сканирован, пробуем найти целевой APK прямо в открытом EXT4-образе
+        val ext4Src = activeExt4Source()
+        if (ext4Src == null) {
             val msg = "Пакет $targetPackageName не найден среди извлечённых APK прошивки"
             _uiState.update { state ->
                 state.copy(
@@ -6864,17 +7218,77 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
             }
             return
         }
+
+        val app = getApplication<Application>()
         val nextAppBackstack = (cur.appBackstack + ApkChainBackstackEntry(
             packageName = cur.appFinding.packageName,
             appTitle = cur.appTitle,
             nodeIndex = cur.currentNodeIndex
         )).takeLast(12)
-        launchMaxApkChainInApp(
-            appFinding = targetApp,
-            preserveAppBackstack = nextAppBackstack,
-            preservedMockBus = cur.mockBus,
-            restoreNodeIndex = 0
-        )
+        _uiState.update { state ->
+            state.copy(
+                maxAnalysis = state.maxAnalysis.copy(
+                    isLoadingChainRunner = true,
+                    chainRunnerTargetPackage = targetPackageName,
+                    chainRunnerError = null
+                )
+            )
+        }
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val apks = Ext4Engine.findAllApks(ext4Src.first, ext4Src.second, includeBak = false)
+                    val chainCacheDir = File(app.cacheDir, "chain_runner").apply { mkdirs() }
+                    val scratchDir = File(app.cacheDir, "chain_scratch").apply { mkdirs() }
+                    val matched = resolveExt4ApkForPackageHint(ext4Src.first, ext4Src.second, apks, targetPackageName, chainCacheDir)
+                        ?: error("Пакет $targetPackageName не найден среди извлечённых APK прошивки")
+                    val safeName = matched.name.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "handoff_app.apk" }
+                    val cachedApk = File(chainCacheDir, "ext4_${safeName}_${matched.size}.apk")
+                    if (!cachedApk.exists() || cachedApk.length() <= 22L) {
+                        Ext4Engine.extractEntryToTempFile(ext4Src.first, ext4Src.second, matched, cachedApk)
+                    }
+                    val finding = buildMaxAppFindingFromLocalApk(
+                        apkFile = cachedApk,
+                        partition = ext4Src.first.nameWithoutExtension,
+                        fullPath = matched.fullPath,
+                        scratchDir = scratchDir
+                    )
+                    chainSessionAppsCache[finding.packageName.lowercase(Locale.US)] = finding
+                    ApkChainRunnerEngine.buildChainSession(
+                        apkFile = cachedApk,
+                        appFinding = finding,
+                        allFirmwareApps = (_uiState.value.maxAnalysis.report?.appFindings.orEmpty() + chainSessionAppsCache.values)
+                            .distinctBy { it.packageName.lowercase(Locale.US) },
+                        previousAppBackstack = nextAppBackstack,
+                        initialMockBus = cur.mockBus
+                    )
+                }
+            }
+            res.onSuccess { session ->
+                _uiState.update { state ->
+                    state.copy(
+                        maxAnalysis = state.maxAnalysis.copy(
+                            isLoadingChainRunner = false,
+                            chainRunnerTargetPackage = null,
+                            chainRunnerSession = session,
+                            chainRunnerError = null
+                        )
+                    )
+                }
+            }.onFailure { err ->
+                val msg = err.message ?: "Пакет $targetPackageName не найден среди извлечённых APK прошивки"
+                _uiState.update { state ->
+                    state.copy(
+                        maxAnalysis = state.maxAnalysis.copy(
+                            isLoadingChainRunner = false,
+                            chainRunnerTargetPackage = null,
+                            chainRunnerError = msg
+                        ),
+                        snackbarMessage = msg
+                    )
+                }
+            }
+        }
     }
 
     fun toggleMaxChainWidgetSwitch(widget: ApkChainWidget, checked: Boolean) {
@@ -6903,16 +7317,16 @@ class FirmwareViewModel(application: Application) : AndroidViewModel(application
         val cur = _uiState.value.maxAnalysis.chainRunnerSession ?: return
         val targetPkg = widget.targetPackage
         if (widget.targetNodeIndex == null && !targetPkg.isNullOrBlank()) {
-            val apps = _uiState.value.maxAnalysis.report?.appFindings.orEmpty()
             val matched = findTargetAppForHandoff(
-                apps = apps,
+                apps = currentKnownChainApps(),
                 targetPackageName = targetPkg,
                 currentPackageName = cur.appFinding.packageName
             )
-            if (matched != null) {
-                handoffMaxChainToPackage(matched.packageName, widget.targetAction ?: "Widget(${widget.label})")
-                return
-            }
+            handoffMaxChainToPackage(
+                targetPackageName = matched?.packageName ?: targetPkg,
+                intentAction = widget.targetAction ?: "Widget(${widget.label})"
+            )
+            return
         }
         _uiState.update { state ->
             val session = state.maxAnalysis.chainRunnerSession ?: return@update state

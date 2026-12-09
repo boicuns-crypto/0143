@@ -118,16 +118,6 @@ fun MaxAnalysisScreen(
     onDismissSandboxDialog: () -> Unit,
     onSaveSandboxApkToUri: (String) -> Unit,
     onLaunchChainInApp: (MaxAppFinding) -> Unit,
-    onChainStepToNode: (Int, String) -> Unit,
-    onChainStepBack: () -> Unit,
-    onChainHandoffToPackage: (String, String) -> Unit,
-    onChainToggleSwitch: (com.example.fwtool.ApkChainWidget, Boolean) -> Unit,
-    onChainSliderChange: (com.example.fwtool.ApkChainWidget, Float) -> Unit,
-    onChainButtonClick: (com.example.fwtool.ApkChainWidget) -> Unit,
-    onChainAdjustClimate: (Float) -> Unit,
-    onChainToggleIgnition: () -> Unit,
-    onDismissChainRunnerError: () -> Unit,
-    onDismissChainRunner: () -> Unit,
     onCopyText: (String) -> Unit
 ) {
     val context = LocalContext.current
@@ -595,8 +585,23 @@ fun MaxAnalysisScreen(
                             MaxEmptyFilterCard("Связи по фильтру не найдены.")
                         }
                     } else {
+                        val allApps = report?.appFindings.orEmpty()
                         itemsIndexed(filteredRelations, key = { i, c -> "rel_${i}_${c.packageName}_${c.appPath}" }) { _, chain ->
-                            MaxRelationChainCard(chain = chain, onCopyText = onCopyText)
+                            val matchedApp = remember(chain, allApps) {
+                                allApps.firstOrNull { "${it.partition}:${it.fullPath}" == chain.appPath }
+                                    ?: allApps.firstOrNull { it.packageName == chain.packageName }
+                            }
+                            val isLoadingChainThis = matchedApp != null &&
+                                state.isLoadingChainRunner &&
+                                state.chainRunnerTargetPackage == matchedApp.packageName
+                            MaxRelationChainCard(
+                                chain = chain,
+                                matchedApp = matchedApp,
+                                isLoadingChain = isLoadingChainThis,
+                                onLaunchChain = matchedApp?.let { appItem -> { onLaunchChainInApp(appItem) } },
+                                onOpenPassport = matchedApp?.let { appItem -> { onOpenAppPassport(appItem) } },
+                                onCopyText = onCopyText
+                            )
                         }
                     }
                 }
@@ -675,7 +680,15 @@ fun MaxAnalysisScreen(
                         }
                     } else {
                         itemsIndexed(dexApps, key = { i, a -> "dex_${i}_${a.partition}_${a.fullPath}" }) { _, app ->
-                            MaxDexLogicCard(app = app, onCopyText = onCopyText)
+                            val isLoadingChainThis = state.isLoadingChainRunner &&
+                                state.chainRunnerTargetPackage == app.packageName
+                            MaxDexLogicCard(
+                                app = app,
+                                isLoadingChain = isLoadingChainThis,
+                                onLaunchChain = { onLaunchChainInApp(app) },
+                                onOpenPassport = { onOpenAppPassport(app) },
+                                onCopyText = onCopyText
+                            )
                         }
                     }
                 }
@@ -820,40 +833,6 @@ fun MaxAnalysisScreen(
             }
         )
     }
-
-    if (state.chainRunnerSession == null) {
-        state.chainRunnerError?.let { errText ->
-            AlertDialog(
-                onDismissRequest = onDismissChainRunnerError,
-                title = { Text("Ошибка среды запуска APK", style = MaterialTheme.typography.titleSmall) },
-                text = { Text(errText, style = MaterialTheme.typography.bodySmall) },
-                confirmButton = {
-                    TextButton(onClick = onDismissChainRunnerError) {
-                        Text(stringResource(R.string.action_close))
-                    }
-                }
-            )
-        }
-    }
-
-    state.chainRunnerSession?.let { chainSession ->
-        ApkChainRunnerDialog(
-            session = chainSession,
-            isLoadingTransition = state.isLoadingChainRunner,
-            loadingTargetPackage = state.chainRunnerTargetPackage,
-            transitionError = state.chainRunnerError,
-            onDismissTransitionError = onDismissChainRunnerError,
-            onStepToNode = onChainStepToNode,
-            onStepBack = onChainStepBack,
-            onHandoffToPackage = onChainHandoffToPackage,
-            onToggleSwitch = onChainToggleSwitch,
-            onSliderChange = onChainSliderChange,
-            onButtonClick = onChainButtonClick,
-            onAdjustClimate = onChainAdjustClimate,
-            onToggleIgnition = onChainToggleIgnition,
-            onDismiss = onDismissChainRunner
-        )
-    }
 }
 
 @Composable
@@ -929,8 +908,16 @@ private fun MaxPartitionsStatusCard(statuses: List<MaxPartitionStatus>) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun MaxRelationChainCard(chain: MaxRelationChain, onCopyText: (String) -> Unit) {
+private fun MaxRelationChainCard(
+    chain: MaxRelationChain,
+    matchedApp: MaxAppFinding?,
+    isLoadingChain: Boolean,
+    onLaunchChain: (() -> Unit)?,
+    onOpenPassport: (() -> Unit)?,
+    onCopyText: (String) -> Unit
+) {
     Card(
         modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -996,6 +983,55 @@ private fun MaxRelationChainCard(chain: MaxRelationChain, onCopyText: (String) -
                     fontSize = 10.5.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+            }
+            if (matchedApp != null && (onLaunchChain != null || onOpenPassport != null)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp)
+                ) {
+                    if (!matchedApp.artifactKind.equals("JAR", ignoreCase = true) && onLaunchChain != null) {
+                        Button(
+                            onClick = onLaunchChain,
+                            enabled = !isLoadingChain,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("max_rel_chain_launch_${chain.packageName}")
+                        ) {
+                            if (isLoadingChain) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.onPrimary
+                                )
+                            } else {
+                                Icon(Icons.Rounded.PlayArrow, null, Modifier.size(18.dp))
+                            }
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = if (isLoadingChain) "Запуск…" else "Запуск по цепочке",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                    if (onOpenPassport != null) {
+                        FilledTonalButton(
+                            onClick = onOpenPassport,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("max_rel_passport_${chain.packageName}")
+                        ) {
+                            Icon(Icons.Rounded.Description, null, Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Отчёт (5 п.)", fontSize = 11.5.sp)
+                        }
+                    }
+                }
             }
         }
     }
@@ -1312,8 +1348,15 @@ private fun MaxPropCard(prop: MaxPropFinding, onCopyText: (String) -> Unit) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun MaxDexLogicCard(app: MaxAppFinding, onCopyText: (String) -> Unit) {
+private fun MaxDexLogicCard(
+    app: MaxAppFinding,
+    isLoadingChain: Boolean,
+    onLaunchChain: () -> Unit,
+    onOpenPassport: () -> Unit,
+    onCopyText: (String) -> Unit
+) {
     val d = app.dexSignals
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -1361,6 +1404,51 @@ private fun MaxDexLogicCard(app: MaxAppFinding, onCopyText: (String) -> Unit) {
             }
             if (d.cameraAndMcuSignals.isNotEmpty()) {
                 Text("MCU/CAN/Camera(A5/RVC/360): ${d.cameraAndMcuSignals.take(8).joinToString(", ")}", fontFamily = JetBrainsMonoFontFamily, fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 6.dp)
+            ) {
+                if (!app.artifactKind.equals("JAR", ignoreCase = true)) {
+                    Button(
+                        onClick = onLaunchChain,
+                        enabled = !isLoadingChain,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("max_dex_chain_launch_${app.packageName}")
+                    ) {
+                        if (isLoadingChain) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onPrimary
+                            )
+                        } else {
+                            Icon(Icons.Rounded.PlayArrow, null, Modifier.size(18.dp))
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = if (isLoadingChain) "Запуск…" else "Запуск по цепочке",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+                FilledTonalButton(
+                    onClick = onOpenPassport,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("max_dex_passport_${app.packageName}")
+                ) {
+                    Icon(Icons.Rounded.Description, null, Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Отчёт (5 п.)", fontSize = 11.5.sp)
+                }
             }
         }
     }

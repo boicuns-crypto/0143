@@ -48,8 +48,10 @@ import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Unarchive
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
@@ -66,6 +68,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -774,7 +777,8 @@ fun FirmwareToolScreen(
                                         preferredImgFile = state.assistantsAudit.targetImgFile,
                                         preferredTitle = state.assistantsAudit.targetImgTitle
                                     )
-                                }
+                                },
+                                onLaunchAppChain = viewModel::launchChainFromAssistantMatch
                             )
                             ToolTab.MAX -> MaxAnalysisScreen(
                                 state = state.maxAnalysis,
@@ -795,16 +799,6 @@ fun FirmwareToolScreen(
                                 onDismissSandboxDialog = viewModel::dismissMaxSandboxDialog,
                                 onSaveSandboxApkToUri = { suggestedName -> saveMaxSandboxApkLauncher.launch(suggestedName) },
                                 onLaunchChainInApp = { app -> viewModel.launchMaxApkChainInApp(app) },
-                                onChainStepToNode = viewModel::stepMaxChainToNode,
-                                onChainStepBack = viewModel::stepMaxChainBack,
-                                onChainHandoffToPackage = viewModel::handoffMaxChainToPackage,
-                                onChainToggleSwitch = viewModel::toggleMaxChainWidgetSwitch,
-                                onChainSliderChange = viewModel::updateMaxChainWidgetSlider,
-                                onChainButtonClick = viewModel::clickMaxChainWidgetButton,
-                                onChainAdjustClimate = viewModel::adjustMaxChainMockClimate,
-                                onChainToggleIgnition = viewModel::toggleMaxChainMockIgnition,
-                                onDismissChainRunnerError = viewModel::dismissMaxChainRunnerError,
-                                onDismissChainRunner = viewModel::dismissMaxChainRunner,
                                 onCopyText = copyToClipboard
                             )
                             ToolTab.BINARY_SEARCH -> BinarySearchScreen(
@@ -991,6 +985,7 @@ fun FirmwareToolScreen(
                     onCloseBatchImportResult = viewModel::closeBatchImportResult,
                     onOpenExt4Entry = viewModel::openExt4Entry,
                     onEditExt4Apk = viewModel::openApkFromExt4Entry,
+                    onLaunchExt4ApkChain = viewModel::launchChainFromExt4Entry,
                     onExportExt4Entry = { entry ->
                         pendingExportExt4Entry = entry
                         exportExt4EntryLauncher.launch(entry.name.ifBlank { "exported_file.bin" })
@@ -1035,6 +1030,7 @@ fun FirmwareToolScreen(
                     onClearSelection = viewModel::clearDebloatSelection,
                     onCopyPackageName = copyToClipboard,
                     onOpenInApkEditor = viewModel::openDebloatAppInApkEditor,
+                    onLaunchApkChain = { item -> viewModel.launchChainFromExt4Entry(item.ext4Entry) },
                     onSafeDisableApp = viewModel::openSafeDisableFromDebloater,
                     onOpenDisabledJournal = viewModel::openDisabledAppsJournal,
                     onExportTerminalSh = { exportDebloatShLauncher.launch("debloat_terminal_gu.sh") },
@@ -1049,6 +1045,7 @@ fun FirmwareToolScreen(
                     state = climateState,
                     onRetryScan = viewModel::openClimateFinderFromExt4,
                     onOpenInApkEditor = viewModel::openApkFromExt4Entry,
+                    onLaunchChain = viewModel::launchChainFromExt4Entry,
                     onExportApk = { entry ->
                         pendingExportExt4Entry = entry
                         exportExt4EntryLauncher.launch(entry.name.ifBlank { "climate_candidate.apk" })
@@ -1102,6 +1099,7 @@ fun FirmwareToolScreen(
                             preferredTitle = state.assistantsAudit.targetImgTitle
                         )
                     },
+                    onLaunchAppChain = viewModel::launchChainFromAssistantMatch,
                     onDismiss = viewModel::closeAssistantsDialog
                 )
             }
@@ -1257,6 +1255,63 @@ fun FirmwareToolScreen(
                     replacePartLauncher.launch(arrayOf("*/*"))
                 },
                 onDismiss = { criticalWarningPart = null }
+            )
+        }
+
+        if (state.maxAnalysis.isLoadingChainRunner && state.maxAnalysis.chainRunnerSession == null) {
+            AlertDialog(
+                onDismissRequest = viewModel::dismissMaxChainRunner,
+                title = { Text("Запуск экрана APK…") },
+                text = {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(24.dp))
+                        val targetLabel = state.maxAnalysis.chainRunnerTargetPackage
+                            ?.takeIf { it.isNotBlank() }
+                            ?: "пакет прошивки"
+                        Text("Читаем XML/layout/ARSC и строим цепочку для $targetLabel…")
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = viewModel::dismissMaxChainRunner) {
+                        Text("Отмена")
+                    }
+                }
+            )
+        }
+
+        val chainErr = state.maxAnalysis.chainRunnerError
+        if (!chainErr.isNullOrBlank() && state.maxAnalysis.chainRunnerSession == null) {
+            AlertDialog(
+                onDismissRequest = viewModel::dismissMaxChainRunnerError,
+                title = { Text("Переход не выполнен") },
+                text = { Text(chainErr) },
+                confirmButton = {
+                    TextButton(onClick = viewModel::dismissMaxChainRunnerError) {
+                        Text("Закрыть")
+                    }
+                }
+            )
+        }
+
+        state.maxAnalysis.chainRunnerSession?.let { chainSession ->
+            ApkChainRunnerDialog(
+                session = chainSession,
+                isLoadingTransition = state.maxAnalysis.isLoadingChainRunner,
+                loadingTargetPackage = state.maxAnalysis.chainRunnerTargetPackage,
+                transitionError = state.maxAnalysis.chainRunnerError,
+                onDismissTransitionError = viewModel::dismissMaxChainRunnerError,
+                onStepToNode = viewModel::stepMaxChainToNode,
+                onStepBack = viewModel::stepMaxChainBack,
+                onHandoffToPackage = viewModel::handoffMaxChainToPackage,
+                onToggleSwitch = viewModel::toggleMaxChainWidgetSwitch,
+                onSliderChange = viewModel::updateMaxChainWidgetSlider,
+                onButtonClick = viewModel::clickMaxChainWidgetButton,
+                onAdjustClimate = viewModel::adjustMaxChainMockClimate,
+                onToggleIgnition = viewModel::toggleMaxChainMockIgnition,
+                onDismiss = viewModel::dismissMaxChainRunner
             )
         }
     }

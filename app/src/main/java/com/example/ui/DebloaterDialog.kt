@@ -34,6 +34,7 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.FolderDelete
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.WarningAmber
@@ -108,6 +109,7 @@ fun DebloaterDialog(
     onClearSelection: () -> Unit,
     onCopyPackageName: (String) -> Unit,
     onOpenInApkEditor: (DebloatAppItem) -> Unit,
+    onLaunchApkChain: (DebloatAppItem) -> Unit = {},
     disabledAppsCount: Int = 0,
     onOpenDisabledJournal: () -> Unit = {},
     onSafeDisableApp: (DebloatAppItem) -> Unit = {},
@@ -396,6 +398,7 @@ fun DebloaterDialog(
                                         },
                                         onCopyPackageName = { onCopyPackageName(app.packageName) },
                                         onOpenInApkEditor = { onOpenInApkEditor(app) },
+                                        onLaunchApkChain = { onLaunchApkChain(app) },
                                         onSafeDisable = { onSafeDisableApp(app) }
                                     )
                                 }
@@ -556,6 +559,7 @@ private fun DebloatAppCard(
     onToggleCheckbox: () -> Unit,
     onCopyPackageName: () -> Unit,
     onOpenInApkEditor: () -> Unit,
+    onLaunchApkChain: () -> Unit,
     onSafeDisable: () -> Unit
 ) {
     val badge = debloatRiskStyle(app.risk, isDarkTheme)
@@ -783,31 +787,55 @@ private fun DebloatAppCard(
                 }
             }
 
-            Button(
-                onClick = onSafeDisable,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer
-                ),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp)
-                    .testTag("debloat_safe_disable_$index")
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Block,
-                    contentDescription = null,
-                    modifier = Modifier.size(16.dp)
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = stringResource(R.string.safe_disable_button),
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                Button(
+                    onClick = onLaunchApkChain,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("debloat_launch_chain_$index")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PlayArrow,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = "Цепочка",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                FilledTonalButton(
+                    onClick = onSafeDisable,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    modifier = Modifier
+                        .weight(1.25f)
+                        .heightIn(min = 48.dp)
+                        .testTag("debloat_safe_disable_$index")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Block,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = stringResource(R.string.safe_disable_button),
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
         }
     }

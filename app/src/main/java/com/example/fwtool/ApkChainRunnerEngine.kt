@@ -131,6 +131,7 @@ object ApkChainRunnerEngine {
     private const val RES_STRING_POOL_TYPE = 0x0001
     private const val RES_XML_TYPE = 0x0003
     private const val RES_XML_START_ELEMENT_TYPE = 0x0102
+    private const val RES_XML_END_ELEMENT_TYPE = 0x0103
     private const val RES_TABLE_PACKAGE_TYPE = 0x0200
     private const val RES_TABLE_TYPE_TYPE = 0x0201
     private const val RES_TABLE_TYPE_SPEC_TYPE = 0x0202
@@ -157,7 +158,7 @@ object ApkChainRunnerEngine {
     ): ApkExecutionChainSession {
         val lookup = extractArscLookup(apkFile)
         val parsedScreens = extractUiAndPreferenceScreens(apkFile, lookup)
-        val crossAppLinks = findCrossAppLinks(appFinding, allFirmwareApps)
+        val crossAppLinks = findCrossAppLinks(appFinding, allFirmwareApps, parsedScreens)
         val nodes = assembleChainNodes(appFinding, parsedScreens, crossAppLinks)
 
         val appTitle = appFinding.appLabel
@@ -433,14 +434,16 @@ object ApkChainRunnerEngine {
                     val low = ze.name.lowercase(Locale.US)
                     val isLayout = low.startsWith("res/layout") && low.endsWith(".xml")
                     val isPrefXml = low.startsWith("res/xml") && low.endsWith(".xml")
-                    if (!isLayout && !isPrefXml) continue
+                    val isNavXml = low.startsWith("res/navigation") && low.endsWith(".xml")
+                    val isMenuXml = low.startsWith("res/menu") && low.endsWith(".xml")
+                    if (!isLayout && !isPrefXml && !isNavXml && !isMenuXml) continue
                     val baseName = low.substringAfterLast('/')
                     if (NOISE_LAYOUT_PREFIXES.any { baseName.startsWith(it) }) continue
                     candidates.add(ze)
                 }
 
-                // Оцениваем и сортируем, чтобы ключевые экраны всегда попали первыми (лимит 28 экранов)
-                val sorted = candidates.sortedByDescending { scoreLayoutFileName(it.name) }.take(28)
+                // Оцениваем и сортируем, чтобы ключевые экраны всегда попали первыми (лимит 32 экрана)
+                val sorted = candidates.sortedByDescending { scoreLayoutFileName(it.name) }.take(32)
                 for (ze in sorted) {
                     val bytes = zip.getInputStream(ze).use { it.readBytes() }
                     val screen = parseLayoutOrPreferenceXml(ze.name, bytes, lookup)
@@ -460,13 +463,63 @@ object ApkChainRunnerEngine {
     ): ParsedLayoutScreen? {
         if (bytes.size < 8) return null
         val fileName = zipPath.substringAfterLast('/')
-        val isPrefXml = zipPath.lowercase(Locale.US).startsWith("res/xml")
+        val lowZip = zipPath.lowercase(Locale.US)
+        val isPrefXml = lowZip.startsWith("res/xml") || lowZip.startsWith("res/navigation") || lowZip.startsWith("res/menu")
         val rootType = readU16LE(bytes, 0)
         return if (rootType == RES_XML_TYPE) {
             parseBinaryAxmlScreen(zipPath, fileName, isPrefXml, bytes, lookup)
         } else {
             parsePlainXmlScreen(zipPath, fileName, isPrefXml, bytes, lookup)
         }
+    }
+
+    private data class XmlElementFrame(
+        val shortTag: String,
+        val widgetIndex: Int?
+    )
+
+    private fun attachNestedIntentToParent(
+        strAttrs: Map<String, String>,
+        stack: ArrayDeque<XmlElementFrame>,
+        outWidgets: MutableList<ApkChainWidget>,
+        outTargets: MutableSet<String>
+    ) {
+        val targetPkg = strAttrs["targetPackage"]?.trim()?.takeIf { it.isNotBlank() }
+        val targetClass = strAttrs["targetClass"]?.trim()?.takeIf { it.isNotBlank() }
+        val action = strAttrs["action"]?.trim()?.takeIf { it.isNotBlank() }
+        val dataUri = strAttrs["data"]?.trim()?.takeIf { it.isNotBlank() }
+
+        targetPkg?.let { outTargets.add(it) }
+        targetClass?.let { outTargets.add(it) }
+        action?.let { outTargets.add(it) }
+        dataUri?.let { outTargets.add(it) }
+
+        val parentWidgetIdx = stack.lastOrNull { it.widgetIndex != null }?.widgetIndex ?: return
+        val parent = outWidgets.getOrNull(parentWidgetIdx) ?: return
+
+        val resolvedPkg = parent.targetPackage ?: targetPkg
+        val resolvedAction = parent.targetAction ?: action ?: targetClass ?: dataUri
+        val intentHint = when {
+            targetPkg != null && targetClass != null ->
+                "APK: $targetPkg (${targetClass.substringAfterLast('.')})"
+            targetPkg != null ->
+                "APK: $targetPkg"
+            targetClass != null ->
+                "Экран: ${targetClass.substringAfterLast('.')}"
+            action != null ->
+                "Intent: $action"
+            else -> null
+        }
+        val nextSubtitle = when {
+            intentHint == null -> parent.subtitle
+            parent.subtitle.isNullOrBlank() || parent.subtitle.startsWith("id/") -> intentHint
+            else -> "${parent.subtitle} • $intentHint"
+        }
+        outWidgets[parentWidgetIdx] = parent.copy(
+            targetPackage = resolvedPkg,
+            targetAction = resolvedAction,
+            subtitle = nextSubtitle
+        )
     }
 
     private fun parseBinaryAxmlScreen(
@@ -482,6 +535,7 @@ object ApkChainRunnerEngine {
         val widgets = mutableListOf<ApkChainWidget>()
         val targets = LinkedHashSet<String>()
         val seenLabels = HashSet<String>()
+        val elementStack = ArrayDeque<XmlElementFrame>()
 
         while (pos + 8 <= bytes.size) {
             val chunkType = readU16LE(bytes, pos)
@@ -499,6 +553,7 @@ object ApkChainRunnerEngine {
                 RES_XML_START_ELEMENT_TYPE -> {
                     if (pos + 36 <= pos + chunkSize) {
                         val tagName = strings.getOrNull(readI32LE(bytes, pos + 20)).orEmpty()
+                        val shortTag = tagName.substringAfterLast('.').lowercase(Locale.US)
                         val attrStart = readU16LE(bytes, pos + 24)
                         val attrSize = readU16LE(bytes, pos + 26).coerceAtLeast(20)
                         val attrCount = readU16LE(bytes, pos + 28)
@@ -520,16 +575,32 @@ object ApkChainRunnerEngine {
                             }
                         }
 
-                        extractWidgetFromElement(
-                            tagName = tagName,
-                            strAttrs = strAttrs,
-                            resIdAttrs = resIdAttrs,
-                            fileName = fileName,
-                            lookup = lookup,
-                            outWidgets = widgets,
-                            outTargets = targets,
-                            seenLabels = seenLabels
-                        )
+                        val addedIdx = if (shortTag == "intent") {
+                            attachNestedIntentToParent(
+                                strAttrs = strAttrs,
+                                stack = elementStack,
+                                outWidgets = widgets,
+                                outTargets = targets
+                            )
+                            null
+                        } else {
+                            extractWidgetFromElement(
+                                tagName = tagName,
+                                strAttrs = strAttrs,
+                                resIdAttrs = resIdAttrs,
+                                fileName = fileName,
+                                lookup = lookup,
+                                outWidgets = widgets,
+                                outTargets = targets,
+                                seenLabels = seenLabels
+                            )
+                        }
+                        elementStack.addLast(XmlElementFrame(shortTag = shortTag, widgetIndex = addedIdx))
+                    }
+                }
+                RES_XML_END_ELEMENT_TYPE -> {
+                    if (elementStack.isNotEmpty()) {
+                        elementStack.removeLast()
                     }
                 }
             }
@@ -562,28 +633,61 @@ object ApkChainRunnerEngine {
         val widgets = mutableListOf<ApkChainWidget>()
         val targets = LinkedHashSet<String>()
         val seenLabels = HashSet<String>()
+        val elementStack = ArrayDeque<XmlElementFrame>()
 
-        val tagRegex = Regex("""<([a-zA-Z0-9_.$]+)\b([^>]*)>""")
+        val tagRegex = Regex("""<(/?)([a-zA-Z0-9_.$]+)\b([^>]*?)(/?)>""")
+        val attrRegex = Regex("""(?:[a-zA-Z0-9_]+:)?([a-zA-Z0-9_]+)\s*=\s*"([^"]*)"""")
         tagRegex.findAll(text).forEach { m ->
-            val tagName = m.groupValues[1]
-            val attrsBlob = m.groupValues[2]
+            val isClosing = m.groupValues[1] == "/"
+            val tagName = m.groupValues[2]
+            val shortTag = tagName.substringAfterLast('.').lowercase(Locale.US)
+            if (isClosing) {
+                if (elementStack.isNotEmpty()) {
+                    val idx = elementStack.indexOfLast { it.shortTag == shortTag }
+                    if (idx >= 0) {
+                        while (elementStack.size > idx) {
+                            elementStack.removeLast()
+                        }
+                    } else {
+                        elementStack.removeLast()
+                    }
+                }
+                return@forEach
+            }
+
+            val attrsBlob = m.groupValues[3]
+            val isSelfClosing = m.groupValues[4] == "/"
             val strAttrs = LinkedHashMap<String, String>()
-            Regex("""(?:android:|app:)?([a-zA-Z0-9_]+)\s*=\s*"([^"]*)"""").findAll(attrsBlob).forEach { am ->
+            attrRegex.findAll(attrsBlob).forEach { am ->
                 strAttrs[am.groupValues[1]] = am.groupValues[2]
             }
-            extractWidgetFromElement(
-                tagName = tagName,
-                strAttrs = strAttrs,
-                resIdAttrs = emptyMap(),
-                fileName = fileName,
-                lookup = lookup,
-                outWidgets = widgets,
-                outTargets = targets,
-                seenLabels = seenLabels
-            )
+
+            val addedIdx = if (shortTag == "intent") {
+                attachNestedIntentToParent(
+                    strAttrs = strAttrs,
+                    stack = elementStack,
+                    outWidgets = widgets,
+                    outTargets = targets
+                )
+                null
+            } else {
+                extractWidgetFromElement(
+                    tagName = tagName,
+                    strAttrs = strAttrs,
+                    resIdAttrs = emptyMap(),
+                    fileName = fileName,
+                    lookup = lookup,
+                    outWidgets = widgets,
+                    outTargets = targets,
+                    seenLabels = seenLabels
+                )
+            }
+            if (!isSelfClosing) {
+                elementStack.addLast(XmlElementFrame(shortTag = shortTag, widgetIndex = addedIdx))
+            }
         }
 
-        if (widgets.isEmpty() && scoreLayoutFileName(zipPath) <= 0) return null
+        if (widgets.isEmpty() && targets.isEmpty() && scoreLayoutFileName(zipPath) <= 0) return null
         return ParsedLayoutScreen(
             zipPath = zipPath,
             fileName = fileName,
@@ -602,75 +706,92 @@ object ApkChainRunnerEngine {
         outWidgets: MutableList<ApkChainWidget>,
         outTargets: MutableSet<String>,
         seenLabels: MutableSet<String>
-    ) {
+    ): Int? {
         val shortTag = tagName.substringAfterLast('.').lowercase(Locale.US)
         val idLabel = resIdAttrs["id"]?.let { lookup.resIdToName[it]?.substringAfterLast('/') }
             ?: strAttrs["id"]?.substringAfterLast('/')
             ?: strAttrs["key"]
 
         val fragmentRef = strAttrs["fragment"]
-        val targetPkg = strAttrs["targetPackage"]
-        val targetClass = strAttrs["targetClass"]
-        val intentAction = strAttrs["action"]
-        val onClickName = strAttrs["onClick"]
+            ?: if (shortTag == "fragment" || shortTag == "activity") strAttrs["name"] else null
+        val navDest = strAttrs["destination"]?.substringAfterLast('/')
+        val targetPkg = strAttrs["targetPackage"]?.trim()?.takeIf { it.isNotBlank() }
+        val targetClass = strAttrs["targetClass"]?.trim()?.takeIf { it.isNotBlank() }
+        val intentAction = strAttrs["action"]?.trim()?.takeIf { it.isNotBlank() }
+        val onClickName = strAttrs["onClick"]?.trim()?.takeIf { it.isNotBlank() }
 
+        targetPkg?.let { outTargets.add(it) }
         fragmentRef?.takeIf { it.isNotBlank() }?.let { outTargets.add(it) }
-        targetClass?.takeIf { it.isNotBlank() }?.let { outTargets.add(it) }
-        intentAction?.takeIf { it.isNotBlank() }?.let { outTargets.add(it) }
+        navDest?.takeIf { it.isNotBlank() }?.let { outTargets.add(it) }
+        targetClass?.let { outTargets.add(it) }
+        intentAction?.let { outTargets.add(it) }
 
         val rawLabel = strAttrs["title"]
+            ?: strAttrs["label"]
             ?: strAttrs["text"]
             ?: strAttrs["hint"]
             ?: strAttrs["summary"]
             ?: strAttrs["contentDescription"]
         val label = cleanDisplayLabel(rawLabel, idLabel)
 
+        val isClickableAttr = strAttrs["clickable"] == "true" || !onClickName.isNullOrBlank()
         val kind = when {
-            shortTag.contains("preferencecategory") || shortTag == "preferencescreen" ->
+            shortTag.contains("preferencecategory") || shortTag == "preferencescreen" || shortTag == "navigation" ->
                 ApkChainWidgetKind.HEADER
             shortTag.contains("switch") || shortTag.contains("checkbox") || shortTag.contains("toggle") ->
                 ApkChainWidgetKind.SWITCH
             shortTag.contains("seekbar") || shortTag.contains("slider") ->
                 ApkChainWidgetKind.SLIDER
-            shortTag.contains("preference") ->
+            shortTag.contains("preference") || shortTag == "header" || shortTag == "item" ||
+                shortTag == "fragment" || shortTag == "action" ||
+                (shortTag == "activity" && (!label.isNullOrBlank() || !fragmentRef.isNullOrBlank())) ->
                 ApkChainWidgetKind.NAV_ITEM
-            shortTag.contains("button") || shortTag == "tabitem" ->
+            shortTag.contains("button") || shortTag == "tabitem" || shortTag == "imagebutton" ->
                 ApkChainWidgetKind.BUTTON
             shortTag.contains("recyclerview") || shortTag.contains("listview") || shortTag == "spinner" ->
                 ApkChainWidgetKind.LIST
             shortTag.contains("textview") -> {
-                val isClickable = strAttrs["clickable"] == "true" || !onClickName.isNullOrBlank() ||
-                    (idLabel?.lowercase(Locale.US)?.let { it.contains("btn") || it.contains("tab") || it.contains("menu") } == true)
-                if (isClickable) ApkChainWidgetKind.BUTTON else ApkChainWidgetKind.TEXT
+                val isBtnId = idLabel?.lowercase(Locale.US)?.let {
+                    it.contains("btn") || it.contains("tab") || it.contains("menu") || it.contains("nav") || it.contains("item")
+                } == true
+                if (isClickableAttr || isBtnId) ApkChainWidgetKind.BUTTON else ApkChainWidgetKind.TEXT
             }
+            (shortTag == "linearlayout" || shortTag == "relativelayout" || shortTag == "framelayout" ||
+                shortTag == "cardview" || shortTag == "constraintlayout") && isClickableAttr ->
+                ApkChainWidgetKind.BUTTON
             else -> null
-        } ?: return
+        } ?: return null
 
-        if (label.isNullOrBlank() && kind == ApkChainWidgetKind.TEXT) return
+        if (label.isNullOrBlank() && kind == ApkChainWidgetKind.TEXT) return null
         val displayLabel = label?.takeIf { it.isNotBlank() }
+            ?: fragmentRef?.substringAfterLast('.')?.let { prettifyIdentifier(it) }
+            ?: navDest?.let { prettifyIdentifier(it) }
             ?: idLabel?.let { prettifyIdentifier(it) }
-            ?: return
+            ?: return null
 
-        if (kind == ApkChainWidgetKind.TEXT && displayLabel.length < 2) return
+        if (kind == ApkChainWidgetKind.TEXT && displayLabel.length < 2) return null
         val dedupeKey = "$kind:${displayLabel.lowercase(Locale.US)}"
-        if (!seenLabels.add(dedupeKey) && kind != ApkChainWidgetKind.HEADER) return
+        if (!seenLabels.add(dedupeKey) && kind != ApkChainWidgetKind.HEADER) return null
 
         val summaryText = strAttrs["summary"]?.takeIf { it != displayLabel && !it.startsWith("@0x") }
+            ?: targetPkg?.let { "APK: $it" }
             ?: fragmentRef?.let { "Фрагмент: ${it.substringAfterLast('.')}" }
             ?: targetClass?.let { "Экран: ${it.substringAfterLast('.')}" }
+            ?: navDest?.let { "Переход: $it" }
             ?: idLabel?.let { "id/$it" }
 
         val isTemp = displayLabel.lowercase(Locale.US).let { it.contains("temp") || it.contains("темп") || it.contains("clima") }
         val isFan = displayLabel.lowercase(Locale.US).let { it.contains("fan") || it.contains("вент") }
 
+        val newIdx = outWidgets.size
         outWidgets.add(
             ApkChainWidget(
-                id = "${fileName}_${outWidgets.size}_${idLabel ?: shortTag}",
+                id = "${fileName}_${newIdx}_${idLabel ?: shortTag}",
                 kind = kind,
                 label = displayLabel,
                 subtitle = summaryText,
                 targetPackage = targetPkg,
-                targetAction = intentAction ?: targetClass ?: fragmentRef ?: onClickName,
+                targetAction = intentAction ?: targetClass ?: fragmentRef ?: navDest ?: onClickName,
                 canCommandHint = inferCanHint(displayLabel, idLabel),
                 initialSliderValue = when {
                     isTemp -> 22.0f
@@ -694,6 +815,7 @@ object ApkChainRunnerEngine {
                 }
             )
         )
+        return newIdx
     }
 
     // ==================== 5. Chain Node Assembler ====================
@@ -840,14 +962,14 @@ object ApkChainRunnerEngine {
             )
         }
 
-        // 4. Сортируем промежуточные разделы (оставляя первый узел точкой входа) для логичной последовательности
-        val ordered = if (rawNodes.size > 2) {
+        // 4. Сортируем промежуточные разделы (оставляя первый узел точкой входа) и переиндексируем
+        val ordered = (if (rawNodes.size > 2) {
             val first = rawNodes.first()
             val tail = rawNodes.drop(1).sortedBy { sectionOrderWeight(it.sectionTitle + " " + it.categoryTag) }
             listOf(first) + tail
         } else {
             rawNodes
-        }
+        }).mapIndexed { i, n -> n.copy(index = i) }
 
         // 5. Индексируем и провязываем цепочку переходов + привязку кнопок навигации к разделам
         return ordered.mapIndexed { idx, node ->
@@ -863,9 +985,14 @@ object ApkChainRunnerEngine {
                     )
                 )
             }
-            // Ветвления на другие разделы по ключевым словам виджетов/разделов
+            // Ветвления на другие разделы по ключевым словам виджетов/разделов и внешние APK-переходы из XML
             val mappedWidgets = node.widgets.map { w ->
-                val targetIdx = findBestTargetNodeIndex(w, ordered, currentIdx = idx)
+                val targetIdx = findBestTargetNodeIndex(
+                    widget = w,
+                    nodes = ordered,
+                    currentIdx = idx,
+                    currentPackageName = app.packageName
+                )
                 if (targetIdx != null && targetIdx != idx && transitions.none { it.targetNodeIndex == targetIdx }) {
                     transitions.add(
                         ApkChainTransition(
@@ -873,6 +1000,19 @@ object ApkChainRunnerEngine {
                             targetNodeIndex = targetIdx,
                             componentName = ordered[targetIdx].componentName,
                             transitionKind = if (ordered[targetIdx].componentKind.contains("Dialog")) "SUB_DIALOG" else "FRAGMENT"
+                        )
+                    )
+                }
+                val extTargetPkg = w.targetPackage?.takeIf {
+                    it.isNotBlank() && !it.equals(app.packageName, ignoreCase = true)
+                }
+                if (targetIdx == null && extTargetPkg != null) {
+                    transitions.add(
+                        ApkChainTransition(
+                            label = "XML → ${w.label}",
+                            targetPackageName = extTargetPkg,
+                            intentAction = w.targetAction ?: extTargetPkg,
+                            transitionKind = "CROSS_APK"
                         )
                     )
                 }
@@ -1138,12 +1278,29 @@ object ApkChainRunnerEngine {
 
     private fun findCrossAppLinks(
         app: MaxAppFinding,
-        allApps: List<MaxAppFinding>
+        allApps: List<MaxAppFinding>,
+        parsedScreens: List<ParsedLayoutScreen> = emptyList()
     ): List<ApkChainCrossAppLink> {
         if (allApps.isEmpty()) return emptyList()
+        val xmlTargets = buildSet {
+            parsedScreens.forEach { scr ->
+                scr.referencedTargets.forEach { t -> add(t.lowercase(Locale.US)) }
+                scr.widgets.forEach { w ->
+                    w.targetPackage?.takeIf { it.isNotBlank() }?.let { add(it.lowercase(Locale.US)) }
+                    w.targetAction?.takeIf { it.isNotBlank() }?.let { add(it.lowercase(Locale.US)) }
+                }
+            }
+        }
+        val dexAndMetaRefs = (app.dexSignals.matchedPackageDescriptors +
+            app.dexSignals.contentUris +
+            app.metaData.map { it.value })
+            .map { it.lowercase(Locale.US) }
+
         val mySignals = (app.manifestIntentActions + app.dexSignals.intentActions +
             app.dexSignals.aidlInterfaces + app.dexSignals.carSettingAndCanSignals)
             .map { it.lowercase(Locale.US) }
+        val myCertSha256 = app.certificates.map { it.sha256.lowercase(Locale.US) }.filter { it.isNotBlank() }.toSet()
+        val myUid = app.sharedUserId?.trim()?.takeIf { it.isNotBlank() }?.lowercase(Locale.US)
         val appInAutoEcosystem = isAutomotiveEcosystemApp(app)
 
         val links = mutableListOf<ApkChainCrossAppLink>()
@@ -1151,13 +1308,27 @@ object ApkChainRunnerEngine {
             if (other.packageName == app.packageName || other.artifactKind.equals("JAR", ignoreCase = true)) continue
             val otherPkgLow = other.packageName.lowercase(Locale.US)
             val otherSignals = (other.manifestIntentActions + other.dexSignals.aidlInterfaces +
-                other.receivers.flatMap { it.intentFilters.flatMap { f -> f.actions } })
+                other.receivers.flatMap { it.intentFilters.flatMap { f -> f.actions } } +
+                other.activities.flatMap { it.intentFilters.flatMap { f -> f.actions } } +
+                other.services.flatMap { it.intentFilters.flatMap { f -> f.actions } })
                 .map { it.lowercase(Locale.US) }
 
+            val xmlMatchedTarget = xmlTargets.firstOrNull { xt ->
+                xt == otherPkgLow ||
+                    (xt.length >= 6 && (otherPkgLow == xt || otherSignals.any { os -> os == xt }))
+            }
             val sharedSignal = mySignals.firstOrNull { ms ->
                 ms.length >= 6 && (otherSignals.any { os -> os == ms || os.contains(ms) || ms.contains(os) } ||
                     ms.contains(otherPkgLow))
             }
+            val dexRef = dexAndMetaRefs.firstOrNull { dr -> dr.contains(otherPkgLow) }
+            val otherUid = other.sharedUserId?.trim()?.takeIf { it.isNotBlank() }?.lowercase(Locale.US)
+            val sameCustomUid = myUid != null && otherUid == myUid &&
+                (appInAutoEcosystem || !myUid.startsWith("android.uid."))
+            val sharedCert = myCertSha256.isNotEmpty() &&
+                other.certificates.any { it.sha256.lowercase(Locale.US) in myCertSha256 } &&
+                (appInAutoEcosystem || isAutomotiveEcosystemApp(other))
+
             val otherAutoHint = other.isCarSettingsApp || listOf(
                 "generalcarservice", "svadapter", "adasmaster", "driverassistance",
                 "dsvengmode", "mycar", "com.android.car", "hvac", "clima",
@@ -1166,30 +1337,45 @@ object ApkChainRunnerEngine {
                 other.carSettingsCategories.isNotEmpty()
             val isCompanionCarService = appInAutoEcosystem && otherAutoHint
 
-            if (sharedSignal != null || isCompanionCarService) {
+            if (xmlMatchedTarget != null || sharedSignal != null || dexRef != null ||
+                sameCustomUid || sharedCert || isCompanionCarService
+            ) {
                 links.add(
                     ApkChainCrossAppLink(
                         targetPackageName = other.packageName,
                         targetLabel = other.appLabel?.takeIf { !it.startsWith("@0x") }
                             ?: other.packageName.substringAfterLast('.'),
                         reason = when {
+                            xmlMatchedTarget != null -> "Переход из XML/Intent"
                             sharedSignal != null -> "Общий Intent/AIDL"
+                            dexRef != null -> "Упоминание в DEX/meta-data"
+                            sameCustomUid -> "Общий sharedUserId (${app.sharedUserId})"
+                            sharedCert -> "Общая OEM-подпись SHA-256"
                             other.carSettingsCategories.isNotEmpty() -> other.carSettingsCategories.first()
                             else -> "Связанный авто-сервис прошивки"
                         },
-                        matchedActionOrAidl = sharedSignal ?: other.packageName
+                        matchedActionOrAidl = xmlMatchedTarget ?: sharedSignal ?: dexRef ?: other.packageName
                     )
                 )
             }
         }
-        return links.distinctBy { it.targetPackageName }.take(8)
+        return links.distinctBy { it.targetPackageName }.take(12)
     }
 
     private fun findBestTargetNodeIndex(
         widget: ApkChainWidget,
         nodes: List<ApkChainNode>,
-        currentIdx: Int
+        currentIdx: Int,
+        currentPackageName: String? = null
     ): Int? {
+        // Если виджет явно ссылается на внешний APK (cross-app intent), не перехватываем его локальным узлом
+        val targetPkg = widget.targetPackage
+        if (!targetPkg.isNullOrBlank() &&
+            (currentPackageName.isNullOrBlank() || !targetPkg.equals(currentPackageName, ignoreCase = true))
+        ) {
+            return null
+        }
+
         val hintText = "${widget.label} ${widget.subtitle.orEmpty()} ${widget.targetAction.orEmpty()} ${widget.canCommandHint.orEmpty()}"
             .lowercase(Locale.US)
         val tokens = hintText.split(' ', '.', '_', '/', '-', ':', '(', ')').filter { it.length >= 3 }
@@ -1283,6 +1469,8 @@ object ApkChainRunnerEngine {
         val low = path.lowercase(Locale.US)
         var s = 0
         if (low.startsWith("res/xml")) s += 30
+        if (low.startsWith("res/navigation")) s += 28
+        if (low.startsWith("res/menu")) s += 16
         if (low.contains("main") || low.contains("home") || low.contains("carsetting")) s += 25
         if (low.contains("hvac") || low.contains("clima") || low.contains("adas") ||
             low.contains("rvc") || low.contains("setting") || low.contains("car")

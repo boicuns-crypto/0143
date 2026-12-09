@@ -33,12 +33,14 @@ import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -82,6 +84,7 @@ fun ClimateFinderDialog(
     state: ClimateFinderState,
     onRetryScan: () -> Unit,
     onOpenInApkEditor: (Ext4Entry) -> Unit,
+    onLaunchChain: (Ext4Entry) -> Unit = {},
     onExportApk: (Ext4Entry) -> Unit,
     onCopyReport: (String) -> Unit,
     onDismiss: () -> Unit
@@ -349,6 +352,7 @@ fun ClimateFinderDialog(
                                             index = index,
                                             isFallback = true,
                                             onOpenInApkEditor = { onOpenInApkEditor(candidate.entry) },
+                                            onLaunchChain = { onLaunchChain(candidate.entry) },
                                             onExportApk = { onExportApk(candidate.entry) }
                                         )
                                     }
@@ -363,6 +367,7 @@ fun ClimateFinderDialog(
                                         index = index,
                                         isFallback = false,
                                         onOpenInApkEditor = { onOpenInApkEditor(candidate.entry) },
+                                        onLaunchChain = { onLaunchChain(candidate.entry) },
                                         onExportApk = { onExportApk(candidate.entry) }
                                     )
                                 }
@@ -382,6 +387,7 @@ private fun ClimateCandidateCard(
     index: Int,
     isFallback: Boolean,
     onOpenInApkEditor: () -> Unit,
+    onLaunchChain: () -> Unit,
     onExportApk: () -> Unit
 ) {
     var expandedEvidence by remember(candidate.entry.fullPath) { mutableStateOf(index == 0 && !isFallback) }
@@ -579,52 +585,77 @@ private fun ClimateCandidateCard(
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
-                    onClick = onOpenInApkEditor,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                    onClick = onLaunchChain,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                     modifier = Modifier
-                        .weight(1.35f)
+                        .fillMaxWidth()
                         .heightIn(min = 48.dp)
-                        .testTag("climate_open_editor_$index")
+                        .testTag("climate_launch_chain_$index")
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.Edit,
+                        imageVector = Icons.Rounded.PlayArrow,
                         contentDescription = null,
-                        modifier = Modifier.size(16.dp)
+                        modifier = Modifier.size(18.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = stringResource(R.string.climate_finder_open_editor),
-                        fontSize = 12.sp,
+                        text = "Запуск по цепочке",
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
 
-                OutlinedButton(
-                    onClick = onExportApk,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                    modifier = Modifier
-                        .weight(0.95f)
-                        .heightIn(min = 48.dp)
-                        .testTag("climate_export_apk_$index")
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Download,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = stringResource(R.string.parts_export),
-                        fontSize = 12.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    FilledTonalButton(
+                        onClick = onOpenInApkEditor,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                        modifier = Modifier
+                            .weight(1.35f)
+                            .heightIn(min = 48.dp)
+                            .testTag("climate_open_editor_$index")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Edit,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = stringResource(R.string.climate_finder_open_editor),
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = onExportApk,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                        modifier = Modifier
+                            .weight(0.95f)
+                            .heightIn(min = 48.dp)
+                            .testTag("climate_export_apk_$index")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Download,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = stringResource(R.string.parts_export),
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
         }
